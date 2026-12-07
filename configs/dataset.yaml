@@ -70,9 +70,9 @@ modalities:
     n_attendable_speakers: 4
     distractor_speakers: [5, 6]
     azimuth_deg:
-      1: -22.5
-      2: 22.5
-      3: -67.5
+      1: -67.5
+      2: -22.5
+      3: 22.5
       4: 67.5
       5: -135.0
       6: 135.0
