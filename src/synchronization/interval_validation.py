@@ -37,7 +37,8 @@ def validate_eeg_interval(
         else float("nan")
     )
 
-    expected_64hz = int(round(n_masked * target_fs / nominal_fs))
+    # scipy.signal.resample_poly(x, 64, 500) -> up=16, down=125 -> ceil(n * 16 / 125)
+    expected_64hz = int(np.ceil(n_masked * target_fs / nominal_fs))
     return {
         "n_raw_samples": int(len(t_sec)),
         "t_sec_first": float(t_sec[0]),
@@ -101,7 +102,8 @@ def validate_audio_intervals(
             "slice_i1": i1,
             "n_aligned_samples": n_aligned,
             "aligned_duration_sec": float(n_aligned / sr),
-            "expected_samples_64hz": int(round(n_aligned * target_fs / sr)),
+            "expected_samples_64hz": int(np.ceil(n_aligned * target_fs / sr)),
+            "starts_after_anchor_clamped_i0": bool(t0_unix > anchor + 1e-6),
             "start_offset_from_anchor_ms": float((aligned_start - anchor) * 1000.0),
             "end_offset_from_target_ms": float((aligned_end - end) * 1000.0),
         }
