@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import sys
+
 from src.data.hf_streaming import categorize_hf_files, get_default_cache_dir, resolve_hf_token
 
 
 def test_resolve_hf_token_prefers_explicit_and_env(monkeypatch):
+    monkeypatch.setitem(sys.modules, "kaggle_secrets", None)
     monkeypatch.setenv("HF_TOKEN", "env_dummy_value")
     assert resolve_hf_token("explicit_dummy_value") == "explicit_dummy_value"
     assert resolve_hf_token(None) == "env_dummy_value"
