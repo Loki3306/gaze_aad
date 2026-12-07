@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from scipy.signal import butter, filtfilt, iirnotch, sosfiltfilt
@@ -148,3 +150,41 @@ def preprocess_subset_and_align_eeg(
         "n_resampled": int(len(eeg_proc)),
     }
     return eeg_proc, info
+
+
+def parse_bad_channels_table(bad_ch_df: Any) -> dict[str, set[str]]:
+    """Parse `metadata/bad_channels.csv` into `{subject_id: {bad_ch, ...}}`."""
+    bad_map: dict[str, set[str]] = {}
+    if bad_ch_df is None or len(bad_ch_df) == 0:
+        return bad_map
+
+    for _, row in bad_ch_df.iterrows():
+        sid = str(row["subject_id"]).strip()
+        raw_val = row.get("bad_channels", "")
+        if raw_val is None or (isinstance(raw_val, float) and np.isnan(raw_val)):
+            tokens: set[str] = set()
+        else:
+            tokens = {t.strip() for t in re.split(r"[;,\s]+", str(raw_val)) if t.strip() and t.strip().lower() != "none"}
+        bad_map[sid] = tokens
+    return bad_map
+
+
+def get_clean_cohort_subjects(
+    bad_ch_df: Any,
+    required_channels: Sequence[str] = ("M1", "M2"),
+    all_subjects: Sequence[str] | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Return `(eligible_subjects, excluded_reasons)` excluding subjects with bad `required_channels`."""
+    bad_map = parse_bad_channels_table(bad_ch_df)
+    subjects = list(all_subjects) if all_subjects is not None else [f"S{i:02d}" for i in range(1, 17)]
+    req = set(required_channels)
+    eligible: list[str] = []
+    excluded: dict[str, list[str]] = {}
+    for sid in subjects:
+        bad_req = sorted(bad_map.get(sid, set()) & req)
+        if bad_req:
+            excluded[sid] = bad_req
+        else:
+            eligible.append(sid)
+    return eligible, excluded
+
