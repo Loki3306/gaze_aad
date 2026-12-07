@@ -161,7 +161,8 @@ def _load_or_compute_subset_trial_64hz(
     audio_env_mem: dict[str, list[np.ndarray]],
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Return `(eeg_subset_64hz (T, C), envs_64hz [4 x (T, 1)])` with zero excluded-channel leakage."""
-    proc_dir = cache_dir / f"preprocessed_64hz_{montage_key}"
+    cache_suffix = montage_key if ref_mode == "subset_car" else f"{montage_key}_{ref_mode}"
+    proc_dir = cache_dir / f"preprocessed_64hz_{cache_suffix}"
     proc_dir.mkdir(parents=True, exist_ok=True)
     npz_path = proc_dir / f"{sid}_{tid}.npz"
 

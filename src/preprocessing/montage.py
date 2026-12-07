@@ -111,10 +111,27 @@ def filter_reference_subset_eeg(
         if eeg.shape[1] > 1:
             eeg = eeg - eeg.mean(axis=1, keepdims=True)
         ref_method = f"subset_car({eeg.shape[1]}ch)"
+    elif ref_mode == "good_subset_car":
+        good_idx = [i for i, ch in enumerate(selected_channels) if ch not in set(bads)]
+        if len(good_idx) >= 2:
+            ref_sig = eeg[:, good_idx].mean(axis=1, keepdims=True)
+            eeg = eeg - ref_sig
+            ref_method = f"good_subset_car({len(good_idx)}/{eeg.shape[1]}ch)"
+        elif eeg.shape[1] > 1:
+            eeg = eeg - eeg.mean(axis=1, keepdims=True)
+            ref_method = f"good_subset_car_fallback({eeg.shape[1]}ch)"
+        else:
+            ref_method = "good_subset_car(1ch)"
+    elif ref_mode == "robust_median_car":
+        if eeg.shape[1] > 1:
+            eeg = eeg - np.median(eeg, axis=1, keepdims=True)
+        ref_method = f"robust_median_car({eeg.shape[1]}ch)"
     elif ref_mode == "none":
         ref_method = "none"
     else:
-        raise ValueError(f"Unsupported ref_mode '{ref_mode}'. Use 'subset_car' or 'none'.")
+        raise ValueError(
+            f"Unsupported ref_mode '{ref_mode}'. Use 'subset_car', 'good_subset_car', 'robust_median_car', or 'none'."
+        )
 
     return zscore_channels(eeg.astype(np.float32)), selected_channels, bads, ref_method
 
