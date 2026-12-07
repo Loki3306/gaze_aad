@@ -161,19 +161,23 @@ class AADModel(nn.Module):
         dropout: float = 0.1,
         adversary: bool = True,
         n_classes: int = N_SPEAKERS,
+        n_eeg_ch: int = N_EEG_CH,
     ):
         super().__init__()
         if mode != "eeg":
             raise ValueError(f"Stage 2 only supports mode='eeg', got '{mode}'")
+        if n_eeg_ch < 1:
+            raise ValueError(f"n_eeg_ch must be >= 1, got {n_eeg_ch}")
         self.mode = mode
         self.D_common = D_common
         self.n_classes = n_classes
+        self.n_eeg_ch = n_eeg_ch
         self.modalities = ("eeg",)
         self.couple_mod = "eeg"
 
         self.encoders = nn.ModuleDict({
             "eeg": DilatedEncoder(
-                in_channels=N_EEG_CH,
+                in_channels=n_eeg_ch,
                 spatial_filters=spatial_filters,
                 dilation_filters=D_eeg,
                 layers=layers,

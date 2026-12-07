@@ -70,8 +70,9 @@ def window_trial_arrays(
             out[i] = x[s:s + window_samp]
         return out
 
+    eeg_ch = eeg_c.shape[1] if eeg_c is not None else N_EEG_CH
     return {
-        "eeg": _win(eeg_c, N_EEG_CH),
+        "eeg": _win(eeg_c, eeg_ch),
         "audio": [_win(e, 1) for e in envs_c],
         "att_idxs": np.full(n_win, attended_speaker - 1, dtype=np.int64),
         "n_windows": n_win,
