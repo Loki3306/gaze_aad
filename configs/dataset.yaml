@@ -1,0 +1,101 @@
+# MAESTRO Dataset Configuration (Remote / Selective Access)
+dataset:
+  hf_repo_id: "aspire-osu/maestro-eeg-dataset"
+  hf_repo_type: "dataset"
+  github_ref: "https://github.com/ASPIRE-OSU/MAESTRO"
+
+subjects:
+  count: 16
+  ids:
+    - "S01"
+    - "S02"
+    - "S03"
+    - "S04"
+    - "S05"
+    - "S06"
+    - "S07"
+    - "S08"
+    - "S09"
+    - "S10"
+    - "S11"
+    - "S12"
+    - "S13"
+    - "S14"
+    - "S15"
+    - "S16"
+
+modalities:
+  eeg:
+    fs_raw_hz: 500
+    n_channels: 32
+    expected_channels:
+      - "Fp1"
+      - "Fpz"
+      - "Fp2"
+      - "F7"
+      - "F3"
+      - "Fz"
+      - "F4"
+      - "F8"
+      - "FC5"
+      - "FC1"
+      - "FC2"
+      - "FC6"
+      - "M1"
+      - "T7"
+      - "C3"
+      - "Cz"
+      - "C4"
+      - "T8"
+      - "M2"
+      - "CP5"
+      - "CP1"
+      - "CP2"
+      - "CP6"
+      - "P7"
+      - "P3"
+      - "Pz"
+      - "P4"
+      - "P8"
+      - "POz"
+      - "O1"
+      - "Oz"
+      - "O2"
+    mastoids: ["M1", "M2"]
+    adc_clip_v: 0.0839
+  audio:
+    fs_raw_hz: 16000
+    format: "flac"
+    n_total_speakers: 6
+    n_attendable_speakers: 4
+    distractor_speakers: [5, 6]
+    azimuth_deg:
+      1: -22.5
+      2: 22.5
+      3: -67.5
+      4: 67.5
+      5: -135.0
+      6: 135.0
+  gaze:
+    fs_approx_hz: 50
+    excluded_in_eeg_only: true
+    exclude_pupillometry: true
+  imu:
+    fs_approx_hz: 120
+    excluded_in_eeg_only: true
+  video:
+    fps: 25
+    excluded_from_project: true
+
+preprocessing_official:
+  target_fs_hz: 64
+  nominal_trial_sec: 30.0
+  eeg_notch_hz: 60.0
+  eeg_bandpass_hz: [1.0, 40.0]
+  audio_envelope_lowpass_hz: 20.0
+  candidate_construction: "qmatch"
+
+cache:
+  # Default cache path outside git repo when running on Kaggle
+  default_dir: "/kaggle/working/maestro_cache"
+  local_fallback_dir: "./data_cache"

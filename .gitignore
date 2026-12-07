@@ -1,0 +1,52 @@
+# Byte-compiled / Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Secrets & environment
+.env
+.env.*
+*token*
+*secret*
+*.pem
+*.key
+
+# Dataset & cache files (never commit raw data or large caches)
+*.parquet
+*.flac
+*.wav
+*.mp4
+*.avi
+*.npz
+*.npy
+*.pkl
+*.h5
+*.hdf5
+data_cache/
+maestro-data/
+.cache/
+
+# Model checkpoints
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+checkpoints/
+
+# Generated inspection outputs (keep .gitkeep)
+outputs/*
+!outputs/.gitkeep
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

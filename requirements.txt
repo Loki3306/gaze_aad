@@ -1,0 +1,22 @@
+# Python dependencies for gaze_aad (Kaggle Python 3.13+ compatible)
+# Note: Do not overwrite Kaggle's pre-installed PyTorch / CUDA packages.
+
+# Core scientific & data
+numpy>=1.26.0
+scipy>=1.11.0
+pandas>=2.1.0
+pyarrow>=14.0.0
+pyyaml>=6.0
+
+# Audio & EEG
+soundfile>=0.12.1
+# mne>=1.6.0  # Optional for spherical-spline bad-channel interpolation; install if needed
+
+# Hugging Face remote access
+huggingface-hub>=0.23.0
+datasets>=2.18.0
+
+# Visualization & testing
+matplotlib>=3.8.0
+pytest>=8.0.0
+tqdm>=4.66.0
