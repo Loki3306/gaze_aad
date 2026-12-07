@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO_ID = "aspire-osu/maestro-eeg-dataset"
+PINNED_REVISION = "534710be3a1132a83774bb6a80b7bf3f69a6d511"
 
 
 def resolve_hf_token(explicit_token: str | None = None) -> str | None:
@@ -69,8 +70,9 @@ def download_hf_file(
     repo_id: str = DEFAULT_REPO_ID,
     cache_dir: str | Path | None = None,
     token: str | None = None,
+    revision: str | None = PINNED_REVISION,
 ) -> Path:
-    """Selectively download a single file from HF into cache_dir."""
+    """Selectively download a single file from HF into cache_dir at pinned revision."""
     from huggingface_hub import hf_hub_download
 
     tok = resolve_hf_token(token)
@@ -79,6 +81,7 @@ def download_hf_file(
         repo_id=repo_id,
         filename=relative_path,
         repo_type="dataset",
+        revision=revision,
         cache_dir=str(cdir),
         token=tok,
     )

@@ -1,6 +1,7 @@
 # MAESTRO Dataset Configuration (Remote / Selective Access)
 dataset:
   hf_repo_id: "aspire-osu/maestro-eeg-dataset"
+  hf_revision: "534710be3a1132a83774bb6a80b7bf3f69a6d511"
   hf_repo_type: "dataset"
   github_ref: "https://github.com/ASPIRE-OSU/MAESTRO"
 

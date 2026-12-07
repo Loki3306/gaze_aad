@@ -1,7 +1,17 @@
-"""Unit tests for data-leakage audit assertions."""
+"""Unit tests for data-leakage audit and split/batch isolation assertions."""
 
 from __future__ import annotations
 
+import numpy as np
+
+from src.preprocessing.audio_preprocessing import make_candidate_bank
+from src.preprocessing.windowing import (
+    AADDataset,
+    SubjectBatchSampler,
+    carve_inner_val,
+    carve_inner_val_content,
+    get_official_split_windows,
+)
 from src.splits.leakage_audit import run_leakage_audit
 from tests.test_split_integrity import _make_valid_loso_folds, _make_valid_within_folds_and_df
 
@@ -18,3 +28,54 @@ def test_run_leakage_audit_reports_known_stimulus_sharing():
     assert by_id["L3_audio_stimulus_shared_across_loso_folds"]["status"] == "KNOWN_LIMITATION"
     assert by_id["L7_participant_identity_leakage"]["status"] == "PASS"
     assert by_id["L11_validation_checkpoint_selection_contamination"]["status"] == "UNKNOWN"
+
+
+def test_train_val_test_isolation_and_single_subject_batches():
+    rng = np.random.default_rng(42)
+    # 4 subjects x 5 trials = 20 trials, 3 windows per trial = 60 windows
+    n_subj, n_trials_per_subj, w_per_t = 4, 5, 3
+    n_trials = n_subj * n_trials_per_subj
+    n_win = n_trials * w_per_t
+
+    trial_ids = np.repeat(np.arange(n_trials), w_per_t)
+    meta_subj = np.repeat(np.arange(1, n_subj + 1), n_trials_per_subj)
+    meta_tid = np.tile([f"eval_{i:03d}" for i in range(1, n_trials_per_subj + 1)], n_subj)
+
+    data = {
+        "eeg": rng.normal(size=(n_win, 320, 32)).astype(np.float32),
+        "audio": [rng.normal(size=(n_win, 320, 1)).astype(np.float32) for _ in range(4)],
+        "att_idxs": np.zeros(n_win, dtype=np.int64),
+        "trial_ids": trial_ids,
+        "trial_meta_ids": np.arange(n_trials, dtype=np.int64),
+        "trial_meta_subject": meta_subj,
+        "trial_meta_tid": meta_tid,
+    }
+
+    # LOSO isolation + subject-disjoint inner val
+    loso_fold = {"setting": "loso", "train_subjects": ["S01", "S02", "S03"], "test_subjects": ["S04"]}
+    tr_idx, te_idx = get_official_split_windows(data, loso_fold)
+    assert len(set(tr_idx) & set(te_idx)) == 0
+    tr_in, va_in = carve_inner_val(data, tr_idx, val_frac=0.33, seed=42)
+    assert len(set(tr_in) & set(va_in)) == 0
+    assert len(set(tr_in) & set(te_idx)) == 0
+    assert len(set(va_in) & set(te_idx)) == 0
+
+    # Within isolation + content-disjoint inner val
+    within_fold = {
+        "setting": "intra",
+        "train_trials": ["eval_001", "eval_002", "eval_003", "eval_004"],
+        "test_trials": ["eval_005"],
+    }
+    tr_w, te_w = get_official_split_windows(data, within_fold)
+    tr_wc, va_wc = carve_inner_val_content(data, tr_w, val_frac=0.25, seed=42)
+    assert len(set(tr_wc) & set(va_wc)) == 0
+    assert len(set(va_wc) & set(te_w)) == 0
+
+    # SubjectBatchSampler: every batch must contain windows from only 1 subject
+    bank = make_candidate_bank(data, construction="qmatch", window_sec=5.0, hop_sec=5.0)
+    ds = AADDataset(data, tr_in, bank, train=True)
+    sampler = SubjectBatchSampler(ds.subject, batch_size=4, shuffle=True, seed=0, min_batch=2)
+    batches = list(sampler)
+    assert len(batches) > 0
+    for b in batches:
+        assert len(set(ds.subject[b].tolist())) == 1
