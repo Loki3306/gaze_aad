@@ -117,17 +117,56 @@ class GPUSplitTensors:
 def _run_epoch_fast(model, tr_gpu: GPUSplitTensors, sampler: SubjectBatchSampler, optimizer) -> float:
     model.train(True)
     total, nb = 0.0, 0
-    for idx_list in sampler:
-        eeg, audio, label, spk_of_slot, att, subj = tr_gpu.get_train_batch(idx_list)
-        out = model(eeg=eeg, audio=audio, spk_of_slot=spk_of_slot)
-        loss, _ = total_loss(out, label, subj, model.head, spk_label=att)
-        optimizer.zero_grad()
+    # Pre-convert batch index lists to GPU tensors once per epoch
+    batches = [torch.tensor(idx_list, dtype=torch.long, device=tr_gpu.device) for idx_list in sampler]
+    for b in batches:
+        B = b.numel()
+        perm = torch.argsort(torch.rand(B, tr_gpu.K, device=tr_gpu.device), dim=1)
+        cands = torch.gather(tr_gpu.A[b], 1, perm.unsqueeze(-1).expand(-1, -1, tr_gpu.T)).unsqueeze(-1)
+        label = (perm == tr_gpu.pos[b].unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+        out = model(eeg=tr_gpu.eeg[b], audio=[cands[:, k] for k in range(tr_gpu.K)], spk_of_slot=perm)
+        loss, _ = total_loss(out, label, tr_gpu.subj[b], model.head, spk_label=tr_gpu.att[b])
+        optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         total += float(loss.detach())
         nb += 1
     return total / max(nb, 1)
+
+
+@torch.no_grad()
+def _fast_val_contribution(model: AADModel, vl_gpu: GPUSplitTensors, n_shuffle: int = 3, seed: int = 7) -> float:
+    """Zero-CPU-copy GPU validation contribution (`val_acc - val_null_mean`)."""
+    model.eval()
+    N, K = vl_gpu.N, vl_gpu.K
+    chunk = 512
+    embs_list, auds_list = [], []
+    for s0 in range(0, N, chunk):
+        s1 = min(s0 + chunk, N)
+        embs_list.append(model.encode({"eeg": vl_gpu.eeg[s0:s1]})["eeg"])
+        auds_list.append(torch.stack([model.audio_encoder(vl_gpu.eval_cands[s0:s1, k]) for k in range(K)], dim=1))
+    embs = torch.cat(embs_list, dim=0)
+    auds = torch.cat(auds_list, dim=0)
+
+    def _acc_for_perm(p_idx: torch.Tensor | None) -> float:
+        correct = 0
+        for s0 in range(0, N, chunk):
+            s1 = min(s0 + chunk, N)
+            e_b = embs[s0:s1] if p_idx is None else embs[p_idx[s0:s1]]
+            a_b = [auds[s0:s1, k] for k in range(K)]
+            lg = model.head(e_b, a_b)
+            slot = torch.gather(model.spatial_heads["eeg"](e_b), 1, vl_gpu.eval_perm[s0:s1])
+            preds = (lg + slot).argmax(1)
+            correct += int((preds == vl_gpu.eval_labels[s0:s1]).sum())
+        return correct / max(N, 1)
+
+    real_acc = _acc_for_perm(None)
+    nulls = []
+    for k in range(n_shuffle):
+        p = torch.from_numpy(np.random.default_rng(seed + k).permutation(N)).to(vl_gpu.device)
+        nulls.append(_acc_for_perm(p))
+    return float(real_acc - (sum(nulls) / max(len(nulls), 1)))
 
 
 def aggregate_fold_results(fold_results: dict[int, dict[str, Any]]) -> dict[str, Any]:
@@ -222,10 +261,10 @@ def run_benchmark(
         best_contrib, bad = -9e9, 0
         for ep in range(1, epochs + 1):
             _run_epoch_fast(model, tr_gpu, sampler, opt)
-            val_b = Evaluator(model, list(vl_gpu.iter_eval_batches(256)), device).battery(n_shuffle=3, seed=7)
-            sch.step(val_b["contribution"])
-            if val_b["contribution"] > best_contrib:
-                best_contrib = val_b["contribution"]
+            val_contrib = _fast_val_contribution(model, vl_gpu, n_shuffle=3, seed=7)
+            sch.step(val_contrib)
+            if val_contrib > best_contrib:
+                best_contrib = val_contrib
                 torch.save(model.state_dict(), ckpt_path)
                 bad = 0
             else:

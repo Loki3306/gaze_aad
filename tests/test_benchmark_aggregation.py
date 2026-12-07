@@ -65,3 +65,11 @@ def test_gpu_split_tensors_eval_parity_with_aad_dataset():
         torch.testing.assert_close(spk_b[i], d_spk)
         assert int(att_b[i]) == d_att
         assert int(subj_b[i]) == d_subj
+
+    from src.evaluation.maestro_evaluator import Evaluator
+    from src.models.maestro_classification import AADModel
+
+    model = AADModel(mode="eeg")
+    ev_c = Evaluator(model, batches, torch.device("cpu")).battery(n_shuffle=3, seed=7)["contribution"]
+    fast_c = mod._fast_val_contribution(model, gpu_t, n_shuffle=3, seed=7)
+    assert abs(ev_c - fast_c) <= 1e-5
