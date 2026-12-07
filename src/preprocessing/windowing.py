@@ -149,6 +149,25 @@ def carve_inner_val_content(
     return window_idx[~is_val], window_idx[is_val]
 
 
+def compute_global_content_holdout(
+    data: dict[str, Any],
+    held_out_content_frac: float = 0.2,
+    seed: int = 42,
+) -> tuple[set[str], set[str]]:
+    """Global stimulus-content holdout for LOSO (`dataloader.compute_global_content_holdout`)."""
+    from sklearn.model_selection import train_test_split
+
+    unique_content = np.unique(data["trial_meta_tid"])
+    content_att = np.array([
+        data["trial_meta_att_idx"][data["trial_meta_tid"] == c][0]
+        for c in unique_content
+    ])
+    train_content, heldout_content = train_test_split(
+        unique_content, test_size=held_out_content_frac, stratify=content_att, random_state=seed
+    )
+    return set(train_content.tolist()), set(heldout_content.tolist())
+
+
 class AADDataset(Dataset):
     """EEG-only parity implementation of official `dataloader.AADDataset`."""
 
