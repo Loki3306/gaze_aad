@@ -204,3 +204,86 @@ def test_evaluator_battery_compatibility(
     assert 0.0 <= float(res["accuracy"]) <= 1.0
     assert 0.0 <= float(res["null_mean"]) <= 1.0
     assert 0.0 <= float(res["zeros_accuracy"]) <= 1.0
+
+
+@pytest.mark.parametrize("exp_name", ["E7", "E8", "E7_E8"])
+def test_e7_e8_runner_cpu_smoke(tmp_path, monkeypatch, exp_name: str) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "run_e7_e8_17", Path("scripts/17_run_e7_e8_residual.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    rng = np.random.default_rng(123)
+    n_trials = 8
+    win_per_trial = 2
+    n_win = n_trials * win_per_trial
+    n_t = 128
+    n_ch = 30 if "E7" in exp_name else 6
+    data = {
+        "eeg": rng.normal(0.0, 1.0, size=(n_win, n_t, n_ch)).astype(np.float32),
+        "video": None,
+        "gaze": None,
+        "imu": None,
+        "audio": [
+            rng.normal(0.0, 1.0, size=(n_win, n_t, 1)).astype(np.float32)
+            for _ in range(4)
+        ],
+        "att_idxs": np.repeat(np.arange(n_trials) % 4, win_per_trial).astype(np.int64),
+        "trial_ids": np.repeat(np.arange(n_trials), win_per_trial).astype(np.int64),
+        "trial_meta_ids": np.arange(n_trials, dtype=np.int64),
+        "trial_meta_att_idx": (np.arange(n_trials) % 4).astype(np.int64),
+        "trial_meta_subject": np.array([1, 1, 1, 1, 2, 2, 2, 2], dtype=np.int64),
+        "trial_meta_tid": np.array([f"t{i % 4}" for i in range(n_trials)], dtype=object),
+        "selected_channels": list(EXPECTED_6CH_CHANNELS),
+        "montage": "temporal_6ch_fc_cp",
+    }
+    folds = [
+        {
+            "fold": 0,
+            "setting": "within",
+            "train_trials": ["t0", "t1", "t2"],
+            "test_trials": ["t3"],
+        }
+    ]
+    base_dir = tmp_path / "ref_b"
+    base_dir.mkdir()
+    torch.save(AADModel(mode="eeg", n_eeg_ch=6).state_dict(), base_dir / "fold_00.pt")
+
+    monkeypatch.setattr(mod, "build_e7_multiband_dataset", lambda **kw: data)
+    monkeypatch.setattr(mod, "build_eeg_subset_dataset", lambda **kw: data)
+    monkeypatch.setattr(mod, "load_within_splits", lambda **kw: folds)
+    monkeypatch.setattr(
+        mod,
+        "audio_only_probe",
+        lambda *a, **kw: {"accuracy": 0.25, "passed_shortcut_gate": True},
+    )
+
+    out_dir = tmp_path / "out"
+    args = mod.parse_args(
+        [
+            "--exp",
+            exp_name,
+            "--base-dir",
+            str(base_dir),
+            "--epochs",
+            "2",
+            "--batch-size",
+            "4",
+            "--folds",
+            "0",
+            "--out-dir",
+            str(out_dir),
+            "--cpu",
+        ]
+    )
+    summary = mod.run_e7_e8_experiment(args)
+    assert summary["exp"] == exp_name
+    assert len(summary["folds"]) == 1
+    assert summary["folds"][0]["eq_brain_diff"] <= 1e-6
+    assert summary["folds"][0]["eq_couple_diff"] <= 1e-6
+
