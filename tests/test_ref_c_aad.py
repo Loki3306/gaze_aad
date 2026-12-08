@@ -299,3 +299,76 @@ def test_ref_c_lag_diagnostic_inner_val_only_smoke(tmp_path, monkeypatch):
     res = s24.run_ref_c_lag_diagnostic(args)
     assert (Path(res["run_dir"]) / "ref_c_a3_diag_summary.json").exists()
     assert res["best_inner_val_lag_ms"] in s24.LAG_SWEEP_MS
+
+
+@pytest.mark.parametrize("extra_flag", ["--use-e7", "--use-onset", "--use-multilag"])
+def test_ref_c_e7_onset_multilag_runner_cpu_smoke(tmp_path, monkeypatch, extra_flag: str):
+    s24 = _load_script24()
+    torch.manual_seed(17)
+
+    n_tot, n_t, k_cands = 12, 128, 4
+    in_ch = 30 if extra_flag == "--use-e7" else 6
+    aud_ch = 2 if extra_flag == "--use-onset" else 1
+    eeg = torch.randn(n_tot, n_t, in_ch)
+    cands = torch.randn(n_tot, k_cands, n_t, aud_ch)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2], dtype=np.int64)
+    trial_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7], dtype=np.int64)
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.F = aud_ch
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.A = cands[idx_t]
+            self.pos = labels[idx_t]
+            self.att = labels[idx_t]
+            self.subj = torch.from_numpy(win_subjects[idx]).to(device)
+            self.eval_perm = perms[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_labels = (self.eval_perm == self.pos.unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
+    fake_e7_data = {"eeg": eeg.numpy(), "trial_ids": trial_ids}
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "_load_h17", lambda: SimpleNamespace(build_e7_multiband_dataset=lambda **_kw: fake_e7_data))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": trial_ids})
+    monkeypatch.setattr(s24, "make_candidate_bank", lambda _d, **_kw: {"k": k_cands, "construction": "qmatch", "A": cands.numpy()[..., 0], "pos": labels.numpy()})
+    monkeypatch.setattr(s24, "make_multiview_candidate_bank", lambda _d, _b, use_onset=True: {"k": k_cands, "construction": "qmatch+env+onset", "A": cands.numpy(), "pos": labels.numpy()})
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "subject_per_window", lambda _d: win_subjects)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25})
+    monkeypatch.setattr(s24, "audio_only_probe_multiview", lambda _b, _c, seed=42: {"accuracy": 0.25, "passed_shortcut_gate": True})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 8), np.arange(8, 12)))
+    monkeypatch.setattr(s24, "carve_inner_val_content", lambda _d, tr_idx, val_frac=0.2, seed=42: (tr_idx[:6], tr_idx[6:]))
+
+    out_dir = tmp_path / "outputs"
+    args = s24.parse_args(
+        [extra_flag, "--lambda-nce", "0.3", "--out-dir", str(out_dir), "--folds", "1", "--epochs", "2", "--batch-size", "2", "--n-boot", "10", "--cpu"]
+    )
+    summary = s24.run_ref_c_training(args)
+    assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6

@@ -381,10 +381,10 @@ def _load_ref_c_dataset_and_bank(
             hop_sec=args.hop_sec,
             cache_dir=cdir,
         )
-        n_w, n_t = data["eeg"].shape[0], data["eeg"].shape[1]
-        data["eeg"] = np.ascontiguousarray(
-            np.concatenate([data["eeg"], data["eeg_bands"].reshape(n_w, n_t, -1)], axis=-1),
-            dtype=np.float32,
+        n_base_ch = len(resolve_montage_channels(args.montage))
+        expected_packed_ch = n_base_ch * 5
+        assert data["eeg"].shape[-1] == expected_packed_ch, (
+            f"Expected packed {expected_packed_ch}ch E7 EEG, got {data['eeg'].shape[-1]}"
         )
     else:
         data = build_eeg_subset_dataset(
