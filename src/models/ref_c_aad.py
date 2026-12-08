@@ -113,6 +113,40 @@ class StableMultiLagCouplingHead(StableCouplingHead):
         return s - s.mean(dim=1, keepdim=True)
 
 
+class SegmentedCouplingHead(StableCouplingHead):
+    """Segmented temporal Pearson coupling head splitting cropped sequence into S segments."""
+
+    def __init__(
+        self,
+        d_common: int = 16,
+        n_segments: int = 3,
+        init_tau: float = 0.07,
+        norm_tol: float = 1e-4,
+    ) -> None:
+        super().__init__(d_common=d_common, init_tau=init_tau, norm_tol=norm_tol)
+        if int(n_segments) < 2:
+            raise ValueError(f"SegmentedCouplingHead requires n_segments >= 2, got {n_segments}")
+        self.d_common = int(d_common)
+        self.n_segments = int(n_segments)
+        self.seg_w = nn.Linear(self.d_common * self.n_segments, 1, bias=False)
+        with torch.no_grad():
+            self.seg_w.weight.copy_(self.w.weight.repeat(1, self.n_segments) / float(self.n_segments))
+
+    def _segmented_corr(self, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        b_segs = torch.tensor_split(b, self.n_segments, dim=1)
+        a_segs = torch.tensor_split(a, self.n_segments, dim=1)
+        corrs = [self.corr(bs, asg) for bs, asg in zip(b_segs, a_segs)]
+        return torch.cat(corrs, dim=-1)
+
+    def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
+        tau = self.log_tau.exp()
+        s = torch.stack(
+            [self.seg_w(self._segmented_corr(brain_enc, a)).squeeze(-1) * tau for a in audio_encs],
+            dim=1,
+        )
+        return s - s.mean(dim=1, keepdim=True)
+
+
 class CroppedAudioEncoder(nn.Module):
     """Wraps an audio encoder and applies symmetric centre crop [:, bw:-bw, :]."""
 
@@ -217,6 +251,7 @@ class RefCAADModel(nn.Module):
         use_onset_audio: bool = False,
         use_e7: bool = False,
         use_bilateral: bool = False,
+        n_segments: int = 1,
         n_bands: int = 4,
         band_width: int = 6,
     ) -> None:
@@ -225,6 +260,10 @@ class RefCAADModel(nn.Module):
             raise ValueError(f"n_eeg_ch must be >= 1, got {n_eeg_ch}")
         if use_bilateral and n_eeg_ch % 2 != 0:
             raise ValueError(f"use_bilateral=True requires even n_eeg_ch, got {n_eeg_ch}")
+        if int(n_segments) < 1:
+            raise ValueError(f"n_segments must be >= 1, got {n_segments}")
+        if use_multilag and int(n_segments) > 1:
+            raise ValueError("Cannot combine use_multilag=True with n_segments > 1")
         if norm_mode not in ("group", "step_layer"):
             raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
 
@@ -237,6 +276,7 @@ class RefCAADModel(nn.Module):
         self.use_onset_audio = bool(use_onset_audio)
         self.use_e7 = bool(use_e7)
         self.use_bilateral = bool(use_bilateral)
+        self.n_segments = int(n_segments)
         self.n_bands = int(n_bands)
         self.modalities = ("eeg",)
         self.couple_mod = "eeg"
@@ -281,6 +321,8 @@ class RefCAADModel(nn.Module):
         self.audio_encoder = CroppedAudioEncoder(aud_enc, self.receptive_field)
         if self.use_multilag:
             self.head: StableCouplingHead = StableMultiLagCouplingHead(D_common, lags=lags)
+        elif self.n_segments > 1:
+            self.head = SegmentedCouplingHead(D_common, n_segments=self.n_segments)
         else:
             self.head = StableCouplingHead(D_common)
         self.adversary = AudioOnlyAdversary(D_common) if adversary else None

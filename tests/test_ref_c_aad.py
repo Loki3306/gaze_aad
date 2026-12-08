@@ -565,3 +565,26 @@ def test_ref_c_bilateral_crop_zero_eeg_and_asymmetry():
     # Zero EEG must produce exact zero coupling logits (h_L == h_R -> h_diff=0, h_sum=const over time)
     out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
     assert float(out_zero["couple_logits"].abs().max()) <= 1e-6
+
+
+@pytest.mark.parametrize("n_seg", [3, 5])
+def test_ref_c_segmented_pooling_crop_zero_eeg_and_local_norm(n_seg: int):
+    from src.models.ref_c_aad import RefCAADModel
+
+    with pytest.raises(ValueError, match="Cannot combine use_multilag"):
+        RefCAADModel(n_eeg_ch=6, use_multilag=True, n_segments=n_seg)
+
+    torch.manual_seed(41)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode="group", n_segments=n_seg)
+    model.eval()
+
+    bsz, n_t, k_cands = 2, 640, 4
+    eeg = torch.randn(bsz, n_t, 6)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(k_cands)]
+    out = model(eeg=eeg, audio=audio)
+    assert out["cropped_seq_len"] == 578
+    assert out["couple_logits"].shape == (bsz, k_cands)
+
+    # Zero EEG must produce exact zero coupling logits across all segments
+    out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
+    assert float(out_zero["couple_logits"].abs().max()) <= 1e-6

@@ -459,6 +459,7 @@ def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
             use_onset_audio=args.use_onset,
             use_e7=args.use_e7,
             use_bilateral=args.use_bilateral,
+            n_segments=args.n_segments,
         ).to(device)
         model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
         model.eval()
@@ -600,6 +601,7 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
             use_onset_audio=args.use_onset,
             use_e7=args.use_e7,
             use_bilateral=args.use_bilateral,
+            n_segments=args.n_segments,
         ).to(device)
         model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
         model.eval()
@@ -680,6 +682,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append("e7")
     if args.use_bilateral:
         feat_tags.append("bilat")
+    if args.n_segments > 1:
+        feat_tags.append(f"seg{args.n_segments}")
     if args.use_onset:
         feat_tags.append("a1a")
     if args.align_mode != "legacy":
@@ -751,6 +755,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             use_onset_audio=args.use_onset,
             use_e7=args.use_e7,
             use_bilateral=args.use_bilateral,
+            n_segments=args.n_segments,
         ).to(device)
         if args.init_dir is not None:
             init_ckpt = Path(args.init_dir) / f"fold_{fold_num:02d}.pt"
@@ -966,6 +971,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "lags": list(args.lags) if args.use_multilag else [0],
         "use_e7": args.use_e7,
         "use_bilateral": args.use_bilateral,
+        "n_segments": args.n_segments,
         "use_onset": args.use_onset,
         "align_mode": args.align_mode,
         "lambda_nce": args.lambda_nce,
@@ -1077,6 +1083,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ckpt-dir", default=None)
     p.add_argument("--use-e7", action="store_true")
     p.add_argument("--use-bilateral", action="store_true")
+    p.add_argument("--n-segments", type=int, default=1)
     p.add_argument("--use-onset", action="store_true")
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad"])
     p.add_argument("--init-dir", default=None)
