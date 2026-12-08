@@ -464,6 +464,8 @@ def run_conf_003(args: argparse.Namespace) -> dict[str, Any]:
 
     all_cond_names = (*ZERO_ABLATION_CONDS, *REAL_ABLATION_CONDS, *EXT_CONTEXT_CONDS)
     pooled_logits: dict[str, list[np.ndarray]] = {c: [] for c in all_cond_names}
+    pooled_preds: dict[str, list[np.ndarray]] = {c: [] for c in all_cond_names}
+    pooled_fold_accs: dict[str, list[float]] = {c: [] for c in all_cond_names}
     pooled_raw_scores_abs: dict[str, list[float]] = {c: [] for c in all_cond_names}
     pooled_labels: list[np.ndarray] = []
     pooled_groups: list[np.ndarray] = []
@@ -610,6 +612,8 @@ def run_conf_003(args: argparse.Namespace) -> dict[str, Any]:
             sc = score_coupling_condition(head, b_in, a_in, y_te)
             fold_scores[cname] = sc
             pooled_logits[cname].append(sc["couple_logits"])
+            pooled_preds[cname].append(sc["preds"])
+            pooled_fold_accs[cname].append(sc["coupling_only_acc"])
             pooled_raw_scores_abs[cname].append(sc["mean_abs_coupling_score"])
 
         # Verify Condition 2: exact mathematical zero in float64 (float32 CouplingHead.corr has ULP amplification when eps=1e-6)
@@ -812,15 +816,16 @@ def run_conf_003(args: argparse.Namespace) -> dict[str, Any]:
     pooled_cond_summary: dict[str, dict[str, Any]] = {}
     for cname in all_cond_names:
         lg_all = np.concatenate(pooled_logits[cname], axis=0)
-        if cname.endswith("_constant_eeg"):
-            lg_clean = np.zeros_like(lg_all)
-        else:
-            lg_clean = np.where(np.max(np.abs(lg_all), axis=1, keepdims=True) <= 1e-4, 0.0, lg_all)
-        preds = np.argmax(lg_clean, axis=1)
+        preds = np.concatenate(pooled_preds[cname], axis=0)
+        pooled_acc = float(np.mean(preds == all_y))
+        weighted_acc = float(np.average(pooled_fold_accs[cname], weights=fold_weights))
+        assert abs(pooled_acc - weighted_acc) <= 1e-12, (
+            f"Pooled vs weighted fold acc mismatch for {cname}: {pooled_acc:.6f} vs {weighted_acc:.6f}"
+        )
         k_cands = lg_all.shape[1]
         raw_abs = float(sum(w * v for w, v in zip(fold_weights, pooled_raw_scores_abs[cname])) / max(1, sum(fold_weights)))
         pooled_cond_summary[cname] = {
-            "coupling_only_acc": float(np.mean(preds == all_y)),
+            "coupling_only_acc": pooled_acc,
             "coupling_logit_std": float(np.std(lg_all)),
             "per_window_logit_std": float(np.mean(np.std(lg_all, axis=1))),
             "coupling_logit_rms": float(np.sqrt(np.mean(lg_all ** 2))),

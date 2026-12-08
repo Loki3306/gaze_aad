@@ -11,9 +11,9 @@ import torch.nn.functional as F
 
 def resolve_boundary_width(n_t: int, receptive_field: int) -> int:
     """Derive nominal context radius from encoder receptive field, clamped safely for short T."""
-    if n_t <= 0:
+    if n_t <= 0 or int(receptive_field) <= 1:
         return 0
-    bw = max(1, (int(receptive_field) - 1) // 2)
+    bw = (int(receptive_field) - 1) // 2
     if 2 * bw >= n_t:
         bw = max(1, n_t // 4)
     if 2 * bw >= n_t:
@@ -313,6 +313,7 @@ def inspect_dilated_encoder_layers(
                 "layer_name": "spatial_conv_1x1",
                 "stage": "post_spatial_conv",
                 "cumulative_rf": 1,
+                "local_boundary_width": 0,
                 "conv_bias_rms": sc_bias_rms,
                 "gn_weight_rms": float("nan"),
                 "gn_bias_rms": float("nan"),
@@ -320,7 +321,7 @@ def inspect_dilated_encoder_layers(
                 "gn_zero_group_std_avg": float("nan"),
                 "gn_zero_boundary_std_shift": float("nan"),
                 "gn_manual_verify_max_diff": float("nan"),
-                **_summarize_stage_pair(xz.transpose(1, 2), xr.transpose(1, 2), full_rf),
+                **_summarize_stage_pair(xz.transpose(1, 2), xr.transpose(1, 2), 1),
             })
 
         cum_rf = 1
@@ -328,6 +329,7 @@ def inspect_dilated_encoder_layers(
             dilation = int(conv.dilation[0])
             ksize = int(conv.kernel_size[0])
             cum_rf += dilation * (ksize - 1)
+            local_bw = resolve_boundary_width(n_t, cum_rf)
 
             pre_r = conv(xr)
             pre_z = conv(xz)
@@ -356,8 +358,8 @@ def inspect_dilated_encoder_layers(
             post_norm_z = norm(pre_z)
             gn_verify_diff = float((post_norm_z - manual_gn).abs().max().item())
 
-            if full_bw > 0 and cur_t > 2 * full_bw:
-                cent_z = grouped_z[:, :, :, full_bw : cur_t - full_bw]
+            if local_bw > 0 and cur_t > 2 * local_bw:
+                cent_z = grouped_z[:, :, :, local_bw : cur_t - local_bw]
                 cent_std = torch.sqrt(cent_z.var(dim=(2, 3), unbiased=False, keepdim=True) + norm.eps)
                 gn_std_shift = float((g_std - cent_std).abs().mean().item())
             else:
@@ -368,6 +370,7 @@ def inspect_dilated_encoder_layers(
                 "layer_idx": i,
                 "layer_name": f"dilated_conv_{i}_d{dilation}",
                 "cumulative_rf": cum_rf,
+                "local_boundary_width": local_bw,
                 "conv_bias_rms": conv_bias_rms,
                 "gn_weight_rms": gn_w_rms,
                 "gn_bias_rms": gn_b_rms,
@@ -380,12 +383,12 @@ def inspect_dilated_encoder_layers(
             rows.append({
                 **base_meta,
                 "stage": "pre_norm",
-                **_summarize_stage_pair(pre_z.transpose(1, 2), pre_r.transpose(1, 2), full_rf),
+                **_summarize_stage_pair(pre_z.transpose(1, 2), pre_r.transpose(1, 2), cum_rf),
             })
             rows.append({
                 **base_meta,
                 "stage": "post_norm",
-                **_summarize_stage_pair(post_norm_z.transpose(1, 2), post_norm_r.transpose(1, 2), full_rf),
+                **_summarize_stage_pair(post_norm_z.transpose(1, 2), post_norm_r.transpose(1, 2), cum_rf),
             })
 
             if i < int(encoder.n_layers) - 1:
@@ -398,11 +401,11 @@ def inspect_dilated_encoder_layers(
             rows.append({
                 **base_meta,
                 "stage": "post_act",
-                **_summarize_stage_pair(post_act_z.transpose(1, 2), post_act_r.transpose(1, 2), full_rf),
+                **_summarize_stage_pair(post_act_z.transpose(1, 2), post_act_r.transpose(1, 2), cum_rf),
             })
 
-            sz_act = compute_temporal_centering_stats(post_act_z.transpose(1, 2).cpu().numpy(), full_rf)
-            sr_act = compute_temporal_centering_stats(post_act_r.transpose(1, 2).cpu().numpy(), full_rf)
+            sz_act = compute_temporal_centering_stats(post_act_z.transpose(1, 2).cpu().numpy(), cum_rf)
+            sr_act = compute_temporal_centering_stats(post_act_r.transpose(1, 2).cpu().numpy(), cum_rf)
             profiles[f"layer_{i}_d{dilation}"] = {
                 "zero_raw": sz_act["raw_rms_profile"],
                 "zero_centered": sz_act["centered_rms_profile"],
@@ -424,6 +427,7 @@ def inspect_dilated_encoder_layers(
                 "layer_name": "final_linear_proj",
                 "stage": "post_proj",
                 "cumulative_rf": full_rf,
+                "local_boundary_width": full_bw,
                 "conv_bias_rms": p_bias_rms,
                 "gn_weight_rms": float("nan"),
                 "gn_bias_rms": float("nan"),
@@ -526,12 +530,7 @@ def score_coupling_condition(
     raw_np = np.concatenate(raw_scores_list, axis=0).astype(np.float64)
     lg_np = np.concatenate(logits_list, axis=0).astype(np.float64)
     y = np.asarray(labels, dtype=np.int64)
-    is_const_b = float((brain_enc - brain_enc[:, :1, :]).abs().max().item()) == 0.0
-    if is_const_b:
-        lg_for_pred = np.zeros_like(lg_np)
-    else:
-        lg_for_pred = np.where(np.max(np.abs(lg_np), axis=1, keepdims=True) <= 1e-4, 0.0, lg_np)
-    preds = np.argmax(lg_for_pred, axis=1)
+    preds = np.argmax(lg_np, axis=1)
 
     return {
         "coupling_only_acc": float(np.mean(preds == y)),
@@ -542,6 +541,77 @@ def score_coupling_condition(
         "mean_abs_coupling_logit": float(np.mean(np.abs(lg_np))),
         "pred_dist": [float(np.mean(preds == k)) for k in range(k_cands)],
         "head_parity_max_diff": max_parity_diff,
+        "couple_logits": lg_np,
+        "preds": preds,
+    }
+
+
+def stable_pearson_corr(
+    b: torch.Tensor,
+    a: torch.Tensor,
+    eps: float = 1e-6,
+    norm_tol: float = 1e-12,
+) -> torch.Tensor:
+    """Float64 time-centred Pearson correlation that returns exact 0.0 on constant embeddings."""
+    b64 = b.detach().double()
+    a64 = a.detach().double()
+    bc = b64 - b64.mean(dim=1, keepdim=True)
+    ac = a64 - a64.mean(dim=1, keepdim=True)
+    nb = bc.norm(dim=1, keepdim=True)
+    na = ac.norm(dim=1, keepdim=True)
+    zero_mask = (nb <= norm_tol) | (na <= norm_tol)
+    b_norm = torch.where(nb > norm_tol, bc / (nb + eps), torch.zeros_like(bc))
+    a_norm = torch.where(na > norm_tol, ac / (na + eps), torch.zeros_like(ac))
+    corr = (b_norm * a_norm).sum(dim=1)
+    return torch.where(zero_mask.squeeze(1), torch.zeros_like(corr), corr)
+
+
+@torch.no_grad()
+def score_coupling_stable(
+    head: nn.Module,
+    brain_enc: torch.Tensor,
+    audio_encs: list[torch.Tensor],
+    labels: np.ndarray,
+    chunk_size: int = 512,
+    norm_tol: float = 1e-12,
+) -> dict[str, Any]:
+    """Evaluate CouplingHead with numerically stable float64 Pearson correlation."""
+    n_tot = brain_enc.shape[0]
+    k_cands = len(audio_encs)
+    if n_tot == 0:
+        return {
+            "coupling_only_acc": float("nan"),
+            "coupling_logit_rms": float("nan"),
+            "mean_abs_coupling_score": float("nan"),
+            "pred_dist": [float("nan")] * k_cands,
+            "couple_logits": np.empty((0, k_cands), dtype=np.float64),
+            "preds": np.empty((0,), dtype=np.int64),
+        }
+
+    w64 = head.w.weight.detach().double().view(1, -1)
+    scale64 = float(head.log_tau.detach().double().exp().item())
+    raw_list, lg_list = [], []
+    for s0 in range(0, n_tot, chunk_size):
+        s1 = min(s0 + chunk_size, n_tot)
+        b_sub = brain_enc[s0:s1]
+        a_sub = [a[s0:s1] for a in audio_encs]
+        raw_s = torch.stack(
+            [(stable_pearson_corr(b_sub, a_k, norm_tol=norm_tol) * w64).sum(dim=1) * scale64 for a_k in a_sub],
+            dim=1,
+        )
+        lg = raw_s - raw_s.mean(dim=1, keepdim=True)
+        raw_list.append(raw_s.cpu().numpy())
+        lg_list.append(lg.cpu().numpy())
+
+    raw_np = np.concatenate(raw_list, axis=0)
+    lg_np = np.concatenate(lg_list, axis=0)
+    y = np.asarray(labels, dtype=np.int64)
+    preds = np.argmax(lg_np, axis=1)
+    return {
+        "coupling_only_acc": float(np.mean(preds == y)),
+        "coupling_logit_rms": float(np.sqrt(np.mean(lg_np ** 2))),
+        "mean_abs_coupling_score": float(np.mean(np.abs(raw_np))),
+        "pred_dist": [float(np.mean(preds == k)) for k in range(k_cands)],
         "couple_logits": lg_np,
         "preds": preds,
     }

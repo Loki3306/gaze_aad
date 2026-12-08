@@ -26,6 +26,7 @@ from src.evaluation.temporal_artifact_analysis import (
     make_temporally_constant,
     paired_delta_group_bootstrap,
     score_coupling_condition,
+    score_coupling_stable,
     snapshot_model_parameters,
     suppress_edges_with_center_mean,
     verify_intervention_invariance,
@@ -73,16 +74,21 @@ def test_constant_temporal_embedding_produces_zero_centered_pearson_corr():
         c = head.corr(z_const, ak)
         assert float(c.abs().max().item()) <= 1e-6
 
-    sc = score_coupling_condition(head, z_const, audio, labels)
-    assert float(np.max(np.abs(sc["couple_logits"]))) <= 1e-3
+    sc_raw = score_coupling_condition(head, z_const, audio, labels)
+    assert float(np.max(np.abs(sc_raw["couple_logits"]))) <= 1e-3
+
+    sc = score_coupling_stable(head, z_const, audio, labels)
+    assert float(np.max(np.abs(sc["couple_logits"]))) == 0.0
     assert sc["coupling_only_acc"] == pytest.approx(0.25)
 
-    # Regression: T=640 with non-dyadic constant 0.3 and high temperature still yields deterministic tie-break
+    # Regression: T=640 with non-dyadic constant 0.3 and high temperature yields exact 0.0 under stable Pearson
     head_hi = CouplingHead(d_common=16, init_tau=0.01)
     z_640_const = make_temporally_constant(torch.full((8, 640, 16), 0.3))
     aud_640 = [torch.randn(8, 640, 16) for _ in range(4)]
-    sc_hi = score_coupling_condition(head_hi, z_640_const, aud_640, labels)
-    assert float(np.max(np.abs(sc_hi["couple_logits"]))) <= 1e-3
+    sc_hi_raw = score_coupling_condition(head_hi, z_640_const, aud_640, labels)
+    assert float(np.max(np.abs(sc_hi_raw["couple_logits"]))) <= 1e-3
+    sc_hi = score_coupling_stable(head_hi, z_640_const, aud_640, labels)
+    assert float(np.max(np.abs(sc_hi["couple_logits"]))) == 0.0
     assert sc_hi["coupling_only_acc"] == pytest.approx(0.25)
 
 
