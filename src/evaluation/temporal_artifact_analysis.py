@@ -526,7 +526,11 @@ def score_coupling_condition(
     raw_np = np.concatenate(raw_scores_list, axis=0).astype(np.float64)
     lg_np = np.concatenate(logits_list, axis=0).astype(np.float64)
     y = np.asarray(labels, dtype=np.int64)
-    lg_for_pred = np.where(np.max(np.abs(lg_np), axis=1, keepdims=True) <= 1e-6, 0.0, lg_np)
+    is_const_b = float((brain_enc - brain_enc[:, :1, :]).abs().max().item()) == 0.0
+    if is_const_b:
+        lg_for_pred = np.zeros_like(lg_np)
+    else:
+        lg_for_pred = np.where(np.max(np.abs(lg_np), axis=1, keepdims=True) <= 1e-4, 0.0, lg_np)
     preds = np.argmax(lg_for_pred, axis=1)
 
     return {

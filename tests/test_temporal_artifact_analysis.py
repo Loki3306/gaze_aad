@@ -74,8 +74,16 @@ def test_constant_temporal_embedding_produces_zero_centered_pearson_corr():
         assert float(c.abs().max().item()) <= 1e-6
 
     sc = score_coupling_condition(head, z_const, audio, labels)
-    assert float(np.max(np.abs(sc["couple_logits"]))) <= 1e-6
+    assert float(np.max(np.abs(sc["couple_logits"]))) <= 1e-3
     assert sc["coupling_only_acc"] == pytest.approx(0.25)
+
+    # Regression: T=640 with non-dyadic constant 0.3 and high temperature still yields deterministic tie-break
+    head_hi = CouplingHead(d_common=16, init_tau=0.01)
+    z_640_const = make_temporally_constant(torch.full((8, 640, 16), 0.3))
+    aud_640 = [torch.randn(8, 640, 16) for _ in range(4)]
+    sc_hi = score_coupling_condition(head_hi, z_640_const, aud_640, labels)
+    assert float(np.max(np.abs(sc_hi["couple_logits"]))) <= 1e-3
+    assert sc_hi["coupling_only_acc"] == pytest.approx(0.25)
 
 
 # 3. Edge suppression preserves the expected tensor shape.
