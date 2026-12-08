@@ -254,13 +254,35 @@ def verify_ta2_initial_equivalence(
         out_base = base_model(eeg=eeg_input, audio=audio_list, spk_of_slot=spk_of_slot)
         out_ta2 = ta2_model(eeg=eeg_input, audio=audio_list, spk_of_slot=spk_of_slot)
         brain_diff = float((out_ta2["brain_enc"] - out_base["brain_enc"]).abs().max().item())
+
+        alpha = ta2_model.head.compute_alpha(out_ta2["brain_enc"])
+        corr_diffs = [
+            float(
+                (
+                    ta2_model.head.weighted_corr(out_ta2["brain_enc"], a_enc, alpha)
+                    - base_model.head.corr(out_base["brain_enc"], a_enc)
+                )
+                .abs()
+                .max()
+                .item()
+            )
+            for a_enc in out_base["audio_encs"]
+        ]
+        corr_diff = max(corr_diffs)
         couple_diff = float((out_ta2["couple_logits"] - out_base["couple_logits"]).abs().max().item())
-        if brain_diff > atol or couple_diff > atol:
+        tau_inv = float(ta2_model.head.log_tau.exp().item())
+        couple_atol = max(atol, atol * tau_inv)
+        if brain_diff > atol or corr_diff > atol or couple_diff > couple_atol:
             raise AssertionError(
                 f"TA2 initial equivalence failed: brain_diff={brain_diff:.3e}, "
-                f"couple_diff={couple_diff:.3e} > atol={atol:.3e}"
+                f"corr_diff={corr_diff:.3e} (atol={atol:.3e}), "
+                f"couple_diff={couple_diff:.3e} (couple_atol={couple_atol:.3e})"
             )
-        return {"brain_max_diff": brain_diff, "couple_max_diff": couple_diff}
+        return {
+            "brain_max_diff": brain_diff,
+            "corr_max_diff": corr_diff,
+            "couple_max_diff": couple_diff,
+        }
     finally:
         ta2_model.train(t_train)
         base_model.train(b_train)

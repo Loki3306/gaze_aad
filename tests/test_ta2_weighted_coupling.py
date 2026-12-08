@@ -45,7 +45,8 @@ def test_ta2_uniform_alpha_and_ref_b_equivalence(tmp_path) -> None:
         ta2, ref_b.e0_base, eeg, audio, spk_of_slot=spk_of_slot, atol=1e-6
     )
     assert diffs["brain_max_diff"] <= 1e-6
-    assert diffs["couple_max_diff"] <= 1e-6
+    assert diffs["corr_max_diff"] <= 1e-6
+    assert diffs["couple_max_diff"] <= max(1e-6, 1e-6 * float(ta2.head.log_tau.exp().item()))
 
 
 @pytest.mark.parametrize("mode", ["frozen_backbone", "finetune"])
