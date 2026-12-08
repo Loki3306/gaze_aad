@@ -770,3 +770,306 @@ def test_ref_c_boundary_perturbation_step_layer_vs_group():
     za_base_grp = m_ref_grp.audio_encoder(aud_base)[:, 3:-3, :]
     za_pert_grp = m_ref_grp.audio_encoder(aud_pert)[:, 3:-3, :]
     assert float((za_base_grp - za_pert_grp).abs().max()) > 1e-4
+
+
+@pytest.mark.parametrize("backbone", ["eegnet_tcn", "eeg_conformer", "graph_tcn"])
+@pytest.mark.parametrize("n_seg", [1, 5])
+def test_nextgen_backbones_shape_rf_boundary_zero_grad_and_ckpt(tmp_path, backbone: str, n_seg: int):
+    """Verify shape, RF, strict boundary independence, zero-EEG, gradients, and ckpt reload for new backbones."""
+    from src.models.ref_c_aad import RefCAADModel
+    from src.training.wave1_losses import wave1_total_loss
+
+    torch.manual_seed(83)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode="group", eeg_backbone=backbone, n_segments=n_seg)
+    pb = model.parameter_breakdown()
+    am = model.architecture_metadata()
+
+    expected_rf = {"eegnet_tcn": 57, "eeg_conformer": 19, "graph_tcn": 47}[backbone]
+    expected_range = {"eegnet_tcn": (5000, 20000), "eeg_conformer": (10000, 30000), "graph_tcn": (5000, 25000)}[backbone]
+    lo, hi = expected_range
+    assert lo <= pb["n_eeg_encoder_params"] <= hi
+    assert am["eeg_receptive_field"] == expected_rf
+    assert am["common_receptive_field"] == 63
+    assert am["eeg_norm_type"] == "step_layer"
+    assert am["eeg_norm_groups"] is None
+
+    # 1. Forward & gradient propagation with wave1_total_loss (NCE 0.3)
+    bsz, n_t, k_cands = 3, 640, 4
+    eeg = torch.randn(bsz, n_t, 6, requires_grad=True)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(k_cands)]
+    labels = torch.tensor([0, 2, 1], dtype=torch.long)
+    perms = torch.stack([torch.arange(k_cands) for _ in range(bsz)], dim=0)
+
+    model.train()
+    out_tr = model(eeg=eeg, audio=audio, spk_of_slot=perms)
+    assert out_tr["brain_enc"].shape == (bsz, 578, 16)
+    assert out_tr["cropped_seq_len"] == 578
+    assert out_tr["logits"].shape == (bsz, k_cands)
+    assert torch.isfinite(out_tr["logits"]).all()
+
+    subjects = torch.tensor([1, 1, 2], dtype=torch.long)
+    loss, _ = wave1_total_loss(
+        out_tr,
+        label=labels,
+        subject=subjects,
+        head=model.head,
+        spk_label=labels,
+        lambda_nce=0.3,
+        lambda_rank=0.0,
+        nce_tau=1.0,
+        rank_margin=0.5,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert eeg.grad is not None and torch.isfinite(eeg.grad).all() and float(eeg.grad.abs().sum()) > 0.0
+    for name, p in model.encoders["eeg"].named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Missing/NaN grad on {backbone}.{name}"
+
+    # 2. Eval-mode zero-EEG invariance & strict boundary-perturbation invariance
+    model.eval()
+    with torch.no_grad():
+        out_zero = model(eeg=torch.zeros(bsz, n_t, 6), audio=audio, spk_of_slot=perms)
+        assert float(out_zero["couple_logits"].abs().max()) <= 1e-6
+
+        eeg_clean = torch.randn(2, n_t, 6)
+        eeg_pert = eeg_clean.clone()
+        # Outer boundary samples 0:3 and 637:640 cannot reach [31:609] for RF <= 57
+        eeg_pert[:, :3, :] += 50.0
+        eeg_pert[:, 637:, :] -= 50.0
+        z1 = model.encode({"eeg": eeg_clean})["eeg"]
+        z2 = model.encode({"eeg": eeg_pert})["eeg"]
+        assert z1.shape == (2, 578, 16)
+        assert float((z1 - z2).abs().max()) <= 1e-5
+
+    # 3. Strict checkpoint save & reload equivalence
+    ckpt_p = tmp_path / f"{backbone}_s{n_seg}.pt"
+    torch.save(model.state_dict(), ckpt_p)
+    reloaded = RefCAADModel(n_eeg_ch=6, norm_mode="group", eeg_backbone=backbone, n_segments=n_seg).eval()
+    reloaded.load_state_dict(torch.load(ckpt_p, map_location="cpu"), strict=True)
+    with torch.no_grad():
+        z_rel = reloaded.encode({"eeg": eeg_clean})["eeg"]
+        assert float((z1 - z_rel).abs().max()) <= 1e-6
+
+
+def test_conformer_pre_attention_crop_and_head_variants():
+    """Prove Conformer attention cannot leak outer 0:22 / 618:640 samples and is not double-cropped."""
+    from src.models.ref_c_aad import RefCAADModel
+
+    torch.manual_seed(97)
+    for n_heads in (2, 4):
+        m = RefCAADModel(
+            n_eeg_ch=6,
+            eeg_backbone="eeg_conformer",
+            conformer_heads=n_heads,
+            conformer_dim=24,
+            n_segments=5,
+        ).eval()
+        eeg1 = torch.randn(2, 640, 6)
+        eeg2 = eeg1.clone()
+        # Stem RF = 19 (bw_stem = 9); pre-attention crop removes 31 samples -> raw [0:22] and [618:640] are unreachable
+        eeg2[:, :22, :] += 100.0
+        eeg2[:, 618:, :] -= 100.0
+        with torch.no_grad():
+            z1 = m.encode({"eeg": eeg1})["eeg"]
+            z2 = m.encode({"eeg": eeg2})["eeg"]
+            assert z1.shape == (2, 578, 16), f"Expected 578 (no double-crop), got {z1.shape}"
+            assert float((z1 - z2).abs().max()) <= 1e-5
+
+
+def test_graph_tcn_anatomical_adjacency_masking():
+    """Verify 6-electrode graph topology and strict masking of non-anatomical edges."""
+    from src.models.ref_c_aad import RefCAADModel
+
+    m = RefCAADModel(n_eeg_ch=6, eeg_backbone="graph_tcn").eval()
+    enc = m.encoders["eeg"]
+    meta = enc.architecture_metadata()
+    g_info = meta["graph_adjacency"]
+    assert g_info["n_nodes"] == 6
+    assert g_info["electrodes"] == ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
+    # 6 self-loops + 2*(2 left chain + 2 right chain + 3 homologous) = 20 directed entries
+    assert g_info["n_nonzero_mask_entries"] == 20
+
+    blk0 = enc.blocks[0]
+    with torch.no_grad():
+        blk0.edge_delta.fill_(3.0)
+        a_eff = blk0.effective_adjacency()
+        off_mask = blk0.adj_mask == 0
+        assert int(off_mask.sum().item()) == 16
+        assert float(a_eff[off_mask].abs().max().item()) == 0.0
+
+
+def test_temporal_position_analysis_trial_clustered_tables():
+    """Unit test build_temporal_position_analysis & format_temporal_position_markdown."""
+    from src.evaluation.temporal_position_analysis import (
+        build_temporal_position_analysis,
+        format_temporal_position_markdown,
+    )
+
+    rng = np.random.default_rng(101)
+    # 4 trials x 5 positions = 20 windows across 2 subjects, 2 folds
+    n_win = 20
+    trial_ids = np.repeat(np.arange(4), 5)
+    win_pos = np.tile(np.arange(5), 4)
+    subjects = np.repeat([1, 2], 10)
+    folds = np.repeat([0, 1], 10)
+    content_tids = np.array([f"eval_{t:03d}" for t in trial_ids], dtype=object)
+    spk_of_slot = np.tile(np.arange(4), (n_win, 1))
+    true_slots = np.zeros(n_win, dtype=np.int64)
+
+    # Make pos 0 wrong (slot 1 beats slot 0) and pos 1..4 correct (slot 0 wins)
+    fused_logits = rng.normal(0.0, 0.1, size=(n_win, 4))
+    for i in range(n_win):
+        if win_pos[i] == 0:
+            fused_logits[i, 1] = 2.0
+            fused_logits[i, 0] = -1.0
+        else:
+            fused_logits[i, 0] = 2.0
+            fused_logits[i, 1] = -1.0
+    couple_logits = fused_logits.copy()
+    pred_zero = np.ones(n_win, dtype=np.int64)
+
+    eeg_all = rng.normal(0.0, 1.0, size=(n_win, 64, 6)).astype(np.float32)
+    raw_aud = [rng.normal(0.0, 1.0, size=(n_win, 64, 1)).astype(np.float32) for _ in range(4)]
+    qmatch_bank = rng.normal(0.0, 1.0, size=(n_win, 4, 64)).astype(np.float32)
+
+    res = build_temporal_position_analysis(
+        folds=folds,
+        window_idx=np.arange(n_win),
+        trial_ids=trial_ids,
+        subjects=subjects,
+        content_tids=content_tids,
+        win_pos_in_trial=win_pos,
+        spk_of_slot=spk_of_slot,
+        true_slots=true_slots,
+        fused_logits=fused_logits,
+        couple_logits=couple_logits,
+        pred_slots_zero=pred_zero,
+        eeg_windows=eeg_all,
+        raw_audio_list=raw_aud,
+        qmatch_audio_bank=qmatch_bank,
+        n_boot=25,
+        seed=42,
+    )
+    assert res["by_position"][0]["fused_acc"] == pytest.approx(0.0)
+    assert res["by_position"][3]["fused_acc"] == pytest.approx(1.0)
+    assert res["summary"]["n_listeners_pos0_weaker_than_later"] == 2
+    paired_all = [r for r in res["paired_deltas"] if r["comparison"] == "pos_1to4_mean_minus_pos_0"][0]
+    assert paired_all["fused_delta"] == pytest.approx(1.0)
+    md = format_temporal_position_markdown(res, title="Pos Unit Test")
+    assert "Pos Unit Test" in md
+    assert "EEG & Candidate Audio Envelope Signal Statistics" in md
+
+
+@pytest.mark.parametrize("backbone", ["eegnet_tcn", "eeg_conformer", "graph_tcn"])
+def test_nextgen_backbones_full_runner_and_position_analysis_cpu_smoke(tmp_path, monkeypatch, backbone: str):
+    """Exercise scripts/24_train_ref_c.py training + position-analysis reload for all 3 new backbones with seg5."""
+    import json
+
+    s24 = _load_script24()
+    torch.manual_seed(109)
+
+    n_tot, n_t, k_cands = 12, 128, 4
+    eeg = torch.randn(n_tot, n_t, 6)
+    cands = torch.randn(n_tot, k_cands, n_t, 1)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2], dtype=np.int64)
+    trial_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5], dtype=np.int64)
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.F = 1
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.A = cands[idx_t]
+            self.pos = labels[idx_t]
+            self.att = labels[idx_t]
+            self.subj = torch.from_numpy(win_subjects[idx]).to(device)
+            self.eval_perm = perms[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_labels = (self.eval_perm == self.pos.unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
+    fake_data = {
+        "trial_ids": trial_ids,
+        "eeg": eeg.numpy(),
+        "audio": [cands[:, k].numpy() for k in range(k_cands)],
+    }
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: ["FC5", "T7", "CP5", "FC6", "T8", "CP6"])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: fake_data)
+    monkeypatch.setattr(
+        s24,
+        "make_candidate_bank",
+        lambda _d, **_kw: {"k": k_cands, "construction": "qmatch", "A": cands.numpy()[..., 0], "pos": labels.numpy()},
+    )
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "subject_per_window", lambda _d: win_subjects)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 8), np.arange(8, 12)))
+    monkeypatch.setattr(s24, "carve_inner_val_content", lambda _d, tr_idx, val_frac=0.2, seed=42: (tr_idx[:6], tr_idx[6:]))
+
+    out_dir = tmp_path / "outputs"
+    summary = s24.main(
+        [
+            "--norm-mode", "group",
+            "--eeg-backbone", backbone,
+            "--n-segments", "5",
+            "--lambda-nce", "0.3",
+            "--val-metric", "coupling",
+            "--out-dir", str(out_dir),
+            "--folds", "1",
+            "--epochs", "2",
+            "--batch-size", "2",
+            "--n-boot", "10",
+            "--cpu",
+        ]
+    )
+    run_dir = Path(summary["run_dir"])
+    assert backbone in run_dir.name and "seg5" in run_dir.name
+    assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
+    assert (run_dir / "TEMPORAL_POSITION_REPORT.md").exists()
+    assert (run_dir / "ref_c_pos_signal_stats.csv").exists()
+
+    meta = json.loads((run_dir / "ref_c_experiment_metadata.json").read_text(encoding="utf-8"))
+    assert meta["eeg_backbone"] == backbone
+    assert meta["n_segments"] == 5
+    assert meta["eeg_norm_type"] == "step_layer"
+    assert meta["parameter_breakdown"]["n_total_params"] == meta["n_params"]
+
+    pos_res = s24.main(
+        [
+            "--position-analysis-only",
+            "--eeg-backbone", backbone,
+            "--n-segments", "5",
+            "--ckpt-dir", str(run_dir),
+            "--out-dir", str(out_dir),
+            "--folds", "1",
+            "--n-boot", "10",
+            "--cpu",
+        ]
+    )
+    assert pos_res["task"] == "ref_c_pos_analysis"
+    assert (Path(pos_res["run_dir"]) / "TEMPORAL_POSITION_REPORT.md").exists()

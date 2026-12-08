@@ -41,7 +41,11 @@ from src.evaluation.temporal_artifact_analysis import (
     snapshot_model_parameters,
     verify_intervention_invariance,
 )
-from src.models.ref_c_aad import RefCAADModel
+from src.evaluation.temporal_position_analysis import (
+    build_temporal_position_analysis,
+    format_temporal_position_markdown,
+)
+from src.models.ref_c_aad import VALID_EEG_BACKBONES, RefCAADModel
 from src.models.wave1_aad import audio_only_probe_multiview, make_multiview_candidate_bank
 from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
@@ -453,15 +457,7 @@ def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
         _, inner_vl = carve_inner_val_content(data, tr_idx, val_frac=0.2, seed=args.seed + f_num)
         vl_gpu = h16.MultiViewGPUSplitTensors(data, bank, inner_vl, device, train=False)
 
-        model = RefCAADModel(
-            n_eeg_ch=len(selected_channels),
-            norm_mode=args.norm_mode,
-            eeg_backbone=args.eeg_backbone,
-            use_onset_audio=args.use_onset,
-            use_e7=args.use_e7,
-            use_bilateral=args.use_bilateral,
-            n_segments=args.n_segments,
-        ).to(device)
+        model = _build_ref_c_model(args, len(selected_channels), device)
         model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
         model.eval()
 
@@ -566,6 +562,89 @@ def _run_and_save_error_audit(
     return audit_tables
 
 
+def _build_ref_c_model(args: argparse.Namespace, n_eeg_ch: int, device: torch.device) -> RefCAADModel:
+    """Construct RefCAADModel consistently across training, lag-sweep, error-audit, and position-analysis."""
+    return RefCAADModel(
+        n_eeg_ch=n_eeg_ch,
+        norm_mode=args.norm_mode,
+        eeg_backbone=args.eeg_backbone,
+        use_multilag=args.use_multilag,
+        lags=tuple(args.lags),
+        use_onset_audio=args.use_onset,
+        use_e7=args.use_e7,
+        use_bilateral=args.use_bilateral,
+        n_segments=args.n_segments,
+        conformer_heads=args.conformer_heads,
+        conformer_dim=args.conformer_dim,
+    ).to(device)
+
+
+def _run_and_save_position_analysis(
+    out_dir: Path,
+    data: dict[str, Any],
+    bank: dict[str, Any],
+    win_subjects: np.ndarray,
+    win_content: np.ndarray,
+    fold_audit_records: list[dict[str, Any]],
+    n_boot: int = 500,
+    seed: int = 42,
+    title: str = "Within-Trial Temporal Position Diagnostic",
+) -> dict[str, Any]:
+    """Compute and persist trial-clustered within-trial temporal position tables and report."""
+    folds_arr = np.concatenate(
+        [np.full(len(r["te_idx"]), int(r["fold"]), dtype=np.int64) for r in fold_audit_records],
+        axis=0,
+    )
+    window_idx_arr = np.concatenate(
+        [np.asarray(r["te_idx"], dtype=np.int64) for r in fold_audit_records],
+        axis=0,
+    )
+    trial_ids_arr = np.asarray(data["trial_ids"][window_idx_arr], dtype=np.int64)
+    subjects_arr = np.asarray(win_subjects[window_idx_arr], dtype=np.int64)
+    content_tids_arr = np.asarray(win_content[window_idx_arr])
+    win_pos_arr = np.concatenate(
+        [compute_within_trial_window_positions(data["trial_ids"], r["te_idx"]) for r in fold_audit_records],
+        axis=0,
+    )
+    spk_of_slot_arr = np.concatenate([r["perms"] for r in fold_audit_records], axis=0)
+    true_slots_arr = np.concatenate([r["labels"] for r in fold_audit_records], axis=0)
+    fused_logits_arr = np.concatenate([r["fused_logits"] for r in fold_audit_records], axis=0)
+    couple_logits_arr = np.concatenate([r["couple_logits"] for r in fold_audit_records], axis=0)
+    pred_zero_arr = np.concatenate([r["pred_zero"] for r in fold_audit_records], axis=0)
+
+    pos_tables = build_temporal_position_analysis(
+        folds=folds_arr,
+        window_idx=window_idx_arr,
+        trial_ids=trial_ids_arr,
+        subjects=subjects_arr,
+        content_tids=content_tids_arr,
+        win_pos_in_trial=win_pos_arr,
+        spk_of_slot=spk_of_slot_arr,
+        true_slots=true_slots_arr,
+        fused_logits=fused_logits_arr,
+        couple_logits=couple_logits_arr,
+        pred_slots_zero=pred_zero_arr,
+        eeg_windows=data.get("eeg"),
+        raw_audio_list=data.get("audio"),
+        qmatch_audio_bank=bank.get("A"),
+        n_boot=n_boot,
+        seed=seed,
+    )
+
+    _write_csv(out_dir / "ref_c_pos_summary.csv", pos_tables["by_position"])
+    if pos_tables["paired_deltas"]:
+        _write_csv(out_dir / "ref_c_pos_paired_deltas.csv", pos_tables["paired_deltas"])
+    _write_csv(out_dir / "ref_c_pos_by_listener.csv", pos_tables["by_listener"])
+    _write_csv(out_dir / "ref_c_pos_by_speaker.csv", pos_tables["by_speaker"])
+    _write_csv(out_dir / "ref_c_pos_by_fold.csv", pos_tables["by_fold"])
+    _write_csv(out_dir / "ref_c_pos_signal_stats.csv", pos_tables["signal_stats"])
+    (out_dir / "TEMPORAL_POSITION_REPORT.md").write_text(
+        format_temporal_position_markdown(pos_tables, title=title),
+        encoding="utf-8",
+    )
+    return pos_tables
+
+
 @torch.no_grad()
 def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
     """Run full error-distribution audit on frozen Ref-C checkpoints without retraining."""
@@ -594,17 +673,7 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
         _, te_idx = get_official_split_windows(data, f_info)
         te_gpu = h16.MultiViewGPUSplitTensors(data, bank, te_idx, device, train=False)
 
-        model = RefCAADModel(
-            n_eeg_ch=len(selected_channels),
-            norm_mode=args.norm_mode,
-            eeg_backbone=args.eeg_backbone,
-            use_multilag=args.use_multilag,
-            lags=tuple(args.lags),
-            use_onset_audio=args.use_onset,
-            use_e7=args.use_e7,
-            use_bilateral=args.use_bilateral,
-            n_segments=args.n_segments,
-        ).to(device)
+        model = _build_ref_c_model(args, len(selected_channels), device)
         model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
         model.eval()
 
@@ -625,10 +694,13 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
             "pred_fused": audit["real_eeg"]["preds"],
             "pred_couple": audit["real_couple_preds"],
             "pred_zero": audit["zero_eeg"]["preds"],
+            "fused_logits": audit["real_fused_logits"],
+            "couple_logits": audit["real_couple_logits"],
         })
 
     out_root = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs")
-    out_dir = out_root / f"ref_c_error_audit_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    tag_task = "ref_c_pos_analysis" if getattr(args, "position_analysis_only", False) else "ref_c_error_audit"
+    out_dir = out_root / f"{tag_task}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir.mkdir(parents=True, exist_ok=True)
     audit_tables = _run_and_save_error_audit(
         out_dir,
@@ -638,8 +710,19 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
         fold_audit_records,
         title=f"Ref-C Error-Distribution Audit ({Path(args.ckpt_dir).name})",
     )
+    pos_tables = _run_and_save_position_analysis(
+        out_dir,
+        data,
+        bank,
+        win_subjects,
+        win_content,
+        fold_audit_records,
+        n_boot=args.n_boot,
+        seed=args.seed,
+        title=f"Within-Trial Temporal Position Analysis ({Path(args.ckpt_dir).name})",
+    )
     summary = {
-        "task": "ref_c_error_audit",
+        "task": tag_task,
         "run_dir": str(out_dir),
         "ckpt_dir": str(args.ckpt_dir),
         "summary": audit_tables["summary"],
@@ -647,6 +730,7 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
         "by_speaker": audit_tables["by_speaker"],
         "confusion_matrix": audit_tables["confusion_matrix"],
         "by_win_pos": audit_tables["by_win_pos"],
+        "position_analysis": pos_tables,
     }
     (out_dir / "ref_c_error_audit_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     logger.info(
@@ -735,6 +819,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     pooled_fold_accs: dict[str, list[float]] = {c: [] for c in AUDIT_INTERVENTIONS}
     fold_audit_records: list[dict[str, Any]] = []
 
+    param_breakdown: dict[str, int] = {}
+    arch_meta: dict[str, Any] = {}
     n_params = 0
     n_eeg_encoder_params = 0
     receptive_field_val = 0
@@ -742,6 +828,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     eeg_norm_groups: int | None = None
     cropped_len_val = 0
     max_param_drift = 0.0
+    infer_elapsed_sec = 0.0
+    infer_windows_total = 0
 
     for fold_info in folds:
         fold_num = int(fold_info["fold"])
@@ -754,31 +842,19 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         sampler = SubjectBatchSampler(win_subjects[inner_tr], args.batch_size, seed=args.seed + fold_num)
 
         set_seed(h12._mode_seed(args.seed + fold_num, "eeg"))
-        model = RefCAADModel(
-            n_eeg_ch=len(selected_channels),
-            norm_mode=args.norm_mode,
-            eeg_backbone=args.eeg_backbone,
-            use_multilag=args.use_multilag,
-            lags=tuple(args.lags),
-            use_onset_audio=args.use_onset,
-            use_e7=args.use_e7,
-            use_bilateral=args.use_bilateral,
-            n_segments=args.n_segments,
-        ).to(device)
+        model = _build_ref_c_model(args, len(selected_channels), device)
         if args.init_dir is not None:
             init_ckpt = Path(args.init_dir) / f"fold_{fold_num:02d}.pt"
             if not init_ckpt.exists():
                 raise FileNotFoundError(f"Missing --init-dir checkpoint: {init_ckpt}")
             model.load_base_checkpoint(init_ckpt, map_location=device)
-        n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        n_eeg_encoder_params = sum(p.numel() for p in model.encoders["eeg"].parameters() if p.requires_grad)
+        param_breakdown = model.parameter_breakdown()
+        arch_meta = model.architecture_metadata()
+        n_params = param_breakdown["n_total_params"]
+        n_eeg_encoder_params = param_breakdown["n_eeg_encoder_params"]
         receptive_field_val = model.receptive_field
-        eeg_receptive_field_val = int(model.encoders["eeg"].receptive_field)
-        eeg_norm_groups = (
-            None
-            if args.norm_mode == "step_layer"
-            else (1 if args.eeg_backbone == "msr_tcn" else min(4, int(model.encoders["eeg"].out_channels)))
-        )
+        eeg_receptive_field_val = arch_meta["eeg_receptive_field"]
+        eeg_norm_groups = arch_meta["eeg_norm_groups"]
 
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
@@ -817,8 +893,11 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         ckpt_hashes[f"fold_{fold_num:02d}"] = compute_file_sha256(ckpt_path)
         param_snap = snapshot_model_parameters(model)
 
-        # Official Evaluator battery on 578-sample cropped representations
+        # Official Evaluator battery on 578-sample cropped representations + inference latency timing
+        t_inf0 = time.perf_counter()
         ev = Evaluator(model, list(te_gpu.iter_eval_batches(256)), device, strata={"trial": data["trial_ids"][te_idx]})
+        infer_elapsed_sec += time.perf_counter() - t_inf0
+        infer_windows_total += len(te_idx)
         cropped_len_val = int(ev.embs["eeg"].shape[1])
         ev_res = ev.battery(n_shuffle=20, include_metrics=True)
 
@@ -852,6 +931,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "pred_fused": audit["real_eeg"]["preds"],
             "pred_couple": audit["real_couple_preds"],
             "pred_zero": audit["zero_eeg"]["preds"],
+            "fused_logits": audit["real_fused_logits"],
+            "couple_logits": audit["real_couple_logits"],
         })
 
         for cname in AUDIT_INTERVENTIONS:
@@ -977,12 +1058,26 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         fold_audit_records,
         title=f"Ref-C Error-Distribution Audit ({run_id})",
     )
+    pos_analysis_tables = _run_and_save_position_analysis(
+        run_dir,
+        data,
+        bank,
+        win_subjects,
+        win_content,
+        fold_audit_records,
+        n_boot=args.n_boot,
+        seed=args.seed,
+        title=f"Within-Trial Temporal Position Diagnostic ({run_id})",
+    )
 
+    infer_ms_per_win = (1000.0 * infer_elapsed_sec / max(infer_windows_total, 1))
     meta_out = {
         "run_id": run_id,
         "experiment": "Ref-C",
         "norm_mode": args.norm_mode,
         "eeg_backbone": args.eeg_backbone,
+        "conformer_heads": args.conformer_heads,
+        "conformer_dim": args.conformer_dim,
         "use_multilag": args.use_multilag,
         "lags": list(args.lags) if args.use_multilag else [0],
         "use_e7": args.use_e7,
@@ -1000,6 +1095,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "montage": args.montage,
         "ref_mode": args.ref_mode,
         "split_mode": args.split_mode,
+        "folds_evaluated": [int(f["fold"]) for f in folds],
         "window_sec": args.window_sec,
         "hop_sec": args.hop_sec,
         "seed": args.seed,
@@ -1010,15 +1106,37 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "patience": args.patience,
         "n_params": n_params,
         "n_eeg_encoder_params": n_eeg_encoder_params,
+        "parameter_breakdown": param_breakdown,
         "receptive_field": receptive_field_val,
+        "common_receptive_field": receptive_field_val,
         "eeg_receptive_field": eeg_receptive_field_val,
+        "eeg_norm_type": arch_meta.get("eeg_norm_type"),
+        "audio_norm_type": arch_meta.get("audio_norm_type"),
         "eeg_norm_groups": eeg_norm_groups,
+        "temporal_mixing_type": arch_meta.get("temporal_mixing_type"),
+        "attention_config": arch_meta.get("attention_config"),
+        "graph_adjacency": arch_meta.get("graph_adjacency"),
+        "kernel_sizes": arch_meta.get("kernel_sizes"),
+        "dilations": arch_meta.get("dilations"),
+        "pre_cropped_in_encoder": arch_meta.get("pre_cropped_in_encoder"),
         "cropped_seq_len": cropped_len_val,
+        "preprocessing": {
+            "notch_hz": 60.0,
+            "bandpass_hz": [1.0, 40.0],
+            "target_fs_hz": 64,
+            "eeg_zscore_scope": "full_unmasked_trial",
+            "audio_candidate_bank": bank.get("construction", "qmatch"),
+            "ref_mode": args.ref_mode,
+            "montage": args.montage,
+            "selected_channels": selected_channels,
+            "align_mode": args.align_mode,
+        },
         "checkpoint_sha256": ckpt_hashes,
         "frozen_eval_param_drift": max_param_drift,
         "hf_revision_pinned": PINNED_REVISION,
         "audio_only_probe": probe,
         "elapsed_sec": round(time.time() - t_start, 2),
+        "inference_latency_ms_per_window": round(infer_ms_per_win, 4),
         "env": collect_environment_metadata(str(REPO_ROOT)),
     }
     (run_dir / "ref_c_experiment_metadata.json").write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
@@ -1037,6 +1155,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "fold_metrics": fold_rows,
         "subject_metrics": subject_rows,
         "error_audit_summary": error_audit_tables["summary"],
+        "position_analysis_summary": pos_analysis_tables["summary"],
     }
     (run_dir / "ref_c_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -1089,7 +1208,9 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Ref-C boundary-free EEG-only AAD with anti-cheating audit")
     p.add_argument("--norm-mode", default="group", choices=["group", "step_layer"])
-    p.add_argument("--eeg-backbone", default="ref_c", choices=["ref_c", "msr_tcn"])
+    p.add_argument("--eeg-backbone", default="ref_c", choices=list(VALID_EEG_BACKBONES))
+    p.add_argument("--conformer-heads", type=int, default=4)
+    p.add_argument("--conformer-dim", type=int, default=24)
     p.add_argument("--lambda-nce", type=float, default=0.0)
     p.add_argument("--lambda-rank", type=float, default=0.0)
     p.add_argument("--nce-tau", type=float, default=1.0)
@@ -1100,6 +1221,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lags", type=int, nargs="+", default=[0, 4, 8, 12, 16])
     p.add_argument("--lag-sweep-only", action="store_true")
     p.add_argument("--error-audit-only", action="store_true")
+    p.add_argument("--position-analysis-only", action="store_true")
     p.add_argument("--ckpt-dir", default=None)
     p.add_argument("--use-e7", action="store_true")
     p.add_argument("--use-bilateral", action="store_true")
@@ -1131,7 +1253,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
     if args.lag_sweep_only:
         return run_ref_c_lag_diagnostic(args)
-    if args.error_audit_only:
+    if args.error_audit_only or args.position_analysis_only:
+        if not args.ckpt_dir:
+            flag = "--position-analysis-only" if args.position_analysis_only else "--error-audit-only"
+            raise ValueError(f"--ckpt-dir is required when {flag} is set")
         return run_ref_c_error_audit(args)
     if args.seeds:
         results = {}

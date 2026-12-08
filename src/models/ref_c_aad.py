@@ -15,6 +15,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.models.eeg_backbones import (
+    EEGConformerEncoder,
+    EEGNetTCNEncoder,
+    GraphTCNEncoder,
+)
 from src.models.maestro_classification import (
     N_EEG_CH,
     N_SPEAKERS,
@@ -24,6 +29,14 @@ from src.models.maestro_classification import (
 )
 from src.models.multiband_eeg_residual import MultibandEEGResidualBranch
 from src.models.wave1_aad import MultiViewEnvelopeAudioEncoder
+
+VALID_EEG_BACKBONES: tuple[str, ...] = (
+    "ref_c",
+    "msr_tcn",
+    "eegnet_tcn",
+    "eeg_conformer",
+    "graph_tcn",
+)
 
 
 def compute_crop_width(n_t: int, receptive_field: int) -> int:
@@ -349,6 +362,8 @@ class RefCAADModel(nn.Module):
         n_segments: int = 1,
         n_bands: int = 4,
         band_width: int = 6,
+        conformer_heads: int = 4,
+        conformer_dim: int = 24,
     ) -> None:
         super().__init__()
         if n_eeg_ch < 1:
@@ -361,8 +376,8 @@ class RefCAADModel(nn.Module):
             raise ValueError("Cannot combine use_multilag=True with n_segments > 1")
         if norm_mode not in ("group", "step_layer"):
             raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
-        if eeg_backbone not in ("ref_c", "msr_tcn"):
-            raise ValueError(f"eeg_backbone must be 'ref_c' or 'msr_tcn', got '{eeg_backbone}'")
+        if eeg_backbone not in VALID_EEG_BACKBONES:
+            raise ValueError(f"eeg_backbone must be one of {VALID_EEG_BACKBONES}, got '{eeg_backbone}'")
 
         self.mode = "eeg"
         self.D_common = D_common
@@ -370,37 +385,19 @@ class RefCAADModel(nn.Module):
         self.n_eeg_ch = n_eeg_ch
         self.norm_mode = norm_mode
         self.eeg_backbone = eeg_backbone
+        self.layers = int(layers)
         self.use_multilag = bool(use_multilag)
         self.use_onset_audio = bool(use_onset_audio)
         self.use_e7 = bool(use_e7)
         self.use_bilateral = bool(use_bilateral)
         self.n_segments = int(n_segments)
         self.n_bands = int(n_bands)
+        self.conformer_heads = int(conformer_heads)
+        self.conformer_dim = int(conformer_dim)
         self.modalities = ("eeg",)
         self.couple_mod = "eeg"
 
         enc_cls = DilatedEncoder if norm_mode == "group" else StepNormDilatedEncoder
-        enc_in_ch = (n_eeg_ch // 2) if self.use_bilateral else n_eeg_ch
-        if eeg_backbone == "msr_tcn":
-            eeg_enc: nn.Module = MSRTcnEEGEncoder(
-                in_channels=enc_in_ch,
-                spatial_filters=D_eeg,
-                branch_width=12,
-                kernels=(3, 7, 15),
-                dilations=(1, 3),
-                norm_mode=norm_mode,
-                dropout=dropout,
-            )
-        else:
-            eeg_enc = enc_cls(
-                in_channels=enc_in_ch,
-                spatial_filters=spatial_filters,
-                dilation_filters=D_eeg,
-                layers=layers,
-                spatial=True,
-                direction=direction,
-                dropout=dropout,
-            )
         if self.use_onset_audio:
             aud_enc: nn.Module = MultiViewEnvelopeAudioEncoder(
                 D_common=D_common,
@@ -419,6 +416,49 @@ class RefCAADModel(nn.Module):
                 dropout=dropout,
             )
             aud_rf = int(aud_enc.receptive_field)
+
+        enc_in_ch = (n_eeg_ch // 2) if self.use_bilateral else n_eeg_ch
+        if eeg_backbone == "msr_tcn":
+            eeg_enc: nn.Module = MSRTcnEEGEncoder(
+                in_channels=enc_in_ch,
+                spatial_filters=D_eeg,
+                branch_width=12,
+                kernels=(3, 7, 15),
+                dilations=(1, 3),
+                norm_mode=norm_mode,
+                dropout=dropout,
+            )
+        elif eeg_backbone == "eegnet_tcn":
+            eeg_enc = EEGNetTCNEncoder(
+                in_channels=enc_in_ch,
+                out_channels=D_eeg,
+                dropout=max(0.1, float(dropout)),
+            )
+        elif eeg_backbone == "eeg_conformer":
+            eeg_enc = EEGConformerEncoder(
+                in_channels=enc_in_ch,
+                out_channels=D_eeg,
+                d_model=self.conformer_dim,
+                n_heads=self.conformer_heads,
+                crop_receptive_field=aud_rf,
+                dropout=float(dropout),
+            )
+        elif eeg_backbone == "graph_tcn":
+            eeg_enc = GraphTCNEncoder(
+                in_channels=enc_in_ch,
+                out_channels=D_eeg,
+                dropout=float(dropout),
+            )
+        else:
+            eeg_enc = enc_cls(
+                in_channels=enc_in_ch,
+                spatial_filters=spatial_filters,
+                dilation_filters=D_eeg,
+                layers=layers,
+                spatial=True,
+                direction=direction,
+                dropout=dropout,
+            )
 
         assert int(eeg_enc.receptive_field) <= aud_rf, (
             f"EEG receptive field ({eeg_enc.receptive_field}) must be <= audio receptive field ({aud_rf})"
@@ -489,6 +529,58 @@ class RefCAADModel(nn.Module):
             raise ValueError("use_e7=True but multiband EEG tensor was not provided")
         return eeg_raw, eeg_bands
 
+    def parameter_breakdown(self) -> dict[str, int]:
+        """Return trainable parameter counts across model subsystems."""
+        def _cnt(mod: nn.Module | None) -> int:
+            return 0 if mod is None else sum(p.numel() for p in mod.parameters() if p.requires_grad)
+
+        return {
+            "n_total_params": _cnt(self),
+            "n_eeg_encoder_params": _cnt(self.encoders["eeg"]),
+            "n_eeg_proj_params": _cnt(self.projs["eeg"]),
+            "n_audio_encoder_params": _cnt(self.audio_encoder),
+            "n_coupling_head_params": _cnt(self.head),
+            "n_spatial_head_params": _cnt(self.spatial_heads),
+            "n_adversary_params": _cnt(self.adversary),
+            "n_spectral_branch_params": _cnt(self.spectral_branch) + (1 if self.gamma_s is not None else 0),
+        }
+
+    def architecture_metadata(self) -> dict[str, Any]:
+        """Return machine-readable backbone, normalization, receptive-field, and topology metadata."""
+        enc = self.encoders["eeg"]
+        if hasattr(enc, "architecture_metadata"):
+            base = dict(enc.architecture_metadata())
+        elif self.eeg_backbone == "msr_tcn":
+            base = {
+                "eeg_norm_type": self.norm_mode,
+                "eeg_norm_groups": None if self.norm_mode == "step_layer" else 1,
+                "temporal_mixing_type": "multiscale_residual_tcn",
+                "attention_config": None,
+                "graph_adjacency": None,
+                "kernel_sizes": [3, 7, 15],
+                "dilations": [1, 3],
+            }
+        else:
+            base = {
+                "eeg_norm_type": self.norm_mode,
+                "eeg_norm_groups": None if self.norm_mode == "step_layer" else min(4, int(enc.out_channels)),
+                "temporal_mixing_type": "dilated_conv_tcn",
+                "attention_config": None,
+                "graph_adjacency": None,
+                "kernel_sizes": [3],
+                "dilations": [2 ** i for i in range(self.layers)],
+            }
+        base.update({
+            "eeg_backbone": self.eeg_backbone,
+            "audio_norm_type": "group" if self.use_onset_audio else self.norm_mode,
+            "eeg_receptive_field": int(enc.receptive_field),
+            "common_receptive_field": int(self.receptive_field),
+            "pre_cropped_in_encoder": bool(getattr(enc, "outputs_cropped", False)),
+            "n_segments": int(self.n_segments),
+            "use_bilateral": bool(self.use_bilateral),
+        })
+        return base
+
     def encode_uncropped(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
         out: dict[str, torch.Tensor] = {}
         x = inputs.get("eeg")
@@ -504,12 +596,18 @@ class RefCAADModel(nn.Module):
                 z = self.projs["eeg"](self.encoders["eeg"](eeg_raw))
             if self.spectral_branch is not None and self.gamma_s is not None:
                 assert eeg_bands is not None
-                z = z + self.gamma_s * self.spectral_branch(eeg_bands)
+                sb = self.spectral_branch(eeg_bands)
+                if getattr(self.encoders["eeg"], "outputs_cropped", False):
+                    bw = compute_crop_width(int(sb.shape[1]), self.receptive_field)
+                    sb = sb[:, bw:-bw, :].contiguous() if bw > 0 else sb
+                z = z + self.gamma_s * sb
             out["eeg"] = z
         return out
 
     def encode(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
         raw = self.encode_uncropped(inputs)
+        if getattr(self.encoders["eeg"], "outputs_cropped", False):
+            return raw
         out: dict[str, torch.Tensor] = {}
         for k, v in raw.items():
             bw = compute_crop_width(int(v.shape[1]), self.receptive_field)

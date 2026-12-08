@@ -1,0 +1,272 @@
+{
+  "schema_version": "1.0.0",
+  "dataset_protocol": {
+    "dataset": "aspire-osu/maestro-eeg-dataset",
+    "hf_revision_pinned": "534710be3a1132a83774bb6a80b7bf3f69a6d511",
+    "split_mode": "within_subject_trial_disjoint_5fold",
+    "montage": "temporal_6ch_fc_cp",
+    "channels": ["FC5", "T7", "CP5", "FC6", "T8", "CP6"],
+    "window_sec": 10.0,
+    "hop_sec": 5.0,
+    "n_windows_total": 8000,
+    "n_trials_total": 1600,
+    "n_listeners": 16,
+    "n_classes": 4
+  },
+  "baseline_hierarchy": [
+    {
+      "experiment_id": "B0_ref_c_group_seg1",
+      "run_id": "ref_c_groupnorm_nce0.3_rank0_temporal_6ch_fc_cp_good_subset_car_within_w10_h5_s42_20261208T212103Z",
+      "status": "verified",
+      "eeg_backbone": "ref_c",
+      "n_segments": 1,
+      "norm_mode": "group",
+      "eeg_norm_type": "group",
+      "eeg_norm_groups": 4,
+      "strict_eeg_boundary_independent": false,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 9678,
+        "n_eeg_encoder_params": 3752,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 17,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 63,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": {
+        "pooled_10s_fused_acc": 0.3886,
+        "pooled_10s_couple_acc": 0.3899,
+        "trial_30s_fused_acc": 0.4950,
+        "trial_30s_couple_acc": 0.5050,
+        "fold_accs": [0.3506, 0.3956, 0.4013, 0.3812, 0.4144],
+        "fold_std": 0.0218,
+        "listener_mean": 0.3886,
+        "listener_std": 0.0590,
+        "listener_min": 0.2720,
+        "listener_max": 0.5100,
+        "win_pos_fused_accs": [0.3419, 0.3875, 0.4006, 0.4088, 0.4044],
+        "negative_controls": {
+          "zero_eeg": 0.2500,
+          "shuffled_eeg": 0.2497,
+          "same_subj_diff_trial": 0.2461,
+          "time_shift": 0.2549,
+          "wrong_labels": 0.2049,
+          "mismatched_audio": 0.2435,
+          "zero_brain_emb": 0.2500,
+          "audio_only_probe": 0.2600
+        }
+      }
+    },
+    {
+      "experiment_id": "B0_ref_c_group_seg5_current_best",
+      "run_id": "ref_c_groupnorm_nce0.3_rank0_seg5_temporal_6ch_fc_cp_good_subset_car_within_w10_h5_s42_20261208T221057Z",
+      "status": "verified",
+      "eeg_backbone": "ref_c",
+      "n_segments": 5,
+      "norm_mode": "group",
+      "eeg_norm_type": "group",
+      "eeg_norm_groups": 4,
+      "strict_eeg_boundary_independent": false,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 9758,
+        "n_eeg_encoder_params": 3752,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 97,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 63,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": {
+        "pooled_10s_fused_acc": 0.3945,
+        "pooled_10s_couple_acc": 0.3952,
+        "trial_30s_fused_acc": null,
+        "trial_30s_couple_acc": null,
+        "fold_accs": [0.3937, 0.3794, 0.3931, 0.3956, 0.4106],
+        "fold_std": 0.0099,
+        "listener_mean": 0.3945,
+        "listener_std": 0.0599,
+        "listener_min": 0.2880,
+        "listener_max": 0.5120,
+        "win_pos_fused_accs": [0.3362, 0.3850, 0.4044, 0.4238, 0.4231],
+        "negative_controls": {
+          "zero_eeg": 0.2500,
+          "shuffled_eeg": 0.2452,
+          "mismatched_audio": 0.2422,
+          "audio_only_probe": 0.2600
+        }
+      }
+    },
+    {
+      "experiment_id": "B0_msr_tcn_group_seg1_rejected",
+      "run_id": "ref_c_groupnorm_nce0.3_rank0_msr_tcn_temporal_6ch_fc_cp_good_subset_car_within_w10_h5_s42_20261208T222845Z",
+      "status": "rejected",
+      "eeg_backbone": "msr_tcn",
+      "n_segments": 1,
+      "norm_mode": "group",
+      "eeg_norm_type": "group",
+      "eeg_norm_groups": 1,
+      "strict_eeg_boundary_independent": false,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 16990,
+        "n_eeg_encoder_params": 11064,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 17,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 57,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": {
+        "pooled_10s_fused_acc": 0.2944,
+        "fold_accs": [0.2969, 0.2644, 0.3044, 0.3287, 0.2775],
+        "negative_controls": {
+          "zero_eeg": 0.2500,
+          "shuffled_eeg": 0.2509,
+          "mismatched_audio": 0.2496,
+          "audio_only_probe": 0.2600
+        }
+      }
+    },
+    {
+      "experiment_id": "B0_ref_c_step_layer_seg5_strict_baseline",
+      "run_id": null,
+      "status": "pending",
+      "eeg_backbone": "ref_c",
+      "n_segments": 5,
+      "norm_mode": "step_layer",
+      "eeg_norm_type": "step_layer",
+      "eeg_norm_groups": null,
+      "strict_eeg_boundary_independent": true,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 9758,
+        "n_eeg_encoder_params": 3752,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 97,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 63,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": null
+    }
+  ],
+  "experiments": [
+    {
+      "experiment_id": "E1_eegnet_tcn_seg5",
+      "run_id": null,
+      "status": "pending",
+      "eeg_backbone": "eegnet_tcn",
+      "n_segments": 5,
+      "norm_mode": "group",
+      "eeg_norm_type": "step_layer",
+      "eeg_norm_groups": null,
+      "strict_eeg_boundary_independent": true,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 17026,
+        "n_eeg_encoder_params": 11020,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 97,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 57,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": null
+    },
+    {
+      "experiment_id": "E2_eeg_conformer_seg5",
+      "run_id": null,
+      "status": "pending",
+      "eeg_backbone": "eeg_conformer",
+      "n_segments": 5,
+      "norm_mode": "group",
+      "eeg_norm_type": "step_layer",
+      "eeg_norm_groups": null,
+      "strict_eeg_boundary_independent": true,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 27566,
+        "n_eeg_encoder_params": 21560,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 97,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 19,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": null
+    },
+    {
+      "experiment_id": "E3_graph_tcn_seg5",
+      "run_id": null,
+      "status": "pending",
+      "eeg_backbone": "graph_tcn",
+      "n_segments": 5,
+      "norm_mode": "group",
+      "eeg_norm_type": "step_layer",
+      "eeg_norm_groups": null,
+      "strict_eeg_boundary_independent": true,
+      "seed": 42,
+      "lambda_nce": 0.3,
+      "val_metric": "coupling",
+      "parameter_counts": {
+        "n_total_params": 16414,
+        "n_eeg_encoder_params": 10408,
+        "n_eeg_proj_params": 272,
+        "n_audio_encoder_params": 3360,
+        "n_coupling_head_params": 97,
+        "n_spatial_head_params": 1188,
+        "n_adversary_params": 1089
+      },
+      "receptive_fields": {
+        "eeg_receptive_field": 47,
+        "common_receptive_field": 63,
+        "cropped_seq_len": 578
+      },
+      "metrics": null
+    }
+  ]
+}

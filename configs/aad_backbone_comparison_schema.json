@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MAESTRO AAD Backbone Comparison Record Schema",
+  "description": "Machine-readable schema for recording and comparing controlled EEG-only AAD backbone experiments on MAESTRO.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "baseline_hierarchy",
+    "experiments"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "dataset_protocol": {
+      "type": "object",
+      "properties": {
+        "dataset": { "type": "string", "const": "aspire-osu/maestro-eeg-dataset" },
+        "hf_revision_pinned": { "type": "string", "const": "534710be3a1132a83774bb6a80b7bf3f69a6d511" },
+        "split_mode": { "type": "string", "const": "within_subject_trial_disjoint_5fold" },
+        "montage": { "type": "string", "const": "temporal_6ch_fc_cp" },
+        "channels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "window_sec": { "type": "number", "const": 10.0 },
+        "hop_sec": { "type": "number", "const": 5.0 },
+        "n_windows_total": { "type": "integer", "const": 8000 },
+        "n_trials_total": { "type": "integer", "const": 1600 },
+        "n_listeners": { "type": "integer", "const": 16 },
+        "n_classes": { "type": "integer", "const": 4 }
+      }
+    },
+    "baseline_hierarchy": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/experiment_record" }
+    },
+    "experiments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/experiment_record" }
+    }
+  },
+  "$defs": {
+    "experiment_record": {
+      "type": "object",
+      "required": [
+        "experiment_id",
+        "status",
+        "eeg_backbone",
+        "n_segments",
+        "norm_mode",
+        "eeg_norm_type",
+        "parameter_counts",
+        "receptive_fields"
+      ],
+      "properties": {
+        "experiment_id": { "type": "string" },
+        "run_id": { "type": ["string", "null"] },
+        "status": {
+          "type": "string",
+          "enum": ["verified", "rejected", "pending"]
+        },
+        "eeg_backbone": {
+          "type": "string",
+          "enum": ["ref_c", "msr_tcn", "eegnet_tcn", "eeg_conformer", "graph_tcn"]
+        },
+        "n_segments": { "type": "integer", "enum": [1, 3, 5] },
+        "norm_mode": { "type": "string", "enum": ["group", "step_layer"] },
+        "eeg_norm_type": { "type": "string", "enum": ["group", "step_layer"] },
+        "eeg_norm_groups": { "type": ["integer", "null"] },
+        "strict_eeg_boundary_independent": { "type": "boolean" },
+        "seed": { "type": "integer" },
+        "lambda_nce": { "type": "number" },
+        "val_metric": { "type": "string" },
+        "parameter_counts": {
+          "type": "object",
+          "required": ["n_total_params", "n_eeg_encoder_params"],
+          "properties": {
+            "n_total_params": { "type": "integer" },
+            "n_eeg_encoder_params": { "type": "integer" },
+            "n_eeg_proj_params": { "type": "integer" },
+            "n_audio_encoder_params": { "type": "integer" },
+            "n_coupling_head_params": { "type": "integer" },
+            "n_spatial_head_params": { "type": "integer" },
+            "n_adversary_params": { "type": "integer" }
+          }
+        },
+        "receptive_fields": {
+          "type": "object",
+          "required": ["eeg_receptive_field", "common_receptive_field", "cropped_seq_len"],
+          "properties": {
+            "eeg_receptive_field": { "type": "integer" },
+            "common_receptive_field": { "type": "integer" },
+            "cropped_seq_len": { "type": "integer" }
+          }
+        },
+        "metrics": {
+          "type": ["object", "null"],
+          "properties": {
+            "pooled_10s_fused_acc": { "type": "number" },
+            "pooled_10s_couple_acc": { "type": "number" },
+            "trial_30s_fused_acc": { "type": ["number", "null"] },
+            "trial_30s_couple_acc": { "type": ["number", "null"] },
+            "fold_accs": {
+              "type": "array",
+              "items": { "type": "number" }
+            },
+            "fold_std": { "type": "number" },
+            "listener_mean": { "type": "number" },
+            "listener_std": { "type": "number" },
+            "listener_min": { "type": "number" },
+            "listener_max": { "type": "number" },
+            "win_pos_fused_accs": {
+              "type": ["array", "null"],
+              "items": { "type": "number" }
+            },
+            "negative_controls": {
+              "type": "object",
+              "properties": {
+                "zero_eeg": { "type": "number" },
+                "shuffled_eeg": { "type": "number" },
+                "same_subj_diff_trial": { "type": ["number", "null"] },
+                "time_shift": { "type": ["number", "null"] },
+                "wrong_labels": { "type": ["number", "null"] },
+                "mismatched_audio": { "type": "number" },
+                "zero_brain_emb": { "type": ["number", "null"] },
+                "audio_only_probe": { "type": "number" }
+              }
+            },
+            "elapsed_sec": { "type": ["number", "null"] },
+            "inference_latency_ms_per_window": { "type": ["number", "null"] }
+          }
+        }
+      }
+    }
+  }
+}
