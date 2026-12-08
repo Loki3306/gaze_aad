@@ -49,6 +49,19 @@ def test_ta2_uniform_alpha_and_ref_b_equivalence(tmp_path) -> None:
     assert diffs["couple_max_diff"] <= max(1e-6, 1e-6 * float(ta2.head.log_tau.exp().item()))
 
 
+def test_ta2_weighted_corr_no_catastrophic_cancellation() -> None:
+    from src.models.maestro_classification import CouplingHead
+    from src.models.ta2_weighted_coupling import WeightedCouplingHead
+
+    torch.manual_seed(0)
+    b = torch.full((4, 640, 16), 10.0) + torch.randn(4, 640, 16) * 1e-5
+    a = torch.randn(4, 640, 16)
+    alpha = torch.softmax(torch.zeros(4, 640, 1), dim=1)
+    c_base = CouplingHead.corr(b, a)
+    c_ta2 = WeightedCouplingHead().weighted_corr(b, a, alpha)
+    assert float((c_base - c_ta2).abs().max().item()) <= 1e-6
+
+
 @pytest.mark.parametrize("mode", ["frozen_backbone", "finetune"])
 def test_ta2_immediate_gradient_flow_and_frozen_protection(mode: str) -> None:
     torch.manual_seed(17)

@@ -71,16 +71,21 @@ class WeightedCouplingHead(nn.Module):
     def weighted_corr(
         self, b: torch.Tensor, a: torch.Tensor, alpha: torch.Tensor
     ) -> torch.Tensor:
-        """Weighted Pearson correlation over time using EEG-conditioned alpha (B, T, 1)."""
+        """Weighted Pearson correlation over time using EEG-conditioned alpha (B, T, 1).
+
+        Parameterized via delta_alpha = alpha - 1/T around the unweighted mean/norm so
+        uniform alpha = 1/T avoids float32 catastrophic cancellation on low-variance channels.
+        """
         n_t = float(b.shape[1])
-        mu_b = (alpha * b).sum(dim=1, keepdim=True)
-        mu_a = (alpha * a).sum(dim=1, keepdim=True)
+        delta_alpha = alpha - (1.0 / n_t)
+        mu_b = b.mean(dim=1, keepdim=True) + (delta_alpha * b).sum(dim=1, keepdim=True)
+        mu_a = a.mean(dim=1, keepdim=True) + (delta_alpha * a).sum(dim=1, keepdim=True)
         b_c = b - mu_b
         a_c = a - mu_a
-        norm_b = torch.sqrt((alpha * b_c.pow(2)).sum(dim=1) * n_t) + 1e-6
-        norm_a = torch.sqrt((alpha * a_c.pow(2)).sum(dim=1) * n_t) + 1e-6
-        cov = (alpha * b_c * a_c).sum(dim=1) * n_t
-        return cov / (norm_b * norm_a)
+        alpha_s = 1.0 + delta_alpha * n_t
+        norm_b = torch.sqrt((alpha_s * b_c.pow(2)).sum(dim=1)) + 1e-6
+        norm_a = torch.sqrt((alpha_s * a_c.pow(2)).sum(dim=1)) + 1e-6
+        return (alpha_s * (b_c / norm_b.unsqueeze(1)) * (a_c / norm_a.unsqueeze(1))).sum(dim=1)
 
     def score_from_corr(self, c: torch.Tensor) -> torch.Tensor:
         return self.w(c).squeeze(-1) * self.log_tau.exp()
