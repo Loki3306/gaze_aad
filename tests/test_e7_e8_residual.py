@@ -287,3 +287,16 @@ def test_e7_e8_runner_cpu_smoke(tmp_path, monkeypatch, exp_name: str) -> None:
     assert summary["folds"][0]["eq_brain_diff"] <= 1e-6
     assert summary["folds"][0]["eq_couple_diff"] <= 1e-6
 
+
+def test_load_wave1_prefixed_ref_b_checkpoint(tmp_path) -> None:
+    from src.models.wave1_aad import Wave1AADModel
+
+    w1 = Wave1AADModel(n_eeg_ch=6)
+    ckpt = tmp_path / "fold_00.pt"
+    torch.save(w1.state_dict(), ckpt)
+
+    res = E7E8ResidualAADModel(use_e7=True, use_e8=False, n_eeg_ch=6)
+    res.load_base_checkpoint(ckpt)
+    for k, v in w1.e0_base.state_dict().items():
+        assert torch.equal(res.e0_model.state_dict()[k], v)
+

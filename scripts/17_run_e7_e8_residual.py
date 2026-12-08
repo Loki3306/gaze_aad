@@ -39,6 +39,7 @@ from src.evaluation.montage_comparison import compute_per_subject_accuracy
 from src.splits.official_split_loader import load_loso_splits, load_within_splits
 from src.models.e7_e8_residual_model import (
     E7E8ResidualAADModel,
+    extract_e0_state_dict,
     verify_initial_equivalence,
 )
 from src.models.maestro_classification import AADModel
@@ -335,7 +336,10 @@ def run_e7_e8_experiment(args: argparse.Namespace) -> dict[str, Any]:
                 raise FileNotFoundError(f"Missing base checkpoint: {ckpt_base}")
             model.load_base_checkpoint(ckpt_base, map_location=device)
             base_model = AADModel(mode="eeg", n_eeg_ch=len(selected_channels)).to(device)
-            base_model.load_state_dict(torch.load(ckpt_base, map_location=device), strict=True)
+            base_model.load_state_dict(
+                extract_e0_state_dict(torch.load(ckpt_base, map_location=device)),
+                strict=True,
+            )
             n_eq = min(16, vl_gpu.N)
             eq_metrics = verify_initial_equivalence(
                 model,

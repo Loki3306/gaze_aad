@@ -99,7 +99,7 @@ class E7E8ResidualAADModel(nn.Module):
 
     def load_base_checkpoint(self, ckpt_path: str | Path, map_location: Any = None) -> None:
         state = torch.load(ckpt_path, map_location=map_location)
-        self.e0_model.load_state_dict(state, strict=True)
+        self.e0_model.load_state_dict(extract_e0_state_dict(state), strict=True)
 
     def _residual_modules(self) -> list[nn.Module]:
         mods: list[nn.Module] = []
@@ -241,6 +241,16 @@ class E7E8ResidualAADModel(nn.Module):
             logits = slot if logits is None else logits + slot
         out["logits"] = logits
         return out
+
+
+def extract_e0_state_dict(state: dict[str, Any]) -> dict[str, Any]:
+    """Normalize plain AADModel, Wave1AADModel (e0_base.*), or residual (e0_model.*) checkpoints."""
+    for prefix in ("e0_base.", "e0_model."):
+        if any(k.startswith(prefix) for k in state):
+            return {
+                k[len(prefix) :]: v for k, v in state.items() if k.startswith(prefix)
+            }
+    return state
 
 
 @torch.no_grad()
