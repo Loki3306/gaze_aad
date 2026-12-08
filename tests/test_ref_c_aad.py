@@ -316,7 +316,7 @@ def test_ref_c_lag_diagnostic_inner_val_only_smoke(tmp_path, monkeypatch):
     assert res["best_inner_val_lag_ms"] in s24.LAG_SWEEP_MS
 
 
-@pytest.mark.parametrize("extra_flag", ["--use-e7", "--use-onset", "--use-multilag"])
+@pytest.mark.parametrize("extra_flag", ["--use-e7", "--use-onset", "--use-multilag", "--use-bilateral"])
 def test_ref_c_e7_onset_multilag_runner_cpu_smoke(tmp_path, monkeypatch, extra_flag: str):
     s24 = _load_script24()
     torch.manual_seed(17)
@@ -538,3 +538,30 @@ def test_ref_c_error_audit_only_cpu_smoke(tmp_path, monkeypatch):
         "ref_c_error_audit_summary.json",
     ):
         assert (run_dir / fname).exists(), f"Missing {fname}"
+
+
+def test_ref_c_bilateral_crop_zero_eeg_and_asymmetry():
+    from src.models.ref_c_aad import RefCAADModel
+
+    with pytest.raises(ValueError, match="even n_eeg_ch"):
+        RefCAADModel(n_eeg_ch=5, use_bilateral=True)
+
+    torch.manual_seed(31)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode="group", use_bilateral=True)
+    model.eval()
+
+    bsz, n_t, k_cands = 2, 640, 4
+    eeg = torch.randn(bsz, n_t, 6)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(k_cands)]
+    out = model(eeg=eeg, audio=audio)
+    assert out["cropped_seq_len"] == 578
+    assert out["couple_logits"].shape == (bsz, k_cands)
+
+    # Swapping Left (0:3) and Right (3:6) hemispheres flips h_L - h_R and changes brain_enc
+    eeg_swapped = torch.cat([eeg[..., 3:], eeg[..., :3]], dim=-1)
+    out_swap = model(eeg=eeg_swapped, audio=audio)
+    assert not torch.allclose(out["brain_enc"], out_swap["brain_enc"], atol=1e-4)
+
+    # Zero EEG must produce exact zero coupling logits (h_L == h_R -> h_diff=0, h_sum=const over time)
+    out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
+    assert float(out_zero["couple_logits"].abs().max()) <= 1e-6

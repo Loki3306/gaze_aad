@@ -216,12 +216,15 @@ class RefCAADModel(nn.Module):
         lags: Sequence[int] = (0, 4, 8, 12, 16),
         use_onset_audio: bool = False,
         use_e7: bool = False,
+        use_bilateral: bool = False,
         n_bands: int = 4,
         band_width: int = 6,
     ) -> None:
         super().__init__()
         if n_eeg_ch < 1:
             raise ValueError(f"n_eeg_ch must be >= 1, got {n_eeg_ch}")
+        if use_bilateral and n_eeg_ch % 2 != 0:
+            raise ValueError(f"use_bilateral=True requires even n_eeg_ch, got {n_eeg_ch}")
         if norm_mode not in ("group", "step_layer"):
             raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
 
@@ -233,13 +236,15 @@ class RefCAADModel(nn.Module):
         self.use_multilag = bool(use_multilag)
         self.use_onset_audio = bool(use_onset_audio)
         self.use_e7 = bool(use_e7)
+        self.use_bilateral = bool(use_bilateral)
         self.n_bands = int(n_bands)
         self.modalities = ("eeg",)
         self.couple_mod = "eeg"
 
         enc_cls = DilatedEncoder if norm_mode == "group" else StepNormDilatedEncoder
+        enc_in_ch = (n_eeg_ch // 2) if self.use_bilateral else n_eeg_ch
         eeg_enc = enc_cls(
-            in_channels=n_eeg_ch,
+            in_channels=enc_in_ch,
             spatial_filters=spatial_filters,
             dilation_filters=D_eeg,
             layers=layers,
@@ -271,7 +276,8 @@ class RefCAADModel(nn.Module):
         self.boundary_width = (self.receptive_field - 1) // 2
 
         self.encoders = nn.ModuleDict({"eeg": eeg_enc})
-        self.projs = nn.ModuleDict({"eeg": nn.Linear(D_eeg, D_common)})
+        proj_in_dim = (2 * D_eeg) if self.use_bilateral else D_eeg
+        self.projs = nn.ModuleDict({"eeg": nn.Linear(proj_in_dim, D_common)})
         self.audio_encoder = CroppedAudioEncoder(aud_enc, self.receptive_field)
         if self.use_multilag:
             self.head: StableCouplingHead = StableMultiLagCouplingHead(D_common, lags=lags)
@@ -335,7 +341,14 @@ class RefCAADModel(nn.Module):
         x = inputs.get("eeg")
         if x is not None:
             eeg_raw, eeg_bands = self._split_eeg_inputs(x, inputs.get("eeg_bands"))
-            z = self.projs["eeg"](self.encoders["eeg"](eeg_raw))
+            if self.use_bilateral:
+                half = self.n_eeg_ch // 2
+                h_l = self.encoders["eeg"](eeg_raw[..., :half])
+                h_r = self.encoders["eeg"](eeg_raw[..., half:])
+                h_bi = torch.cat([h_l - h_r, h_l + h_r], dim=-1)
+                z = self.projs["eeg"](h_bi)
+            else:
+                z = self.projs["eeg"](self.encoders["eeg"](eeg_raw))
             if self.spectral_branch is not None and self.gamma_s is not None:
                 assert eeg_bands is not None
                 z = z + self.gamma_s * self.spectral_branch(eeg_bands)
