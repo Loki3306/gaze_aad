@@ -72,14 +72,15 @@ class WeightedCouplingHead(nn.Module):
         self, b: torch.Tensor, a: torch.Tensor, alpha: torch.Tensor
     ) -> torch.Tensor:
         """Weighted Pearson correlation over time using EEG-conditioned alpha (B, T, 1)."""
+        n_t = float(b.shape[1])
         mu_b = (alpha * b).sum(dim=1, keepdim=True)
         mu_a = (alpha * a).sum(dim=1, keepdim=True)
         b_c = b - mu_b
         a_c = a - mu_a
-        var_b = (alpha * b_c.pow(2)).sum(dim=1)
-        var_a = (alpha * a_c.pow(2)).sum(dim=1)
-        cov = (alpha * b_c * a_c).sum(dim=1)
-        return cov / (torch.sqrt(var_b * var_a) + self.eps)
+        norm_b = torch.sqrt((alpha * b_c.pow(2)).sum(dim=1) * n_t) + 1e-6
+        norm_a = torch.sqrt((alpha * a_c.pow(2)).sum(dim=1) * n_t) + 1e-6
+        cov = (alpha * b_c * a_c).sum(dim=1) * n_t
+        return cov / (norm_b * norm_a)
 
     def score_from_corr(self, c: torch.Tensor) -> torch.Tensor:
         return self.w(c).squeeze(-1) * self.log_tau.exp()
