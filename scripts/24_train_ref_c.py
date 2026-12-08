@@ -37,6 +37,7 @@ from src.evaluation.temporal_artifact_analysis import (
     verify_intervention_invariance,
 )
 from src.models.ref_c_aad import RefCAADModel
+from src.models.wave1_aad import audio_only_probe_multiview, make_multiview_candidate_bank
 from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
 from src.preprocessing.montage import resolve_montage_channels
@@ -82,6 +83,51 @@ def _load_h16():
     return mod
 
 
+def _load_h17():
+    p = REPO_ROOT / "scripts" / "17_run_e7_e8_residual.py"
+    spec = importlib.util.spec_from_file_location("e7_e8_residual_17_rc", p)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+LAG_SWEEP_MS: tuple[int, ...] = (0, 50, 100, 150, 200, 250, 300, 400)
+
+
+def _compute_trial_aggregated_accuracy(
+    fused_logits: np.ndarray,
+    couple_logits: np.ndarray,
+    spk_of_slot: np.ndarray,
+    labels: np.ndarray,
+    trial_ids: np.ndarray,
+) -> dict[str, float]:
+    """Un-permute slot logits per window to canonical speaker IDs and sum per trial_id."""
+    n_win = fused_logits.shape[0]
+    row_idx = np.arange(n_win)[:, None]
+    can_fused = np.zeros_like(fused_logits)
+    can_couple = np.zeros_like(couple_logits)
+    can_fused[row_idx, spk_of_slot] = fused_logits
+    can_couple[row_idx, spk_of_slot] = couple_logits
+    can_true = spk_of_slot[np.arange(n_win), labels]
+
+    uniq_t = np.unique(trial_ids)
+    fused_ok, couple_ok = 0, 0
+    for tid in uniq_t:
+        m = trial_ids == tid
+        t_true = int(can_true[m][0])
+        if int(np.argmax(can_fused[m].sum(axis=0))) == t_true:
+            fused_ok += 1
+        if int(np.argmax(can_couple[m].sum(axis=0))) == t_true:
+            couple_ok += 1
+    n_t = max(len(uniq_t), 1)
+    return {
+        "trial_fused_acc": float(fused_ok / n_t),
+        "trial_couple_acc": float(couple_ok / n_t),
+        "n_trials": int(len(uniq_t)),
+    }
+
+
 def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
@@ -98,7 +144,9 @@ def _run_ref_c_epoch(
     optimizer: torch.optim.Optimizer,
     lambda_nce: float = 0.0,
     lambda_rank: float = 0.0,
+    nce_tau: float = 1.0,
     rank_margin: float = 0.5,
+    w_aux: float = 0.3,
 ) -> float:
     model.train(True)
     total_l, nb = 0.0, 0
@@ -120,9 +168,11 @@ def _run_ref_c_epoch(
             label,
             tr_gpu.subj[b],
             model.head,
+            cfg={"w_aux": w_aux},
             spk_label=tr_gpu.att[b],
             lambda_nce=lambda_nce,
             lambda_rank=lambda_rank,
+            nce_tau=nce_tau,
             rank_margin=rank_margin,
         )
         optimizer.zero_grad(set_to_none=True)
@@ -225,6 +275,7 @@ def _run_anti_cheating_audit(
         for k in AUDIT_INTERVENTIONS
     }
     labels_all: list[np.ndarray] = []
+    perms_all: list[np.ndarray] = []
     audio_max_diff = 0.0
     spk_max_diff = 0.0
 
@@ -285,10 +336,13 @@ def _run_anti_cheating_audit(
             store[cname]["fused"].append(out["logits"].cpu().numpy())
 
         labels_all.append(label.cpu().numpy())
+        perms_all.append(ref_spk_of_slot.cpu().numpy())
 
     y = np.concatenate(labels_all, axis=0)
+    perms_np = np.concatenate(perms_all, axis=0)
     out_dict: dict[str, Any] = {
         "labels": y,
+        "perms": perms_np,
         "audio_max_abs_diff": audio_max_diff,
         "spk_of_slot_max_abs_diff": spk_max_diff,
     }
@@ -304,7 +358,148 @@ def _run_anti_cheating_audit(
             "fused_logit_rms": float(np.sqrt(np.mean(f_lg ** 2))),
             "preds": preds,
         }
+        if cname == "real_eeg":
+            out_dict["real_fused_logits"] = f_lg
+            out_dict["real_couple_logits"] = c_lg
+            wrong_y = (y + 1) % f_lg.shape[1]
+            out_dict["wrong_labels_acc"] = float(np.mean(preds == wrong_y))
     return out_dict
+
+
+def _load_ref_c_dataset_and_bank(
+    args: argparse.Namespace,
+    cdir: Path,
+    seed: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Build Ref-C dataset (with optional E7 multiband) and candidate bank (with optional A1a onset)."""
+    if args.use_e7:
+        h17 = _load_h17()
+        data = h17.build_e7_multiband_dataset(
+            montage=args.montage,
+            ref_mode=args.ref_mode,
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+            cache_dir=cdir,
+        )
+        n_w, n_t = data["eeg"].shape[0], data["eeg"].shape[1]
+        data["eeg"] = np.ascontiguousarray(
+            np.concatenate([data["eeg"], data["eeg_bands"].reshape(n_w, n_t, -1)], axis=-1),
+            dtype=np.float32,
+        )
+    else:
+        data = build_eeg_subset_dataset(
+            montage=args.montage,
+            ref_mode=args.ref_mode,
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+            cache_dir=cdir,
+            align_mode=args.align_mode,
+        )
+
+    base_bank = make_candidate_bank(
+        data,
+        construction="qmatch",
+        window_sec=args.window_sec,
+        hop_sec=args.hop_sec,
+        seed=seed,
+    )
+    win_content = content_per_window(data)
+    if args.use_onset:
+        bank = make_multiview_candidate_bank(data, base_bank, use_onset=True)
+        probe = audio_only_probe_multiview(bank, win_content, seed=seed)
+        if not probe.get("passed_shortcut_gate", probe["accuracy"] <= 0.28):
+            raise RuntimeError(f"Multi-view audio failed shortcut gate: {probe}")
+    else:
+        bank = base_bank
+        probe = audio_only_probe(bank, win_content, seed=seed)
+        assert probe["accuracy"] <= 0.28, f"Audio-only probe exceeded shortcut gate: {probe['accuracy']:.4f}"
+    return data, bank, probe
+
+
+@torch.no_grad()
+def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
+    """Zero-training lag sweep (0..400 ms) on frozen Ref-C checkpoints using inner_vl only."""
+    if not args.ckpt_dir:
+        raise ValueError("--ckpt-dir is required when --lag-sweep-only is set")
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    cdir = get_default_cache_dir(args.cache_dir)
+    h16 = _load_h16()
+    selected_channels = resolve_montage_channels(args.montage)
+
+    data, bank, _ = _load_ref_c_dataset_and_bank(args, cdir, seed=args.seed)
+    folds = load_within_splits(cache_dir=cdir)
+    if args.folds is not None:
+        fset = set(args.folds)
+        folds = [f for f in folds if int(f["fold"]) in fset]
+
+    lag_samples = [(ms, int(round(ms * 64.0 / 1000.0))) for ms in LAG_SWEEP_MS]
+    couple_per_lag: dict[int, list[float]] = {ms: [] for ms in LAG_SWEEP_MS}
+    fused_per_lag: dict[int, list[float]] = {ms: [] for ms in LAG_SWEEP_MS}
+    fold_details: dict[str, Any] = {}
+
+    for f_info in folds:
+        f_num = int(f_info["fold"])
+        ckpt = Path(args.ckpt_dir) / f"fold_{f_num:02d}.pt"
+        if not ckpt.exists():
+            raise FileNotFoundError(f"Missing Ref-C checkpoint: {ckpt}")
+        tr_idx, _ = get_official_split_windows(data, f_info)
+        _, inner_vl = carve_inner_val_content(data, tr_idx, val_frac=0.2, seed=args.seed + f_num)
+        vl_gpu = h16.MultiViewGPUSplitTensors(data, bank, inner_vl, device, train=False)
+
+        model = RefCAADModel(
+            n_eeg_ch=len(selected_channels),
+            norm_mode=args.norm_mode,
+            use_onset_audio=args.use_onset,
+            use_e7=args.use_e7,
+        ).to(device)
+        model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
+        model.eval()
+
+        eeg_emb = model.encode({"eeg": vl_gpu.eeg})["eeg"]
+        aud_embs = [model.audio_encoder(vl_gpu.eval_cands[:, k]) for k in range(vl_gpu.K)]
+        slot = torch.gather(model.spatial_heads["eeg"](eeg_emb), 1, vl_gpu.eval_perm)
+
+        f_lag_c, f_lag_f = {}, {}
+        n_t_c = int(eeg_emb.shape[1])
+        for ms, samp in lag_samples:
+            if samp == 0:
+                lg = model.head(eeg_emb, aud_embs)
+            else:
+                s_scores = torch.stack(
+                    [model.head.score_from_corr(model.head.corr(eeg_emb[:, samp:], a[:, : n_t_c - samp])) for a in aud_embs],
+                    dim=1,
+                )
+                lg = s_scores - s_scores.mean(dim=1, keepdim=True)
+            acc_c = float((lg.argmax(1) == vl_gpu.eval_labels).float().mean())
+            acc_f = float(((lg + slot).argmax(1) == vl_gpu.eval_labels).float().mean())
+            couple_per_lag[ms].append(acc_c)
+            fused_per_lag[ms].append(acc_f)
+            f_lag_c[str(ms)] = acc_c
+            f_lag_f[str(ms)] = acc_f
+        fold_details[str(f_num)] = {"coupling_only": f_lag_c, "fused": f_lag_f}
+        logger.info("Ref-C A3-diag Fold %02d inner_vl coupling lag accs: %s", f_num, f_lag_c)
+
+    agg_c = {str(ms): {"mean": float(np.mean(v)), "std": float(np.std(v))} for ms, v in couple_per_lag.items()}
+    agg_f = {str(ms): {"mean": float(np.mean(v)), "std": float(np.std(v))} for ms, v in fused_per_lag.items()}
+    best_ms = max(LAG_SWEEP_MS, key=lambda m: float(np.mean(couple_per_lag[m])))
+
+    out_root = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs")
+    out_dir = out_root / f"ref_c_a3_diag_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "task": "ref_c_a3_diag",
+        "run_dir": str(out_dir),
+        "ckpt_dir": str(args.ckpt_dir),
+        "lag_sweep_ms": list(LAG_SWEEP_MS),
+        "best_inner_val_lag_ms": best_ms,
+        "aggregate_coupling": agg_c,
+        "aggregate_fused": agg_f,
+        "folds": fold_details,
+    }
+    (out_dir / "ref_c_a3_diag_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logger.info("DONE Ref-C A3-diag | best inner_vl lag = %d ms -> %s", best_ms, out_dir)
+    return summary
 
 
 def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
@@ -316,37 +511,33 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     h16 = _load_h16()
     selected_channels = resolve_montage_channels(args.montage)
 
-    data = build_eeg_subset_dataset(
-        montage=args.montage,
-        ref_mode=args.ref_mode,
-        window_sec=args.window_sec,
-        hop_sec=args.hop_sec,
-        cache_dir=cdir,
-    )
-    bank = make_candidate_bank(
-        data,
-        construction="qmatch",
-        window_sec=args.window_sec,
-        hop_sec=args.hop_sec,
-        seed=args.seed,
-    )
+    data, bank, probe = _load_ref_c_dataset_and_bank(args, cdir, seed=args.seed)
     win_content = content_per_window(data)
     win_subjects = subject_per_window(data)
-    probe = audio_only_probe(bank, win_content, seed=args.seed)
-    assert probe["accuracy"] <= 0.28, f"Audio-only probe exceeded shortcut gate: {probe['accuracy']:.4f}"
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     norm_tag = "stepnorm" if args.norm_mode == "step_layer" else "groupnorm"
-    a2_tag = ""
+    feat_tags = []
     if args.lambda_nce > 0 or args.lambda_rank > 0:
-        a2_tag = f"_nce{args.lambda_nce:g}_rank{args.lambda_rank:g}"
+        feat_tags.append(f"nce{args.lambda_nce:g}_rank{args.lambda_rank:g}")
+    if args.use_multilag:
+        feat_tags.append("a3b")
+    if args.use_e7:
+        feat_tags.append("e7")
+    if args.use_onset:
+        feat_tags.append("a1a")
+    if args.align_mode != "legacy":
+        feat_tags.append(args.align_mode)
+    if args.w_aux == 0.0:
+        feat_tags.append("noaux")
+    tag_str = ("_" + "_".join(feat_tags)) if feat_tags else ""
     val_metric_eff = (
         ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
         if args.val_metric == "auto"
         else args.val_metric
     )
     run_id = (
-        f"ref_c_{norm_tag}{a2_tag}_{args.montage}_{args.ref_mode}_"
+        f"ref_c_{norm_tag}{tag_str}_{args.montage}_{args.ref_mode}_"
         f"{args.split_mode}_w{args.window_sec:g}_h{args.hop_sec:g}_s{args.seed}_{ts}"
     )
     out_root = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs")
@@ -398,7 +589,16 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         model = RefCAADModel(
             n_eeg_ch=len(selected_channels),
             norm_mode=args.norm_mode,
+            use_multilag=args.use_multilag,
+            lags=tuple(args.lags),
+            use_onset_audio=args.use_onset,
+            use_e7=args.use_e7,
         ).to(device)
+        if args.init_dir is not None:
+            init_ckpt = Path(args.init_dir) / f"fold_{fold_num:02d}.pt"
+            if not init_ckpt.exists():
+                raise FileNotFoundError(f"Missing --init-dir checkpoint: {init_ckpt}")
+            model.load_base_checkpoint(init_ckpt, map_location=device)
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         receptive_field_val = model.receptive_field
 
@@ -415,7 +615,9 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 opt,
                 lambda_nce=args.lambda_nce,
                 lambda_rank=args.lambda_rank,
+                nce_tau=args.nce_tau,
                 rank_margin=args.rank_margin,
+                w_aux=args.w_aux,
             )
             val_contribs = _fast_val_contributions(model, vl_gpu, n_shuffle=3, seed=7)
             val_score = val_contribs[val_metric_eff]
@@ -480,15 +682,26 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 "fused_identity_max_diff": ar["fused_identity_max_diff"],
             })
 
+        trial_agg = _compute_trial_aggregated_accuracy(
+            audit["real_fused_logits"],
+            audit["real_couple_logits"],
+            audit["perms"],
+            y_te,
+            data["trial_ids"][te_idx],
+        )
+
         fold_rows.append({
             "fold": fold_num,
             "n_windows": n_fold,
+            "n_trials": trial_agg["n_trials"],
             "best_epoch": best_epoch,
             "val_selection_metric": val_metric_eff,
             "best_val_contribution": float(best_contrib),
             "best_val_fused_contrib": float(best_fused_c),
             "best_val_coupling_contrib": float(best_couple_c),
             "evaluator_acc": float(ev_res["accuracy"]),
+            "trial_agg_fused_acc": trial_agg["trial_fused_acc"],
+            "trial_agg_couple_acc": trial_agg["trial_couple_acc"],
             "evaluator_null_mean": float(ev_res["null_mean"]),
             "evaluator_null_trial": float(ev_res.get("null_trial", float("nan"))),
             "evaluator_zeros_acc": float(ev_res["zeros_accuracy"]),
@@ -503,6 +716,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "shuffled_fused_acc": audit["shuffled_eeg"]["fused_acc"],
             "same_subj_diff_trial_acc": audit["same_subj_diff_trial"]["fused_acc"],
             "time_shift_acc": audit["time_shift"]["fused_acc"],
+            "wrong_labels_acc": audit["wrong_labels_acc"],
             "mismatched_audio_fused_acc": audit["mismatched_audio"]["fused_acc"],
             "zero_brain_emb_fused_acc": audit["zero_brain_emb"]["fused_acc"],
         })
@@ -533,6 +747,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         pooled_accs[cname] = verify_pooled_fold_consistency(
             pooled_fold_accs[cname], fold_weights, p_all, all_y, f"ref_c_{cname}"
         )
+
+    pooled_accs["wrong_labels"] = float(np.average([fr["wrong_labels_acc"] for fr in fold_rows], weights=fold_weights))
+    trial_agg_mean_fused = float(np.mean([fr["trial_agg_fused_acc"] for fr in fold_rows]))
+    trial_agg_mean_couple = float(np.mean([fr["trial_agg_couple_acc"] for fr in fold_rows]))
 
     real_corr = (pooled_preds_all["real_eeg"] == all_y).astype(np.float64)
     zero_corr = (pooled_preds_all["zero_eeg"] == all_y).astype(np.float64)
@@ -569,10 +787,18 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "run_id": run_id,
         "experiment": "Ref-C",
         "norm_mode": args.norm_mode,
+        "use_multilag": args.use_multilag,
+        "lags": list(args.lags) if args.use_multilag else [0],
+        "use_e7": args.use_e7,
+        "use_onset": args.use_onset,
+        "align_mode": args.align_mode,
         "lambda_nce": args.lambda_nce,
         "lambda_rank": args.lambda_rank,
+        "nce_tau": args.nce_tau,
         "rank_margin": args.rank_margin,
+        "w_aux": args.w_aux,
         "val_metric": val_metric_eff,
+        "init_dir": str(args.init_dir) if args.init_dir else None,
         "montage": args.montage,
         "ref_mode": args.ref_mode,
         "split_mode": args.split_mode,
@@ -600,6 +826,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "run_dir": str(run_dir),
         "metadata": meta_out,
         "pooled_accuracy": pooled_accs,
+        "trial_agg_mean_fused_acc": trial_agg_mean_fused,
+        "trial_agg_mean_couple_acc": trial_agg_mean_couple,
         "boot_real_vs_zero": boot_real_vs_zero,
         "boot_real_vs_shuf": boot_real_vs_shuf,
         "n_subjects_beat_zero": n_beat_zero,
@@ -616,11 +844,13 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "## 1. Pooled Results & Negative Controls",
         f"- Cropped temporal length: `{cropped_len_val}` (`receptive_field={receptive_field_val}`).",
         f"- Audio-only probe: `{probe['accuracy']:.4f}` (gate `<= 0.2800`).",
-        f"- **`real_eeg` pooled accuracy:** **`{pooled_accs['real_eeg']:.4f}`**",
+        f"- **`real_eeg` pooled accuracy (10s windows):** **`{pooled_accs['real_eeg']:.4f}`**",
+        f"- **30s trial-aggregated accuracy (separate metric):** fused=`{trial_agg_mean_fused:.4f}`, coupling=`{trial_agg_mean_couple:.4f}`",
         f"- **`zero_eeg` pooled accuracy:** **`{pooled_accs['zero_eeg']:.4f}`** (`couple_logits <= 1e-6` verified)",
         f"- **`shuffled_eeg` pooled accuracy:** **`{pooled_accs['shuffled_eeg']:.4f}`**",
         f"- **`same_subj_diff_trial` pooled accuracy:** **`{pooled_accs['same_subj_diff_trial']:.4f}`**",
         f"- **`time_shift` pooled accuracy:** **`{pooled_accs['time_shift']:.4f}`**",
+        f"- **`wrong_labels` pooled accuracy:** **`{pooled_accs['wrong_labels']:.4f}`**",
         f"- **`mismatched_audio` pooled accuracy:** **`{pooled_accs['mismatched_audio']:.4f}`**",
         f"- **`zero_brain_emb` pooled accuracy:** **`{pooled_accs['zero_brain_emb']:.4f}`**",
         "",
@@ -659,8 +889,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--norm-mode", default="group", choices=["group", "step_layer"])
     p.add_argument("--lambda-nce", type=float, default=0.0)
     p.add_argument("--lambda-rank", type=float, default=0.0)
+    p.add_argument("--nce-tau", type=float, default=1.0)
     p.add_argument("--rank-margin", type=float, default=0.5)
+    p.add_argument("--w-aux", type=float, default=0.3)
     p.add_argument("--val-metric", default="auto", choices=["auto", "coupling", "fused"])
+    p.add_argument("--use-multilag", action="store_true")
+    p.add_argument("--lags", type=int, nargs="+", default=[0, 4, 8, 12, 16])
+    p.add_argument("--lag-sweep-only", action="store_true")
+    p.add_argument("--ckpt-dir", default=None)
+    p.add_argument("--use-e7", action="store_true")
+    p.add_argument("--use-onset", action="store_true")
+    p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad"])
+    p.add_argument("--init-dir", default=None)
     p.add_argument("--montage", default="temporal_6ch_fc_cp")
     p.add_argument("--ref-mode", default="good_subset_car")
     p.add_argument("--split-mode", default="within", choices=["within"])
@@ -672,6 +912,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4)
     p.add_argument("--patience", type=int, default=12)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", type=int, nargs="+", default=None)
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--folds", type=int, nargs="+", default=None)
     p.add_argument("--cache-dir", default=None)
@@ -680,5 +921,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    args = parse_args(argv)
+    if args.lag_sweep_only:
+        return run_ref_c_lag_diagnostic(args)
+    if args.seeds:
+        results = {}
+        accs = []
+        for s in args.seeds:
+            args_s = argparse.Namespace(**vars(args))
+            args_s.seed = int(s)
+            res = run_ref_c_training(args_s)
+            results[str(s)] = res
+            accs.append(res["pooled_accuracy"]["real_eeg"])
+        logger.info(
+            "MULTI-SEED Ref-C (%s) | mean=%.4f std=%.4f | per_seed=%s",
+            args.seeds,
+            float(np.mean(accs)),
+            float(np.std(accs)),
+            {k: round(v["pooled_accuracy"]["real_eeg"], 4) for k, v in results.items()},
+        )
+        return {"seeds": results, "mean_real_acc": float(np.mean(accs)), "std_real_acc": float(np.std(accs))}
+    return run_ref_c_training(args)
+
+
 if __name__ == "__main__":
-    run_ref_c_training(parse_args())
+    main()

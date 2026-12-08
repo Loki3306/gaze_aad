@@ -108,6 +108,7 @@ def build_eeg_only_dataset(
                 repo_id=repo_id,
                 cache_dir=cdir,
                 audio_env_mem=audio_env_mem,
+                align_mode=align_mode,
             )
             w = window_trial_arrays(
                 eeg_proc, envs, att_spk, window_sec=window_sec, hop_sec=hop_sec
@@ -159,9 +160,13 @@ def _load_or_compute_subset_trial_64hz(
     repo_id: str,
     cache_dir: Path,
     audio_env_mem: dict[str, list[np.ndarray]],
+    align_mode: str = "legacy",
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Return `(eeg_subset_64hz (T, C), envs_64hz [4 x (T, 1)])` with zero excluded-channel leakage."""
-    cache_suffix = montage_key if ref_mode == "subset_car" else f"{montage_key}_{ref_mode}"
+    if align_mode not in ("legacy", "anchor_pad"):
+        raise ValueError(f"Unknown align_mode '{align_mode}'")
+    align_tag = "" if align_mode == "legacy" else f"_{align_mode}"
+    cache_suffix = (montage_key if ref_mode == "subset_car" else f"{montage_key}_{ref_mode}") + align_tag
     proc_dir = cache_dir / f"preprocessed_64hz_{cache_suffix}"
     proc_dir.mkdir(parents=True, exist_ok=True)
     npz_path = proc_dir / f"{sid}_{tid}.npz"
@@ -182,13 +187,16 @@ def _load_or_compute_subset_trial_64hz(
     )
 
     if tid not in audio_env_mem:
-        base_npz = cache_dir / "preprocessed_64hz" / f"{sid}_{tid}.npz"
-        if base_npz.exists():
-            zb = np.load(base_npz, allow_pickle=False)
-            audio_env_mem[tid] = [zb[f"aud_{k}"].astype(np.float32) for k in range(N_SPEAKERS)]
-        else:
+        if align_mode == "legacy":
+            base_npz = cache_dir / "preprocessed_64hz" / f"{sid}_{tid}.npz"
+            if base_npz.exists():
+                zb = np.load(base_npz, allow_pickle=False)
+                audio_env_mem[tid] = [zb[f"aud_{k}"].astype(np.float32) for k in range(N_SPEAKERS)]
+        if tid not in audio_env_mem:
             afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cache_dir)
-            audio_env_mem[tid] = extract_trial_attendable_envelopes(afiles, audio_layout, tinfo)
+            audio_env_mem[tid] = extract_trial_attendable_envelopes(
+                afiles, audio_layout, tinfo, align_mode=align_mode
+            )
     envs = audio_env_mem[tid]
 
     save_dict = {"eeg": eeg_proc.astype(np.float32)}
@@ -207,6 +215,7 @@ def build_eeg_subset_dataset(
     repo_id: str = DEFAULT_REPO_ID,
     cache_dir: str | Path | None = None,
     ref_mode: str = "subset_car",
+    align_mode: str = "legacy",
 ) -> dict[str, Any]:
     """Build leakage-free subset EEG dataset; delegates `full_32ch` to `build_eeg_only_dataset`."""
     if montage == "full_32ch":
@@ -257,6 +266,7 @@ def build_eeg_subset_dataset(
                 repo_id=repo_id,
                 cache_dir=cdir,
                 audio_env_mem=audio_env_mem,
+                align_mode=align_mode,
             )
             w = window_trial_arrays(
                 eeg_proc, envs, att_spk, window_sec=window_sec, hop_sec=hop_sec

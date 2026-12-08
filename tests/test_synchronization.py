@@ -101,3 +101,37 @@ def test_quantile_match_equalizes_kurtosis():
     A_qm = mod.quantile_match_4ch(A)
     kurts = [float(kurtosis(A_qm[k])) for k in range(4)]
     assert max(kurts) - min(kurts) < 1e-4
+
+
+def test_anchor_pad_prepends_silence_and_preserves_legacy():
+    from src.preprocessing.audio_preprocessing import extract_trial_attendable_envelopes
+
+    tj = _sample_timing_json()
+    # Make device 2 start 150 ms AFTER anchor_unix (1700000005.15 > 1700000005.0)
+    tj["audio"]["devices"][1]["playback_start_unix"] = 1700000005.15
+    tj["align"]["overlap_sec"] = 5.0
+    info = parse_timing_json(tj)
+
+    sr = 16000
+    rng = np.random.default_rng(7)
+    audio_files = {
+        k: {"waveform": rng.normal(0.0, 0.2, size=sr * 10).astype(np.float32), "sample_rate": sr}
+        for k in range(1, 5)
+    }
+    audio_layout = {
+        "speakers": [
+            {"speaker": 1, "device": 1, "attendable": True},
+            {"speaker": 2, "device": 2, "attendable": True},
+            {"speaker": 3, "device": 2, "attendable": True},
+            {"speaker": 4, "device": 3, "attendable": True},
+        ]
+    }
+    env_legacy = extract_trial_attendable_envelopes(audio_files, audio_layout, info, align_mode="legacy")
+    env_pad = extract_trial_attendable_envelopes(audio_files, audio_layout, info, align_mode="anchor_pad")
+
+    # Devices 1 & 3 start before anchor -> identical between legacy and anchor_pad
+    assert np.allclose(env_legacy[0], env_pad[0], atol=1e-6)
+    assert np.allclose(env_legacy[3], env_pad[3], atol=1e-6)
+    # Device 2 (speakers 2 & 3) started 0.15s after anchor -> anchor_pad has ~0.15 * 64 = 10 more samples
+    assert env_pad[1].shape[0] > env_legacy[1].shape[0]
+    assert abs((env_pad[1].shape[0] - env_legacy[1].shape[0]) - round(0.15 * 64)) <= 1

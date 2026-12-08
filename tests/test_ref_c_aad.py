@@ -191,3 +191,111 @@ def test_same_subject_diff_trial_indices_never_pick_same_trial():
     idx = s24._build_same_subject_diff_trial_indices(subjects, trials, seed=7)
     assert np.array_equal(subjects[idx], subjects)
     assert np.all(trials[idx] != trials)
+
+
+@pytest.mark.parametrize(
+    "use_multilag,use_e7,use_onset",
+    [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ],
+)
+def test_ref_c_extensions_crop_to_578_and_zero_eeg_stable(
+    use_multilag: bool, use_e7: bool, use_onset: bool
+):
+    torch.manual_seed(11)
+    model = RefCAADModel(
+        n_eeg_ch=6,
+        norm_mode="group",
+        use_multilag=use_multilag,
+        use_e7=use_e7,
+        use_onset_audio=use_onset,
+    )
+    model.eval()
+
+    bsz, n_t = 3, 640
+    in_ch = 30 if use_e7 else 6
+    aud_ch = 2 if use_onset else 1
+    eeg_real = torch.randn(bsz, n_t, in_ch)
+    eeg_zero = torch.zeros(bsz, n_t, in_ch)
+    audio = [torch.randn(bsz, n_t, aud_ch) for _ in range(4)]
+    spk_of_slot = torch.tensor([[0, 1, 2, 3]] * bsz, dtype=torch.long)
+
+    with torch.no_grad():
+        out_r = model(eeg=eeg_real, audio=audio, spk_of_slot=spk_of_slot)
+        assert out_r["brain_enc"].shape == (bsz, 578, 16)
+        out_z = model(eeg=eeg_zero, audio=audio, spk_of_slot=spk_of_slot)
+        assert float(out_z["couple_logits"].abs().max().item()) <= 1e-6
+
+
+def test_trial_aggregated_accuracy_unpermutes_slots():
+    s24 = _load_script24()
+    # 2 trials, 2 windows each; canonical true speaker for trial 0 is spk 2, trial 1 is spk 1
+    perms = np.array(
+        [
+            [2, 0, 1, 3],
+            [0, 1, 2, 3],
+            [1, 3, 0, 2],
+            [3, 2, 1, 0],
+        ],
+        dtype=np.int64,
+    )
+    labels = np.array([0, 2, 0, 2], dtype=np.int64)
+    # Give high score to the true slot in every window
+    logits = np.full((4, 4), -1.0, dtype=np.float64)
+    logits[np.arange(4), labels] = 3.0
+    trial_ids = np.array([100, 100, 200, 200], dtype=np.int64)
+    res = s24._compute_trial_aggregated_accuracy(logits, logits, perms, labels, trial_ids)
+    assert res["n_trials"] == 2
+    assert res["trial_fused_acc"] == pytest.approx(1.0)
+    assert res["trial_couple_acc"] == pytest.approx(1.0)
+
+
+def test_ref_c_lag_diagnostic_inner_val_only_smoke(tmp_path, monkeypatch):
+    s24 = _load_script24()
+    torch.manual_seed(5)
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    m = RefCAADModel(n_eeg_ch=6, norm_mode="group")
+    torch.save(m.state_dict(), ckpt_dir / "fold_01.pt")
+
+    n_tot, n_t, k_cands = 10, 128, 4
+    eeg = torch.randn(n_tot, n_t, 6)
+    cands = torch.randn(n_tot, k_cands, n_t, 1)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1] * n_tot, dtype=np.int64)
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_perm = perms[idx_t]
+            self.eval_labels = (self.eval_perm == labels[idx_t].unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": np.arange(n_tot)})
+    monkeypatch.setattr(s24, "make_candidate_bank", lambda _d, **_kw: {"k": k_cands})
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 6), np.arange(6, 10)))
+    monkeypatch.setattr(s24, "carve_inner_val_content", lambda _d, tr_idx, val_frac=0.2, seed=42: (tr_idx[:3], tr_idx[3:]))
+
+    out_dir = tmp_path / "outputs"
+    args = s24.parse_args(
+        ["--lag-sweep-only", "--ckpt-dir", str(ckpt_dir), "--out-dir", str(out_dir), "--folds", "1", "--cpu"]
+    )
+    res = s24.run_ref_c_lag_diagnostic(args)
+    assert (Path(res["run_dir"]) / "ref_c_a3_diag_summary.json").exists()
+    assert res["best_inner_val_lag_ms"] in s24.LAG_SWEEP_MS

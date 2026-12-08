@@ -53,8 +53,17 @@ def extract_trial_attendable_envelopes(
     audio_layout: dict[str, Any],
     timing: TrialTimingInfo,
     fs_out: int = TARGET_FS,
+    align_mode: str = "legacy",
 ) -> list[np.ndarray]:
-    """Slice attendable speakers 1-4 preserving `i0 = max(0, ...)` and extract envelopes."""
+    """Slice attendable speakers 1-4 and extract 64 Hz envelopes.
+
+    Args:
+        align_mode: 'legacy' preserves official `i0 = max(0, ...)` slicing;
+            'anchor_pad' prepends exact zeros when `audio_t0 > anchor_unix`.
+    """
+    if align_mode not in ("legacy", "anchor_pad"):
+        raise ValueError(f"Unknown align_mode '{align_mode}'. Expected 'legacy' or 'anchor_pad'.")
+
     attendable = sorted(
         [spk for spk in audio_layout["speakers"] if spk.get("attendable", True)],
         key=lambda x: int(x["speaker"]),
@@ -62,7 +71,7 @@ def extract_trial_attendable_envelopes(
     anchor_unix = timing.anchor_unix
     trial_end_sec = timing.overlap_sec
 
-    raw_waveforms: list[tuple[np.ndarray, int]] = []
+    raw_waveforms: list[tuple[np.ndarray, int, int]] = []
     for spk in attendable:
         spk_n = int(spk["speaker"])
         dev_id = spk.get("device")
@@ -71,15 +80,27 @@ def extract_trial_attendable_envelopes(
         wav = ainfo["waveform"]
         sr = int(ainfo["sample_rate"])
 
-        # Preserves official dataloader.py lines 688-690 verbatim
-        i0 = max(0, int(round((anchor_unix - audio_t0) * sr)))
+        # Preserves official dataloader.py lines 688-690 verbatim when align_mode == 'legacy'
+        raw_i0 = int(round((anchor_unix - audio_t0) * sr))
+        i0 = max(0, raw_i0)
         i1 = int(round((anchor_unix + trial_end_sec - audio_t0) * sr))
-        raw_waveforms.append((wav[i0:i1], sr))
+        pad_left = max(0, -raw_i0) if align_mode == "anchor_pad" else 0
+        raw_waveforms.append((wav[i0:i1], sr, pad_left))
 
     trial_target_rms = float(
-        np.mean([np.sqrt(np.mean(w.astype(np.float64) ** 2)) for w, _ in raw_waveforms])
+        np.mean([np.sqrt(np.mean(w.astype(np.float64) ** 2)) for w, _, _ in raw_waveforms])
     )
-    return [extract_envelope(w, sr, target_rms=trial_target_rms, fs_out=fs_out) for w, sr in raw_waveforms]
+    envs: list[np.ndarray] = []
+    for w, sr, pad_left in raw_waveforms:
+        if pad_left > 0:
+            cur_rms = float(np.sqrt(np.mean(w.astype(np.float64) ** 2))) + 1e-8
+            w_scaled = np.concatenate(
+                [np.zeros(pad_left, dtype=np.float64), w.astype(np.float64) * (trial_target_rms / cur_rms)]
+            )
+            envs.append(extract_envelope(w_scaled, sr, target_rms=None, fs_out=fs_out))
+        else:
+            envs.append(extract_envelope(w, sr, target_rms=trial_target_rms, fs_out=fs_out))
+    return envs
 
 
 def quantile_match_candidates(A: np.ndarray, chunk: int = 1000) -> np.ndarray:

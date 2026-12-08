@@ -7,6 +7,8 @@ heads during training, validation, and inference.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -20,6 +22,8 @@ from src.models.maestro_classification import (
     DilatedEncoder,
     SpatialHead,
 )
+from src.models.multiband_eeg_residual import MultibandEEGResidualBranch
+from src.models.wave1_aad import MultiViewEnvelopeAudioEncoder
 
 
 def compute_crop_width(n_t: int, receptive_field: int) -> int:
@@ -62,10 +66,57 @@ class StableCouplingHead(nn.Module):
         return s - s.mean(dim=1, keepdim=True)
 
 
-class CroppedAudioEncoder(nn.Module):
-    """Wraps DilatedEncoder and applies the identical symmetric centre crop [:, bw:-bw, :]."""
+class StableMultiLagCouplingHead(StableCouplingHead):
+    """Causal multi-lag Pearson coupling head with zero-norm stability guard."""
 
-    def __init__(self, encoder: DilatedEncoder, receptive_field: int) -> None:
+    def __init__(
+        self,
+        d_common: int = 16,
+        lags: Sequence[int] = (0, 4, 8, 12, 16),
+        init_tau: float = 0.07,
+        norm_tol: float = 1e-4,
+    ) -> None:
+        super().__init__(d_common=d_common, init_tau=init_tau, norm_tol=norm_tol)
+        self.d_common = int(d_common)
+        self.lags = tuple(int(l) for l in lags)
+        if 0 not in self.lags:
+            raise ValueError("StableMultiLagCouplingHead requires lag=0.")
+        self.lag_w = nn.Linear(self.d_common * len(self.lags), 1, bias=False)
+        nn.init.zeros_(self.lag_w.weight)
+        idx0 = self.lags.index(0)
+        with torch.no_grad():
+            self.lag_w.weight[:, idx0 * self.d_common : (idx0 + 1) * self.d_common].copy_(self.w.weight)
+
+    def init_from_coupling_head(self, base_head: StableCouplingHead) -> None:
+        with torch.no_grad():
+            self.w.weight.copy_(base_head.w.weight)
+            self.log_tau.copy_(base_head.log_tau)
+            nn.init.zeros_(self.lag_w.weight)
+            idx0 = self.lags.index(0)
+            self.lag_w.weight[:, idx0 * self.d_common : (idx0 + 1) * self.d_common].copy_(base_head.w.weight)
+
+    def _multilag_corr(self, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        n_t = int(b.shape[1])
+        corrs = []
+        for lag in self.lags:
+            if lag == 0:
+                corrs.append(self.corr(b, a))
+            elif 0 < lag < n_t:
+                corrs.append(self.corr(b[:, lag:, :], a[:, : n_t - lag, :]))
+            else:
+                corrs.append(torch.zeros(b.shape[0], self.d_common, device=b.device, dtype=b.dtype))
+        return torch.cat(corrs, dim=-1)
+
+    def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
+        tau = self.log_tau.exp()
+        s = torch.stack([self.lag_w(self._multilag_corr(brain_enc, a)).squeeze(-1) * tau for a in audio_encs], dim=1)
+        return s - s.mean(dim=1, keepdim=True)
+
+
+class CroppedAudioEncoder(nn.Module):
+    """Wraps an audio encoder and applies symmetric centre crop [:, bw:-bw, :]."""
+
+    def __init__(self, encoder: nn.Module, receptive_field: int) -> None:
         super().__init__()
         self.encoder = encoder
         self.receptive_field = int(receptive_field)
@@ -161,6 +212,12 @@ class RefCAADModel(nn.Module):
         adversary: bool = True,
         n_classes: int = N_SPEAKERS,
         norm_mode: str = "group",
+        use_multilag: bool = False,
+        lags: Sequence[int] = (0, 4, 8, 12, 16),
+        use_onset_audio: bool = False,
+        use_e7: bool = False,
+        n_bands: int = 4,
+        band_width: int = 6,
     ) -> None:
         super().__init__()
         if n_eeg_ch < 1:
@@ -173,6 +230,10 @@ class RefCAADModel(nn.Module):
         self.n_classes = n_classes
         self.n_eeg_ch = n_eeg_ch
         self.norm_mode = norm_mode
+        self.use_multilag = bool(use_multilag)
+        self.use_onset_audio = bool(use_onset_audio)
+        self.use_e7 = bool(use_e7)
+        self.n_bands = int(n_bands)
         self.modalities = ("eeg",)
         self.couple_mod = "eeg"
 
@@ -186,30 +247,99 @@ class RefCAADModel(nn.Module):
             direction=direction,
             dropout=dropout,
         )
-        aud_enc = enc_cls(
-            in_channels=1,
-            dilation_filters=D_common,
-            layers=layers,
-            spatial=False,
-            direction=direction,
-            dropout=dropout,
-        )
-        assert int(eeg_enc.receptive_field) == int(aud_enc.receptive_field)
+        if self.use_onset_audio:
+            aud_enc: nn.Module = MultiViewEnvelopeAudioEncoder(
+                D_common=D_common,
+                layers=layers,
+                direction=direction,
+                dropout=dropout,
+            )
+            aud_rf = int(aud_enc.enc_env.receptive_field)
+        else:
+            aud_enc = enc_cls(
+                in_channels=1,
+                dilation_filters=D_common,
+                layers=layers,
+                spatial=False,
+                direction=direction,
+                dropout=dropout,
+            )
+            aud_rf = int(aud_enc.receptive_field)
+
+        assert int(eeg_enc.receptive_field) == aud_rf
         self.receptive_field = int(eeg_enc.receptive_field)
         self.boundary_width = (self.receptive_field - 1) // 2
 
         self.encoders = nn.ModuleDict({"eeg": eeg_enc})
         self.projs = nn.ModuleDict({"eeg": nn.Linear(D_eeg, D_common)})
         self.audio_encoder = CroppedAudioEncoder(aud_enc, self.receptive_field)
-        self.head = StableCouplingHead(D_common)
+        if self.use_multilag:
+            self.head: StableCouplingHead = StableMultiLagCouplingHead(D_common, lags=lags)
+        else:
+            self.head = StableCouplingHead(D_common)
         self.adversary = AudioOnlyAdversary(D_common) if adversary else None
         self.spatial_heads = nn.ModuleDict({"eeg": SpatialHead(D_common, n_spk=n_classes)})
+
+        self.spectral_branch: MultibandEEGResidualBranch | None = None
+        self.gamma_s: nn.Parameter | None = None
+        if self.use_e7:
+            self.spectral_branch = MultibandEEGResidualBranch(
+                in_channels=n_eeg_ch,
+                n_bands=self.n_bands,
+                d_common=D_common,
+                band_width=int(band_width),
+                dropout=float(dropout),
+            )
+            self.gamma_s = nn.Parameter(torch.zeros(1))
+
+    def load_base_checkpoint(self, ckpt_path: str | Path, map_location: Any = None) -> None:
+        """Warm-start shared Ref-C backbone/head weights from an existing checkpoint."""
+        state = torch.load(ckpt_path, map_location=map_location)
+        own = self.state_dict()
+        filtered = {k: v for k, v in state.items() if k in own and own[k].shape == v.shape}
+        self.load_state_dict(filtered, strict=False)
+        if self.use_multilag and "head.w.weight" in state and "head.log_tau" in state:
+            assert isinstance(self.head, StableMultiLagCouplingHead)
+            with torch.no_grad():
+                self.head.w.weight.copy_(state["head.w.weight"].to(self.head.w.weight.device))
+                self.head.log_tau.copy_(state["head.log_tau"].to(self.head.log_tau.device))
+                idx0 = self.head.lags.index(0)
+                self.head.lag_w.weight.zero_()
+                self.head.lag_w.weight[:, idx0 * self.D_common : (idx0 + 1) * self.D_common].copy_(
+                    self.head.w.weight
+                )
+
+    def _split_eeg_inputs(
+        self,
+        eeg: torch.Tensor,
+        eeg_bands: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        expected_packed = self.n_eeg_ch + self.n_eeg_ch * self.n_bands
+        if eeg.shape[-1] == self.n_eeg_ch:
+            eeg_raw = eeg
+        elif eeg.shape[-1] == expected_packed:
+            eeg_raw = eeg[..., : self.n_eeg_ch]
+            if eeg_bands is None:
+                bsz, n_t, _ = eeg.shape
+                eeg_bands = eeg[..., self.n_eeg_ch :].view(bsz, n_t, self.n_eeg_ch, self.n_bands)
+        else:
+            raise ValueError(
+                f"Expected eeg last dim {self.n_eeg_ch} or {expected_packed}, got {eeg.shape[-1]}"
+            )
+        if self.use_e7 and eeg_bands is None:
+            raise ValueError("use_e7=True but multiband EEG tensor was not provided")
+        return eeg_raw, eeg_bands
 
     def encode_uncropped(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
         out: dict[str, torch.Tensor] = {}
         x = inputs.get("eeg")
         if x is not None:
-            out["eeg"] = self.projs["eeg"](self.encoders["eeg"](x))
+            eeg_raw, eeg_bands = self._split_eeg_inputs(x, inputs.get("eeg_bands"))
+            z = self.projs["eeg"](self.encoders["eeg"](eeg_raw))
+            if self.spectral_branch is not None and self.gamma_s is not None:
+                assert eeg_bands is not None
+                z = z + self.gamma_s * self.spectral_branch(eeg_bands)
+            out["eeg"] = z
         return out
 
     def encode(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
