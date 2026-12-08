@@ -29,6 +29,11 @@ from src.data.hf_streaming import PINNED_REVISION, get_default_cache_dir
 from src.data.maestro_builder import build_eeg_subset_dataset
 from src.evaluation.boundary_free_coupling import compute_file_sha256, verify_pooled_fold_consistency
 from src.evaluation.confidence_forensics import compute_pathway_metrics
+from src.evaluation.error_audit import (
+    build_error_audit_tables,
+    compute_within_trial_window_positions,
+    format_error_audit_markdown,
+)
 from src.evaluation.maestro_evaluator import Evaluator
 from src.evaluation.temporal_artifact_analysis import (
     assert_model_parameters_unchanged,
@@ -361,6 +366,7 @@ def _run_anti_cheating_audit(
         if cname == "real_eeg":
             out_dict["real_fused_logits"] = f_lg
             out_dict["real_couple_logits"] = c_lg
+            out_dict["real_couple_preds"] = np.argmax(c_lg, axis=1)
             wrong_y = (y + 1) % f_lg.shape[1]
             out_dict["wrong_labels_acc"] = float(np.mean(preds == wrong_y))
     return out_dict
@@ -502,6 +508,152 @@ def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
     return summary
 
 
+def _run_and_save_error_audit(
+    out_dir: Path,
+    data: dict[str, Any],
+    win_subjects: np.ndarray,
+    win_content: np.ndarray,
+    fold_audit_records: list[dict[str, Any]],
+    title: str = "Ref-C Error-Distribution Audit",
+) -> dict[str, Any]:
+    """Compute and persist listener/speaker/confusion/window-pos/trial error audit files."""
+    folds_arr = np.concatenate(
+        [np.full(len(r["te_idx"]), int(r["fold"]), dtype=np.int64) for r in fold_audit_records],
+        axis=0,
+    )
+    window_idx_arr = np.concatenate(
+        [np.asarray(r["te_idx"], dtype=np.int64) for r in fold_audit_records],
+        axis=0,
+    )
+    subjects_arr = np.asarray(win_subjects[window_idx_arr], dtype=np.int64)
+    content_tids_arr = np.asarray(win_content[window_idx_arr])
+    win_pos_arr = np.concatenate(
+        [compute_within_trial_window_positions(data["trial_ids"], r["te_idx"]) for r in fold_audit_records],
+        axis=0,
+    )
+    spk_of_slot_arr = np.concatenate([r["perms"] for r in fold_audit_records], axis=0)
+    true_slots_arr = np.concatenate([r["labels"] for r in fold_audit_records], axis=0)
+    pred_fused_arr = np.concatenate([r["pred_fused"] for r in fold_audit_records], axis=0)
+    pred_couple_arr = np.concatenate([r["pred_couple"] for r in fold_audit_records], axis=0)
+    pred_zero_arr = np.concatenate([r["pred_zero"] for r in fold_audit_records], axis=0)
+
+    audit_tables = build_error_audit_tables(
+        folds=folds_arr,
+        window_idx=window_idx_arr,
+        subjects=subjects_arr,
+        content_tids=content_tids_arr,
+        win_pos_in_trial=win_pos_arr,
+        spk_of_slot=spk_of_slot_arr,
+        true_slots=true_slots_arr,
+        pred_slots_fused=pred_fused_arr,
+        pred_slots_couple=pred_couple_arr,
+        pred_slots_zero=pred_zero_arr,
+    )
+
+    _write_csv(out_dir / "ref_c_per_window_predictions.csv", audit_tables["per_window"])
+    _write_csv(out_dir / "ref_c_error_by_listener.csv", audit_tables["by_listener"])
+    _write_csv(out_dir / "ref_c_error_by_speaker.csv", audit_tables["by_speaker"])
+    _write_csv(out_dir / "ref_c_confusion_matrix.csv", audit_tables["confusion_matrix"])
+    _write_csv(out_dir / "ref_c_error_by_win_pos.csv", audit_tables["by_win_pos"])
+    _write_csv(out_dir / "ref_c_error_by_trial.csv", audit_tables["by_trial"])
+    (out_dir / "REF_C_ERROR_AUDIT.md").write_text(
+        format_error_audit_markdown(audit_tables, title=title),
+        encoding="utf-8",
+    )
+    return audit_tables
+
+
+@torch.no_grad()
+def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
+    """Run full error-distribution audit on frozen Ref-C checkpoints without retraining."""
+    if not args.ckpt_dir:
+        raise ValueError("--ckpt-dir is required when --error-audit-only is set")
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    cdir = get_default_cache_dir(args.cache_dir)
+    h16 = _load_h16()
+    selected_channels = resolve_montage_channels(args.montage)
+
+    data, bank, _ = _load_ref_c_dataset_and_bank(args, cdir, seed=args.seed)
+    win_content = content_per_window(data)
+    win_subjects = subject_per_window(data)
+    folds = load_within_splits(cache_dir=cdir)
+    if args.folds is not None:
+        fset = set(args.folds)
+        folds = [f for f in folds if int(f["fold"]) in fset]
+
+    fold_audit_records: list[dict[str, Any]] = []
+    for f_info in folds:
+        f_num = int(f_info["fold"])
+        ckpt = Path(args.ckpt_dir) / f"fold_{f_num:02d}.pt"
+        if not ckpt.exists():
+            raise FileNotFoundError(f"Missing Ref-C checkpoint: {ckpt}")
+        _, te_idx = get_official_split_windows(data, f_info)
+        te_gpu = h16.MultiViewGPUSplitTensors(data, bank, te_idx, device, train=False)
+
+        model = RefCAADModel(
+            n_eeg_ch=len(selected_channels),
+            norm_mode=args.norm_mode,
+            use_multilag=args.use_multilag,
+            lags=tuple(args.lags),
+            use_onset_audio=args.use_onset,
+            use_e7=args.use_e7,
+        ).to(device)
+        model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
+        model.eval()
+
+        audit = _run_anti_cheating_audit(
+            model,
+            te_gpu,
+            trial_ids_te=data["trial_ids"][te_idx],
+            subjects_te=win_subjects[te_idx],
+            seed=args.seed + f_num,
+        )
+        zero_couple_max = audit["zero_eeg"]["couple_max_abs_logit"]
+        assert zero_couple_max <= 1e-6, f"Ref-C zero_eeg couple_logits too large: {zero_couple_max:.3e}"
+        fold_audit_records.append({
+            "fold": f_num,
+            "te_idx": te_idx,
+            "labels": audit["labels"],
+            "perms": audit["perms"],
+            "pred_fused": audit["real_eeg"]["preds"],
+            "pred_couple": audit["real_couple_preds"],
+            "pred_zero": audit["zero_eeg"]["preds"],
+        })
+
+    out_root = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs")
+    out_dir = out_root / f"ref_c_error_audit_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    audit_tables = _run_and_save_error_audit(
+        out_dir,
+        data,
+        win_subjects,
+        win_content,
+        fold_audit_records,
+        title=f"Ref-C Error-Distribution Audit ({Path(args.ckpt_dir).name})",
+    )
+    summary = {
+        "task": "ref_c_error_audit",
+        "run_dir": str(out_dir),
+        "ckpt_dir": str(args.ckpt_dir),
+        "summary": audit_tables["summary"],
+        "by_listener": audit_tables["by_listener"],
+        "by_speaker": audit_tables["by_speaker"],
+        "confusion_matrix": audit_tables["confusion_matrix"],
+        "by_win_pos": audit_tables["by_win_pos"],
+    }
+    (out_dir / "ref_c_error_audit_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    logger.info(
+        "DONE Ref-C Error Audit | real_fused=%.4f real_couple=%.4f fold_std=%.4f listener_std=%.4f -> %s",
+        audit_tables["summary"]["pooled_fused_acc"],
+        audit_tables["summary"]["pooled_couple_acc"],
+        audit_tables["summary"]["fold_acc_std"],
+        audit_tables["summary"]["listener_acc_std"],
+        out_dir,
+    )
+    return summary
+
+
 def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.time()
     set_seed(args.seed)
@@ -569,6 +721,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     pooled_subjects: list[np.ndarray] = []
     pooled_preds: dict[str, list[np.ndarray]] = {c: [] for c in AUDIT_INTERVENTIONS}
     pooled_fold_accs: dict[str, list[float]] = {c: [] for c in AUDIT_INTERVENTIONS}
+    fold_audit_records: list[dict[str, Any]] = []
 
     n_params = 0
     receptive_field_val = 0
@@ -666,6 +819,15 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         pooled_labels.append(y_te)
         pooled_groups.append(win_content[te_idx])
         pooled_subjects.append(win_subjects[te_idx])
+        fold_audit_records.append({
+            "fold": fold_num,
+            "te_idx": te_idx,
+            "labels": y_te,
+            "perms": audit["perms"],
+            "pred_fused": audit["real_eeg"]["preds"],
+            "pred_couple": audit["real_couple_preds"],
+            "pred_zero": audit["zero_eeg"]["preds"],
+        })
 
         for cname in AUDIT_INTERVENTIONS:
             ar = audit[cname]
@@ -782,6 +944,14 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     _write_csv(run_dir / "ref_c_fold_metrics.csv", fold_rows)
     _write_csv(run_dir / "ref_c_anti_cheating_pathway.csv", pathway_rows)
     _write_csv(run_dir / "ref_c_subject_metrics.csv", subject_rows)
+    error_audit_tables = _run_and_save_error_audit(
+        run_dir,
+        data,
+        win_subjects,
+        win_content,
+        fold_audit_records,
+        title=f"Ref-C Error-Distribution Audit ({run_id})",
+    )
 
     meta_out = {
         "run_id": run_id,
@@ -835,6 +1005,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "n_subjects_total": len(subject_rows),
         "fold_metrics": fold_rows,
         "subject_metrics": subject_rows,
+        "error_audit_summary": error_audit_tables["summary"],
     }
     (run_dir / "ref_c_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -896,6 +1067,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-multilag", action="store_true")
     p.add_argument("--lags", type=int, nargs="+", default=[0, 4, 8, 12, 16])
     p.add_argument("--lag-sweep-only", action="store_true")
+    p.add_argument("--error-audit-only", action="store_true")
     p.add_argument("--ckpt-dir", default=None)
     p.add_argument("--use-e7", action="store_true")
     p.add_argument("--use-onset", action="store_true")
@@ -925,6 +1097,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
     if args.lag_sweep_only:
         return run_ref_c_lag_diagnostic(args)
+    if args.error_audit_only:
+        return run_ref_c_error_audit(args)
     if args.seeds:
         results = {}
         accs = []

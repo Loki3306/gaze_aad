@@ -128,6 +128,21 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch, lambda_nce: float, lambda
                     self.subj[s0:s1],
                 )
 
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
     monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
     monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
     monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
@@ -349,6 +364,21 @@ def test_ref_c_e7_onset_multilag_runner_cpu_smoke(tmp_path, monkeypatch, extra_f
                     self.subj[s0:s1],
                 )
 
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
     fake_e7_data = {"eeg": eeg.numpy(), "trial_ids": trial_ids}
     monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
     monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
@@ -372,3 +402,139 @@ def test_ref_c_e7_onset_multilag_runner_cpu_smoke(tmp_path, monkeypatch, extra_f
     )
     summary = s24.run_ref_c_training(args)
     assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
+    assert (Path(summary["run_dir"]) / "REF_C_ERROR_AUDIT.md").exists()
+    assert (Path(summary["run_dir"]) / "ref_c_per_window_predictions.csv").exists()
+
+
+def test_error_audit_tables_unpermutation_and_positions():
+    from src.evaluation.error_audit import (
+        build_error_audit_tables,
+        compute_within_trial_window_positions,
+        format_error_audit_markdown,
+    )
+
+    all_trial_ids = np.array([10, 10, 10, 20, 20, 30, 30], dtype=np.int64)
+    te_idx = np.array([0, 2, 3, 4, 6], dtype=np.int64)
+    pos = compute_within_trial_window_positions(all_trial_ids, te_idx)
+    assert np.array_equal(pos, np.array([0, 2, 0, 1, 1], dtype=np.int64))
+
+    # Permuted candidate slots: row 0 true slot=1 -> canonical spk 2; pred slot=1 -> canonical spk 2 (correct)
+    # row 1 true slot=0 -> canonical spk 3; pred slot=2 -> canonical spk 1 (wrong: 3 -> 1)
+    spk_of_slot = np.array([
+        [0, 2, 1, 3],
+        [3, 0, 1, 2],
+        [1, 3, 2, 0],
+        [2, 1, 0, 3],
+    ], dtype=np.int64)
+    true_slots = np.array([1, 0, 2, 3], dtype=np.int64)  # canonical: [2, 3, 2, 3]
+    pred_fused = np.array([1, 2, 2, 0], dtype=np.int64)  # canonical: [2, 1, 2, 2]
+    pred_couple = np.array([1, 0, 2, 3], dtype=np.int64)  # all 4 canonical matches
+    pred_zero = np.array([0, 1, 0, 1], dtype=np.int64)
+
+    tables = build_error_audit_tables(
+        folds=np.array([1, 1, 2, 2], dtype=np.int64),
+        window_idx=np.array([0, 1, 2, 3], dtype=np.int64),
+        subjects=np.array([1, 1, 2, 2], dtype=np.int64),
+        content_tids=np.array([10, 10, 20, 20], dtype=np.int64),
+        win_pos_in_trial=np.array([0, 1, 0, 1], dtype=np.int64),
+        spk_of_slot=spk_of_slot,
+        true_slots=true_slots,
+        pred_slots_fused=pred_fused,
+        pred_slots_couple=pred_couple,
+        pred_slots_zero=pred_zero,
+        n_classes=4,
+    )
+    assert tables["summary"]["pooled_fused_acc"] == pytest.approx(0.5)
+    assert tables["summary"]["pooled_couple_acc"] == pytest.approx(1.0)
+    assert len(tables["by_listener"]) == 2
+    assert len(tables["by_speaker"]) == 4
+    cm = tables["confusion_matrix"]
+    row_spk2 = [r for r in cm if r["true_speaker"] == 2][0]
+    row_spk3 = [r for r in cm if r["true_speaker"] == 3][0]
+    assert row_spk2["pred_2"] == 2
+    assert row_spk3["pred_1"] == 1
+    assert row_spk3["pred_2"] == 1
+    md = format_error_audit_markdown(tables, title="Unit Audit")
+    assert "Unit Audit" in md
+    assert "Full 4x4 Speaker Confusion Matrix" in md
+
+
+def test_ref_c_error_audit_only_cpu_smoke(tmp_path, monkeypatch):
+    s24 = _load_script24()
+    from src.models.ref_c_aad import RefCAADModel
+
+    torch.manual_seed(23)
+    n_tot, n_t, k_cands = 10, 128, 4
+    eeg = torch.randn(n_tot, n_t, 6)
+    cands = torch.randn(n_tot, k_cands, n_t, 1)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1, 1, 1, 1, 2, 2, 1, 1, 2, 2], dtype=np.int64)
+    trial_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64)
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    m = RefCAADModel(n_eeg_ch=6, norm_mode="group")
+    torch.save(m.state_dict(), ckpt_dir / "fold_01.pt")
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.F = 1
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.A = cands[idx_t]
+            self.pos = labels[idx_t]
+            self.att = labels[idx_t]
+            self.subj = torch.from_numpy(win_subjects[idx]).to(device)
+            self.eval_perm = perms[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_labels = (self.eval_perm == self.pos.unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": trial_ids})
+    monkeypatch.setattr(s24, "make_candidate_bank", lambda _d, **_kw: {"k": k_cands, "construction": "qmatch", "A": cands.numpy()[..., 0], "pos": labels.numpy()})
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "subject_per_window", lambda _d: win_subjects)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 6), np.arange(6, 10)))
+
+    out_dir = tmp_path / "outputs"
+    res = s24.main(
+        ["--error-audit-only", "--ckpt-dir", str(ckpt_dir), "--out-dir", str(out_dir), "--folds", "1", "--cpu"]
+    )
+    run_dir = Path(res["run_dir"])
+    for fname in (
+        "ref_c_per_window_predictions.csv",
+        "ref_c_error_by_listener.csv",
+        "ref_c_error_by_speaker.csv",
+        "ref_c_confusion_matrix.csv",
+        "ref_c_error_by_win_pos.csv",
+        "ref_c_error_by_trial.csv",
+        "REF_C_ERROR_AUDIT.md",
+        "ref_c_error_audit_summary.json",
+    ):
+        assert (run_dir / fname).exists(), f"Missing {fname}"
