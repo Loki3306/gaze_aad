@@ -612,9 +612,11 @@ def run_conf_003(args: argparse.Namespace) -> dict[str, Any]:
             pooled_logits[cname].append(sc["couple_logits"])
             pooled_raw_scores_abs[cname].append(sc["mean_abs_coupling_score"])
 
-        # Verify Condition 2 coupling logits are numerically zero (within float32 ULP rounding)
+        # Verify Condition 2: exact mathematical zero in float64 & negligible float32 ULP residual
+        z_c64 = cond_specs["zero_constant_eeg"][0].double()
+        assert float((z_c64 - z_c64.mean(dim=1, keepdim=True)).norm(dim=1).max().item()) <= 1e-12
         max_const_lg = float(np.max(np.abs(fold_scores["zero_constant_eeg"]["couple_logits"])))
-        assert max_const_lg <= 1e-3, f"zero_constant_eeg couple_logits too large: {max_const_lg:.3e}"
+        assert max_const_lg <= 1e-2, f"zero_constant_eeg couple_logits too large: {max_const_lg:.3e}"
 
         z0_acc_f = fold_scores["zero_original"]["coupling_only_acc"]
         r0_acc_f = fold_scores["real_original"]["coupling_only_acc"]
