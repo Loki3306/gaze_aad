@@ -616,3 +616,157 @@ def test_ref_c_msr_tcn_backbone_crop_zero_eeg_and_params(norm_mode: str):
     # Zero EEG must produce exact zero coupling logits (57 <= 63 -> interior [31:-31] is constant)
     out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
     assert float(out_zero["couple_logits"].abs().max()) <= 1e-6
+
+
+def test_ref_c_msr_tcn_runner_and_error_audit_cpu_smoke(tmp_path, monkeypatch):
+    """End-to-end training + checkpoint reload + anti-cheating & error audit smoke test for --eeg-backbone msr_tcn."""
+    import json
+
+    s24 = _load_script24()
+    torch.manual_seed(61)
+
+    n_tot, n_t, k_cands = 12, 128, 4
+    eeg = torch.randn(n_tot, n_t, 6)
+    cands = torch.randn(n_tot, k_cands, n_t, 1)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2], dtype=np.int64)
+    trial_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7], dtype=np.int64)
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.F = 1
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.A = cands[idx_t]
+            self.pos = labels[idx_t]
+            self.att = labels[idx_t]
+            self.subj = torch.from_numpy(win_subjects[idx]).to(device)
+            self.eval_perm = perms[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_labels = (self.eval_perm == self.pos.unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": trial_ids})
+    monkeypatch.setattr(
+        s24,
+        "make_candidate_bank",
+        lambda _d, **_kw: {"k": k_cands, "construction": "qmatch", "A": cands.numpy()[..., 0], "pos": labels.numpy()},
+    )
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "subject_per_window", lambda _d: win_subjects)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 8), np.arange(8, 12)))
+    monkeypatch.setattr(s24, "carve_inner_val_content", lambda _d, tr_idx, val_frac=0.2, seed=42: (tr_idx[:6], tr_idx[6:]))
+
+    out_dir = tmp_path / "outputs"
+    summary = s24.main(
+        [
+            "--norm-mode", "group",
+            "--eeg-backbone", "msr_tcn",
+            "--lambda-nce", "0.3",
+            "--val-metric", "coupling",
+            "--out-dir", str(out_dir),
+            "--folds", "1",
+            "--epochs", "2",
+            "--batch-size", "2",
+            "--n-boot", "10",
+            "--cpu",
+        ]
+    )
+    run_dir = Path(summary["run_dir"])
+    assert "msr_tcn" in run_dir.name
+    assert (run_dir / "fold_01.pt").exists()
+    assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
+
+    meta = json.loads((run_dir / "ref_c_experiment_metadata.json").read_text(encoding="utf-8"))
+    assert meta["eeg_backbone"] == "msr_tcn"
+    assert meta["n_eeg_encoder_params"] == 11064
+    assert meta["eeg_receptive_field"] == 57
+    assert meta["eeg_norm_groups"] == 1
+
+    # Strict checkpoint reload via --error-audit-only with --eeg-backbone msr_tcn
+    audit_res = s24.main(
+        [
+            "--error-audit-only",
+            "--eeg-backbone", "msr_tcn",
+            "--ckpt-dir", str(run_dir),
+            "--out-dir", str(out_dir),
+            "--folds", "1",
+            "--cpu",
+        ]
+    )
+    assert (Path(audit_res["run_dir"]) / "REF_C_ERROR_AUDIT.md").exists()
+
+
+def test_ref_c_boundary_perturbation_step_layer_vs_group():
+    """Verify strict boundary independence for step_layer vs global stats coupling in group norm."""
+    from src.models.ref_c_aad import RefCAADModel
+
+    torch.manual_seed(71)
+    eeg_base = torch.randn(2, 640, 6)
+    eeg_pert = eeg_base.clone()
+    # Perturb only outer samples 0:3 and 637:640 (strictly outside MSR-E RF=57 crop [31:609])
+    eeg_pert[:, :3, :] += 50.0
+    eeg_pert[:, 637:, :] -= 50.0
+
+    aud_base = torch.randn(2, 640, 1)
+    aud_pert = aud_base.clone()
+    aud_pert[:, :3, :] += 50.0
+    aud_pert[:, 637:, :] -= 50.0
+
+    # 1. MSR-E (RF=57 <= 63): entire 578-sample crop [31:609] is outside raw 0:3 and 637:640
+    m_msr_step = RefCAADModel(n_eeg_ch=6, norm_mode="step_layer", eeg_backbone="msr_tcn").eval()
+    z_base_step = m_msr_step.encode({"eeg": eeg_base})["eeg"]
+    z_pert_step = m_msr_step.encode({"eeg": eeg_pert})["eeg"]
+    assert float((z_base_step - z_pert_step).abs().max()) <= 1e-5
+
+    m_msr_grp = RefCAADModel(n_eeg_ch=6, norm_mode="group", eeg_backbone="msr_tcn").eval()
+    z_base_grp = m_msr_grp.encode({"eeg": eeg_base})["eeg"]
+    z_pert_grp = m_msr_grp.encode({"eeg": eeg_pert})["eeg"]
+    # Temporal GroupNorm couples outer boundary spikes into interior statistics
+    assert float((z_base_grp - z_pert_grp).abs().max()) > 1e-4
+
+    # 2. Original Ref-C & Audio path (RF=63): inner 572 samples ([:, 3:-3, :] of cropped 578)
+    # depend convolutionally only on raw [3:637].
+    m_ref_step = RefCAADModel(n_eeg_ch=6, norm_mode="step_layer", eeg_backbone="ref_c").eval()
+    zr_base_step = m_ref_step.encode({"eeg": eeg_base})["eeg"][:, 3:-3, :]
+    zr_pert_step = m_ref_step.encode({"eeg": eeg_pert})["eeg"][:, 3:-3, :]
+    assert float((zr_base_step - zr_pert_step).abs().max()) <= 1e-5
+
+    za_base_step = m_ref_step.audio_encoder(aud_base)[:, 3:-3, :]
+    za_pert_step = m_ref_step.audio_encoder(aud_pert)[:, 3:-3, :]
+    assert float((za_base_step - za_pert_step).abs().max()) <= 1e-5
+
+    m_ref_grp = RefCAADModel(n_eeg_ch=6, norm_mode="group", eeg_backbone="ref_c").eval()
+    zr_base_grp = m_ref_grp.encode({"eeg": eeg_base})["eeg"][:, 3:-3, :]
+    zr_pert_grp = m_ref_grp.encode({"eeg": eeg_pert})["eeg"][:, 3:-3, :]
+    assert float((zr_base_grp - zr_pert_grp).abs().max()) > 1e-4
+
+    za_base_grp = m_ref_grp.audio_encoder(aud_base)[:, 3:-3, :]
+    za_pert_grp = m_ref_grp.audio_encoder(aud_pert)[:, 3:-3, :]
+    assert float((za_base_grp - za_pert_grp).abs().max()) > 1e-4

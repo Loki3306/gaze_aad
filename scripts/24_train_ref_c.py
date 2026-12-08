@@ -378,8 +378,6 @@ def _load_ref_c_dataset_and_bank(
     seed: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Build Ref-C dataset (with optional E7 multiband) and candidate bank (with optional A1a onset)."""
-    if args.eeg_backbone != "ref_c":
-        feat_tags.append(args.eeg_backbone)
     if args.use_e7:
         h17 = _load_h17()
         data = h17.build_e7_multiband_dataset(
@@ -738,7 +736,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     fold_audit_records: list[dict[str, Any]] = []
 
     n_params = 0
+    n_eeg_encoder_params = 0
     receptive_field_val = 0
+    eeg_receptive_field_val = 0
+    eeg_norm_groups: int | None = None
     cropped_len_val = 0
     max_param_drift = 0.0
 
@@ -770,7 +771,14 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 raise FileNotFoundError(f"Missing --init-dir checkpoint: {init_ckpt}")
             model.load_base_checkpoint(init_ckpt, map_location=device)
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_eeg_encoder_params = sum(p.numel() for p in model.encoders["eeg"].parameters() if p.requires_grad)
         receptive_field_val = model.receptive_field
+        eeg_receptive_field_val = int(model.encoders["eeg"].receptive_field)
+        eeg_norm_groups = (
+            None
+            if args.norm_mode == "step_layer"
+            else (1 if args.eeg_backbone == "msr_tcn" else min(4, int(model.encoders["eeg"].out_channels)))
+        )
 
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
@@ -1001,7 +1009,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "weight_decay": args.weight_decay,
         "patience": args.patience,
         "n_params": n_params,
+        "n_eeg_encoder_params": n_eeg_encoder_params,
         "receptive_field": receptive_field_val,
+        "eeg_receptive_field": eeg_receptive_field_val,
+        "eeg_norm_groups": eeg_norm_groups,
         "cropped_seq_len": cropped_len_val,
         "checkpoint_sha256": ckpt_hashes,
         "frozen_eval_param_drift": max_param_drift,
