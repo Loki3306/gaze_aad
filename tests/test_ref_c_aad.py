@@ -588,3 +588,31 @@ def test_ref_c_segmented_pooling_crop_zero_eeg_and_local_norm(n_seg: int):
     # Zero EEG must produce exact zero coupling logits across all segments
     out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
     assert float(out_zero["couple_logits"].abs().max()) <= 1e-6
+
+
+@pytest.mark.parametrize("norm_mode", ["group", "step_layer"])
+def test_ref_c_msr_tcn_backbone_crop_zero_eeg_and_params(norm_mode: str):
+    from src.models.ref_c_aad import RefCAADModel
+
+    with pytest.raises(ValueError, match="eeg_backbone"):
+        RefCAADModel(n_eeg_ch=6, eeg_backbone="unknown")
+
+    torch.manual_seed(53)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode=norm_mode, eeg_backbone="msr_tcn")
+    model.eval()
+
+    n_eeg_params = sum(p.numel() for p in model.encoders["eeg"].parameters())
+    assert 5000 <= n_eeg_params <= 30000, f"Unexpected MSR-E param count: {n_eeg_params}"
+    assert int(model.encoders["eeg"].receptive_field) == 57
+    assert model.receptive_field == 63
+
+    bsz, n_t, k_cands = 2, 640, 4
+    eeg = torch.randn(bsz, n_t, 6)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(k_cands)]
+    out = model(eeg=eeg, audio=audio)
+    assert out["cropped_seq_len"] == 578
+    assert out["couple_logits"].shape == (bsz, k_cands)
+
+    # Zero EEG must produce exact zero coupling logits (57 <= 63 -> interior [31:-31] is constant)
+    out_zero = model(eeg=torch.zeros_like(eeg), audio=audio)
+    assert float(out_zero["couple_logits"].abs().max()) <= 1e-6

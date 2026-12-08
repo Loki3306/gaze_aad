@@ -378,6 +378,8 @@ def _load_ref_c_dataset_and_bank(
     seed: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Build Ref-C dataset (with optional E7 multiband) and candidate bank (with optional A1a onset)."""
+    if args.eeg_backbone != "ref_c":
+        feat_tags.append(args.eeg_backbone)
     if args.use_e7:
         h17 = _load_h17()
         data = h17.build_e7_multiband_dataset(
@@ -456,6 +458,7 @@ def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
         model = RefCAADModel(
             n_eeg_ch=len(selected_channels),
             norm_mode=args.norm_mode,
+            eeg_backbone=args.eeg_backbone,
             use_onset_audio=args.use_onset,
             use_e7=args.use_e7,
             use_bilateral=args.use_bilateral,
@@ -596,6 +599,7 @@ def run_ref_c_error_audit(args: argparse.Namespace) -> dict[str, Any]:
         model = RefCAADModel(
             n_eeg_ch=len(selected_channels),
             norm_mode=args.norm_mode,
+            eeg_backbone=args.eeg_backbone,
             use_multilag=args.use_multilag,
             lags=tuple(args.lags),
             use_onset_audio=args.use_onset,
@@ -678,6 +682,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append(f"nce{args.lambda_nce:g}_rank{args.lambda_rank:g}")
     if args.use_multilag:
         feat_tags.append("a3b")
+    if args.eeg_backbone != "ref_c":
+        feat_tags.append(args.eeg_backbone)
     if args.use_e7:
         feat_tags.append("e7")
     if args.use_bilateral:
@@ -750,6 +756,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         model = RefCAADModel(
             n_eeg_ch=len(selected_channels),
             norm_mode=args.norm_mode,
+            eeg_backbone=args.eeg_backbone,
             use_multilag=args.use_multilag,
             lags=tuple(args.lags),
             use_onset_audio=args.use_onset,
@@ -967,6 +974,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "run_id": run_id,
         "experiment": "Ref-C",
         "norm_mode": args.norm_mode,
+        "eeg_backbone": args.eeg_backbone,
         "use_multilag": args.use_multilag,
         "lags": list(args.lags) if args.use_multilag else [0],
         "use_e7": args.use_e7,
@@ -1070,6 +1078,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Ref-C boundary-free EEG-only AAD with anti-cheating audit")
     p.add_argument("--norm-mode", default="group", choices=["group", "step_layer"])
+    p.add_argument("--eeg-backbone", default="ref_c", choices=["ref_c", "msr_tcn"])
     p.add_argument("--lambda-nce", type=float, default=0.0)
     p.add_argument("--lambda-rank", type=float, default=0.0)
     p.add_argument("--nce-tau", type=float, default=1.0)

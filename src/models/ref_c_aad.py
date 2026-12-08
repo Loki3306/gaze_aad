@@ -226,6 +226,100 @@ class StepNormDilatedEncoder(nn.Module):
         return x.transpose(1, 2)
 
 
+class MSRTcnBlock(nn.Module):
+    """Multi-scale residual temporal block with parallel k={3,7,15} branches and 1x1 fusion."""
+
+    def __init__(
+        self,
+        channels: int,
+        branch_width: int = 12,
+        kernels: Sequence[int] = (3, 7, 15),
+        dilation: int = 1,
+        norm_mode: str = "group",
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if norm_mode not in ("group", "step_layer"):
+            raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
+        self.norm_mode = norm_mode
+        self.branches = nn.ModuleList()
+        max_eff_k = 1
+        for k in kernels:
+            k_int = int(k)
+            if k_int % 2 == 0:
+                raise ValueError(f"MSRTcnBlock requires odd kernel sizes, got {k_int}")
+            pad = (int(dilation) * (k_int - 1)) // 2
+            self.branches.append(
+                nn.Conv1d(channels, branch_width, kernel_size=k_int, dilation=int(dilation), padding=pad)
+            )
+            eff_k = 1 + int(dilation) * (k_int - 1)
+            if eff_k > max_eff_k:
+                max_eff_k = eff_k
+        self.fuse = nn.Conv1d(branch_width * len(kernels), channels, kernel_size=1)
+        self.norm = nn.GroupNorm(1, channels) if norm_mode == "group" else nn.LayerNorm(channels)
+        self.drop = nn.Dropout(dropout)
+        self.receptive_field_delta = max_eff_k - 1
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (B, C, T) -> (B, C, T)"""
+        h = torch.cat([F.relu(b(x)) for b in self.branches], dim=1)
+        h = self.fuse(h)
+        if self.norm_mode == "group":
+            h = self.norm(h)
+        else:
+            h = self.norm(h.transpose(1, 2)).transpose(1, 2)
+        h = self.drop(F.relu(h))
+        return x + h
+
+
+class MSRTcnEEGEncoder(nn.Module):
+    """Multi-Scale Residual EEG Encoder (MSR-E) preserving boundary-free cropping."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        spatial_filters: int = 16,
+        branch_width: int = 12,
+        kernels: Sequence[int] = (3, 7, 15),
+        dilations: Sequence[int] = (1, 3),
+        norm_mode: str = "group",
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.spatial_conv = nn.Conv1d(in_channels, spatial_filters, kernel_size=1)
+        self.spatial_norm = (
+            nn.GroupNorm(1, spatial_filters) if norm_mode == "group" else nn.LayerNorm(spatial_filters)
+        )
+        self.norm_mode = norm_mode
+        self.blocks = nn.ModuleList(
+            [
+                MSRTcnBlock(
+                    channels=spatial_filters,
+                    branch_width=branch_width,
+                    kernels=kernels,
+                    dilation=int(d),
+                    norm_mode=norm_mode,
+                    dropout=dropout,
+                )
+                for d in dilations
+            ]
+        )
+        self.out_channels = int(spatial_filters)
+        self.receptive_field = 1 + sum(b.receptive_field_delta for b in self.blocks)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (B, T, C) -> (B, T, D)"""
+        h = self.spatial_conv(x.transpose(1, 2))
+        if self.norm_mode == "group":
+            h = self.spatial_norm(h)
+        else:
+            h = self.spatial_norm(h.transpose(1, 2)).transpose(1, 2)
+        h = F.relu(h)
+        for blk in self.blocks:
+            h = blk(h)
+        return h.transpose(1, 2)
+
+
 class RefCAADModel(nn.Module):
     """Boundary-free centre-cropped EEG-only AAD model (Ref-C).
 
@@ -246,6 +340,7 @@ class RefCAADModel(nn.Module):
         adversary: bool = True,
         n_classes: int = N_SPEAKERS,
         norm_mode: str = "group",
+        eeg_backbone: str = "ref_c",
         use_multilag: bool = False,
         lags: Sequence[int] = (0, 4, 8, 12, 16),
         use_onset_audio: bool = False,
@@ -266,12 +361,15 @@ class RefCAADModel(nn.Module):
             raise ValueError("Cannot combine use_multilag=True with n_segments > 1")
         if norm_mode not in ("group", "step_layer"):
             raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
+        if eeg_backbone not in ("ref_c", "msr_tcn"):
+            raise ValueError(f"eeg_backbone must be 'ref_c' or 'msr_tcn', got '{eeg_backbone}'")
 
         self.mode = "eeg"
         self.D_common = D_common
         self.n_classes = n_classes
         self.n_eeg_ch = n_eeg_ch
         self.norm_mode = norm_mode
+        self.eeg_backbone = eeg_backbone
         self.use_multilag = bool(use_multilag)
         self.use_onset_audio = bool(use_onset_audio)
         self.use_e7 = bool(use_e7)
@@ -283,15 +381,26 @@ class RefCAADModel(nn.Module):
 
         enc_cls = DilatedEncoder if norm_mode == "group" else StepNormDilatedEncoder
         enc_in_ch = (n_eeg_ch // 2) if self.use_bilateral else n_eeg_ch
-        eeg_enc = enc_cls(
-            in_channels=enc_in_ch,
-            spatial_filters=spatial_filters,
-            dilation_filters=D_eeg,
-            layers=layers,
-            spatial=True,
-            direction=direction,
-            dropout=dropout,
-        )
+        if eeg_backbone == "msr_tcn":
+            eeg_enc: nn.Module = MSRTcnEEGEncoder(
+                in_channels=enc_in_ch,
+                spatial_filters=D_eeg,
+                branch_width=12,
+                kernels=(3, 7, 15),
+                dilations=(1, 3),
+                norm_mode=norm_mode,
+                dropout=dropout,
+            )
+        else:
+            eeg_enc = enc_cls(
+                in_channels=enc_in_ch,
+                spatial_filters=spatial_filters,
+                dilation_filters=D_eeg,
+                layers=layers,
+                spatial=True,
+                direction=direction,
+                dropout=dropout,
+            )
         if self.use_onset_audio:
             aud_enc: nn.Module = MultiViewEnvelopeAudioEncoder(
                 D_common=D_common,
@@ -311,8 +420,10 @@ class RefCAADModel(nn.Module):
             )
             aud_rf = int(aud_enc.receptive_field)
 
-        assert int(eeg_enc.receptive_field) == aud_rf
-        self.receptive_field = int(eeg_enc.receptive_field)
+        assert int(eeg_enc.receptive_field) <= aud_rf, (
+            f"EEG receptive field ({eeg_enc.receptive_field}) must be <= audio receptive field ({aud_rf})"
+        )
+        self.receptive_field = aud_rf
         self.boundary_width = (self.receptive_field - 1) // 2
 
         self.encoders = nn.ModuleDict({"eeg": eeg_enc})
