@@ -82,7 +82,8 @@ def test_ref_c_training_loss_and_evaluator_compatibility(norm_mode: str):
     assert np.isfinite(res["zeros_accuracy"])
 
 
-def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lambda_nce,lambda_rank", [(0.0, 0.0), (0.3, 0.3)])
+def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch, lambda_nce: float, lambda_rank: float):
     s24 = _load_script24()
     torch.manual_seed(42)
 
@@ -93,7 +94,7 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
     perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
     win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
     win_subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2], dtype=np.int64)
-    trial_ids = np.arange(n_tot, dtype=np.int64)
+    trial_ids = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7], dtype=np.int64)
 
     class FakeSplitGPU:
         def __init__(self, _data, _bank, idx, device, train=False):
@@ -130,7 +131,7 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
     monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
     monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
     monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
-    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s, _fast_val_contribution=lambda *_a, **_kw: 0.1))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s))
     monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": trial_ids})
     monkeypatch.setattr(s24, "make_candidate_bank", lambda _d, **_kw: {"k": k_cands})
     monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
@@ -143,6 +144,10 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
     out_dir = tmp_path / "outputs"
     args = s24.parse_args(
         [
+            "--lambda-nce",
+            str(lambda_nce),
+            "--lambda-rank",
+            str(lambda_rank),
             "--out-dir",
             str(out_dir),
             "--folds",
@@ -173,3 +178,16 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
         assert fp.stat().st_size > 0, f"Empty Ref-C output: {fname}"
 
     assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
+    assert "same_subj_diff_trial" in summary["pooled_accuracy"]
+    assert "time_shift" in summary["pooled_accuracy"]
+    expected_val_metric = "coupling" if (lambda_nce > 0 or lambda_rank > 0) else "fused"
+    assert summary["metadata"]["val_metric"] == expected_val_metric
+
+
+def test_same_subject_diff_trial_indices_never_pick_same_trial():
+    s24 = _load_script24()
+    subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2], dtype=np.int64)
+    trials = np.array([10, 10, 11, 11, 20, 20, 21, 21], dtype=np.int64)
+    idx = s24._build_same_subject_diff_trial_indices(subjects, trials, seed=7)
+    assert np.array_equal(subjects[idx], subjects)
+    assert np.all(trials[idx] != trials)

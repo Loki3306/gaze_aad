@@ -36,8 +36,8 @@ from src.evaluation.temporal_artifact_analysis import (
     snapshot_model_parameters,
     verify_intervention_invariance,
 )
-from src.models.maestro_losses import total_loss
 from src.models.ref_c_aad import RefCAADModel
+from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
 from src.preprocessing.montage import resolve_montage_channels
 from src.preprocessing.windowing import (
@@ -57,6 +57,8 @@ AUDIT_INTERVENTIONS: tuple[str, ...] = (
     "real_eeg",
     "zero_eeg",
     "shuffled_eeg",
+    "same_subj_diff_trial",
+    "time_shift",
     "mismatched_audio",
     "zero_brain_emb",
 )
@@ -94,6 +96,9 @@ def _run_ref_c_epoch(
     tr_gpu: Any,
     sampler: SubjectBatchSampler,
     optimizer: torch.optim.Optimizer,
+    lambda_nce: float = 0.0,
+    lambda_rank: float = 0.0,
+    rank_margin: float = 0.5,
 ) -> float:
     model.train(True)
     total_l, nb = 0.0, 0
@@ -110,7 +115,16 @@ def _run_ref_c_epoch(
             audio=[cands[:, k] for k in range(tr_gpu.K)],
             spk_of_slot=perm,
         )
-        loss, _ = total_loss(out, label, tr_gpu.subj[b], model.head, spk_label=tr_gpu.att[b])
+        loss, _ = wave1_total_loss(
+            out,
+            label,
+            tr_gpu.subj[b],
+            model.head,
+            spk_label=tr_gpu.att[b],
+            lambda_nce=lambda_nce,
+            lambda_rank=lambda_rank,
+            rank_margin=rank_margin,
+        )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -121,9 +135,74 @@ def _run_ref_c_epoch(
 
 
 @torch.no_grad()
+def _fast_val_contributions(
+    model: RefCAADModel,
+    vl_gpu: Any,
+    n_shuffle: int = 3,
+    seed: int = 7,
+) -> dict[str, float]:
+    """Compute both fused and coupling-only inner-validation contribution (acc - null_mean)."""
+    model.eval()
+    n_tot, k_cands = vl_gpu.N, vl_gpu.K
+    chunk = 512
+    embs_list, auds_list = [], []
+    for s0 in range(0, n_tot, chunk):
+        s1 = min(s0 + chunk, n_tot)
+        embs_list.append(model.encode({"eeg": vl_gpu.eeg[s0:s1]})["eeg"])
+        auds_list.append(torch.stack([model.audio_encoder(vl_gpu.eval_cands[s0:s1, k]) for k in range(k_cands)], dim=1))
+    embs = torch.cat(embs_list, dim=0)
+    auds = torch.cat(auds_list, dim=0)
+
+    def _accs_for_perm(p_idx: torch.Tensor | None) -> tuple[float, float]:
+        corr_fused, corr_couple = 0, 0
+        for s0 in range(0, n_tot, chunk):
+            s1 = min(s0 + chunk, n_tot)
+            e_b = embs[s0:s1] if p_idx is None else embs[p_idx[s0:s1]]
+            a_b = [auds[s0:s1, k] for k in range(k_cands)]
+            lg_c = model.head(e_b, a_b)
+            slot = torch.gather(model.spatial_heads["eeg"](e_b), 1, vl_gpu.eval_perm[s0:s1])
+            y_b = vl_gpu.eval_labels[s0:s1]
+            corr_couple += int((lg_c.argmax(1) == y_b).sum())
+            corr_fused += int(((lg_c + slot).argmax(1) == y_b).sum())
+        return corr_fused / max(n_tot, 1), corr_couple / max(n_tot, 1)
+
+    real_f, real_c = _accs_for_perm(None)
+    nulls_f, nulls_c = [], []
+    for k in range(n_shuffle):
+        p = torch.from_numpy(np.random.default_rng(seed + k).permutation(n_tot)).to(vl_gpu.device)
+        nf, nc = _accs_for_perm(p)
+        nulls_f.append(nf)
+        nulls_c.append(nc)
+    return {
+        "fused": float(real_f - (sum(nulls_f) / max(len(nulls_f), 1))),
+        "coupling": float(real_c - (sum(nulls_c) / max(len(nulls_c), 1))),
+    }
+
+
+def _build_same_subject_diff_trial_indices(
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    seed: int = 42,
+) -> np.ndarray:
+    """For each window i, sample another window of the same subject from a different trial."""
+    rng = np.random.default_rng(seed)
+    n_tot = len(subjects)
+    out = np.arange(n_tot, dtype=np.int64)
+    for sid in np.unique(subjects):
+        s_mask = np.where(subjects == sid)[0]
+        for pos_i in s_mask:
+            diff_tr = s_mask[trial_ids[s_mask] != trial_ids[pos_i]]
+            if len(diff_tr) > 0:
+                out[pos_i] = int(rng.choice(diff_tr))
+    return out
+
+
+@torch.no_grad()
 def _run_anti_cheating_audit(
     model: RefCAADModel,
     sp_gpu: Any,
+    trial_ids_te: np.ndarray | None = None,
+    subjects_te: np.ndarray | None = None,
     seed: int = 42,
     batch_size: int = 256,
 ) -> dict[str, Any]:
@@ -133,6 +212,11 @@ def _run_anti_cheating_audit(
     n_tot = sp_gpu.N
     perm_win = torch.from_numpy(rng.permutation(n_tot)).to(sp_gpu.device)
     shuf_eeg_full = sp_gpu.eeg[perm_win]
+    if trial_ids_te is not None and subjects_te is not None:
+        ssdt_idx = _build_same_subject_diff_trial_indices(subjects_te, trial_ids_te, seed=seed + 99)
+        ssdt_eeg_full = sp_gpu.eeg[torch.from_numpy(ssdt_idx).to(sp_gpu.device)]
+    else:
+        ssdt_eeg_full = shuf_eeg_full
     roll_shift = max(1, n_tot // 3)
     roll_idx = torch.roll(torch.arange(n_tot, device=sp_gpu.device), shifts=roll_shift)
 
@@ -155,12 +239,17 @@ def _run_anti_cheating_audit(
 
         eeg_zero = torch.zeros_like(eeg)
         eeg_shuf = shuf_eeg_full[sl]
+        eeg_ssdt = ssdt_eeg_full[sl]
+        t_shift = max(1, int(eeg.shape[1]) // 3)
+        eeg_tshift = torch.roll(eeg, shifts=t_shift, dims=1)
         aud_mis = [sp_gpu.eval_cands[roll_idx[sl], k].clone() for k in range(sp_gpu.K)]
 
         cond_audio_map = {
             "real_eeg": [a.clone() for a in audio],
             "zero_eeg": [a.clone() for a in audio],
             "shuffled_eeg": [a.clone() for a in audio],
+            "same_subj_diff_trial": [a.clone() for a in audio],
+            "time_shift": [a.clone() for a in audio],
             "mismatched_audio": aud_mis,
             "zero_brain_emb": [a.clone() for a in audio],
         }
@@ -183,6 +272,8 @@ def _run_anti_cheating_audit(
             "real_eeg": (eeg, cond_audio_map["real_eeg"], None),
             "zero_eeg": (eeg_zero, cond_audio_map["zero_eeg"], None),
             "shuffled_eeg": (eeg_shuf, cond_audio_map["shuffled_eeg"], None),
+            "same_subj_diff_trial": (eeg_ssdt, cond_audio_map["same_subj_diff_trial"], None),
+            "time_shift": (eeg_tshift, cond_audio_map["time_shift"], None),
             "mismatched_audio": (eeg, cond_audio_map["mismatched_audio"], None),
             "zero_brain_emb": (eeg, cond_audio_map["zero_brain_emb"], zero_b),
         }
@@ -246,14 +337,31 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     norm_tag = "stepnorm" if args.norm_mode == "step_layer" else "groupnorm"
+    a2_tag = ""
+    if args.lambda_nce > 0 or args.lambda_rank > 0:
+        a2_tag = f"_nce{args.lambda_nce:g}_rank{args.lambda_rank:g}"
+    val_metric_eff = (
+        ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
+        if args.val_metric == "auto"
+        else args.val_metric
+    )
     run_id = (
-        f"ref_c_{norm_tag}_{args.montage}_{args.ref_mode}_"
+        f"ref_c_{norm_tag}{a2_tag}_{args.montage}_{args.ref_mode}_"
         f"{args.split_mode}_w{args.window_sec:g}_h{args.hop_sec:g}_s{args.seed}_{ts}"
     )
     out_root = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs")
     run_dir = out_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("Starting %s | norm=%s | probe=%.4f | device=%s", run_id, args.norm_mode, probe["accuracy"], device)
+    logger.info(
+        "Starting %s | norm=%s | nce=%.2f rank=%.2f val=%s | probe=%.4f | device=%s",
+        run_id,
+        args.norm_mode,
+        args.lambda_nce,
+        args.lambda_rank,
+        val_metric_eff,
+        probe["accuracy"],
+        device,
+    )
 
     folds = load_within_splits(cache_dir=cdir)
     if args.folds is not None:
@@ -297,14 +405,25 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
         ckpt_path = run_dir / f"fold_{fold_num:02d}.pt"
-        best_contrib, best_epoch, bad = -9e9, 0, 0
+        best_contrib, best_fused_c, best_couple_c, best_epoch, bad = -9e9, 0.0, 0.0, 0, 0
 
         for ep in range(1, args.epochs + 1):
-            _run_ref_c_epoch(model, tr_gpu, sampler, opt)
-            val_contrib = h12._fast_val_contribution(model, vl_gpu, n_shuffle=3, seed=7)
-            sch.step(val_contrib)
-            if val_contrib > best_contrib:
-                best_contrib = val_contrib
+            _run_ref_c_epoch(
+                model,
+                tr_gpu,
+                sampler,
+                opt,
+                lambda_nce=args.lambda_nce,
+                lambda_rank=args.lambda_rank,
+                rank_margin=args.rank_margin,
+            )
+            val_contribs = _fast_val_contributions(model, vl_gpu, n_shuffle=3, seed=7)
+            val_score = val_contribs[val_metric_eff]
+            sch.step(val_score)
+            if val_score > best_contrib:
+                best_contrib = val_score
+                best_fused_c = val_contribs["fused"]
+                best_couple_c = val_contribs["coupling"]
                 best_epoch = ep
                 torch.save(model.state_dict(), ckpt_path)
                 bad = 0
@@ -324,7 +443,13 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         ev_res = ev.battery(n_shuffle=20, include_metrics=True)
 
         # Anti-cheating paired intervention & pathway audit
-        audit = _run_anti_cheating_audit(model, te_gpu, seed=args.seed + fold_num)
+        audit = _run_anti_cheating_audit(
+            model,
+            te_gpu,
+            trial_ids_te=data["trial_ids"][te_idx],
+            subjects_te=win_subjects[te_idx],
+            seed=args.seed + fold_num,
+        )
         max_param_drift = max(max_param_drift, assert_model_parameters_unchanged(model, param_snap, atol=0.0))
 
         # Verify zero_eeg produces negligible/zero coupling logits in Ref-C
@@ -359,7 +484,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "fold": fold_num,
             "n_windows": n_fold,
             "best_epoch": best_epoch,
+            "val_selection_metric": val_metric_eff,
             "best_val_contribution": float(best_contrib),
+            "best_val_fused_contrib": float(best_fused_c),
+            "best_val_coupling_contrib": float(best_couple_c),
             "evaluator_acc": float(ev_res["accuracy"]),
             "evaluator_null_mean": float(ev_res["null_mean"]),
             "evaluator_null_trial": float(ev_res.get("null_trial", float("nan"))),
@@ -373,21 +501,23 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "zero_fused_acc": audit["zero_eeg"]["fused_acc"],
             "zero_couple_max_abs": zero_couple_max,
             "shuffled_fused_acc": audit["shuffled_eeg"]["fused_acc"],
+            "same_subj_diff_trial_acc": audit["same_subj_diff_trial"]["fused_acc"],
+            "time_shift_acc": audit["time_shift"]["fused_acc"],
             "mismatched_audio_fused_acc": audit["mismatched_audio"]["fused_acc"],
             "zero_brain_emb_fused_acc": audit["zero_brain_emb"]["fused_acc"],
         })
         logger.info(
-            "Fold %02d (ep=%02d) | real=%.4f (couple=%.4f, spatial=%.4f) | zero=%.4f (max|c|=%.1e) | shuf=%.4f | mis=%.4f | zb=%.4f",
+            "Fold %02d (ep=%02d) | real=%.4f (couple=%.4f, spatial=%.4f) | zero=%.4f | shuf=%.4f | ssdt=%.4f | tshift=%.4f | mis=%.4f",
             fold_num,
             best_epoch,
             audit["real_eeg"]["fused_acc"],
             audit["real_eeg"]["coupling_only_acc"],
             audit["real_eeg"]["spatial_only_acc"],
             audit["zero_eeg"]["fused_acc"],
-            zero_couple_max,
             audit["shuffled_eeg"]["fused_acc"],
+            audit["same_subj_diff_trial"]["fused_acc"],
+            audit["time_shift"]["fused_acc"],
             audit["mismatched_audio"]["fused_acc"],
-            audit["zero_brain_emb"]["fused_acc"],
         )
 
     # Pooled aggregations + strict consistency assertions
@@ -439,6 +569,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "run_id": run_id,
         "experiment": "Ref-C",
         "norm_mode": args.norm_mode,
+        "lambda_nce": args.lambda_nce,
+        "lambda_rank": args.lambda_rank,
+        "rank_margin": args.rank_margin,
+        "val_metric": val_metric_eff,
         "montage": args.montage,
         "ref_mode": args.ref_mode,
         "split_mode": args.split_mode,
@@ -483,8 +617,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         f"- Cropped temporal length: `{cropped_len_val}` (`receptive_field={receptive_field_val}`).",
         f"- Audio-only probe: `{probe['accuracy']:.4f}` (gate `<= 0.2800`).",
         f"- **`real_eeg` pooled accuracy:** **`{pooled_accs['real_eeg']:.4f}`**",
-        f"- **`zero_eeg` pooled accuracy:** **`{pooled_accs['zero_eeg']:.4f}`** (exact `couple_logits == 0.0` verified)",
+        f"- **`zero_eeg` pooled accuracy:** **`{pooled_accs['zero_eeg']:.4f}`** (`couple_logits <= 1e-6` verified)",
         f"- **`shuffled_eeg` pooled accuracy:** **`{pooled_accs['shuffled_eeg']:.4f}`**",
+        f"- **`same_subj_diff_trial` pooled accuracy:** **`{pooled_accs['same_subj_diff_trial']:.4f}`**",
+        f"- **`time_shift` pooled accuracy:** **`{pooled_accs['time_shift']:.4f}`**",
         f"- **`mismatched_audio` pooled accuracy:** **`{pooled_accs['mismatched_audio']:.4f}`**",
         f"- **`zero_brain_emb` pooled accuracy:** **`{pooled_accs['zero_brain_emb']:.4f}`**",
         "",
@@ -521,6 +657,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Ref-C boundary-free EEG-only AAD with anti-cheating audit")
     p.add_argument("--norm-mode", default="group", choices=["group", "step_layer"])
+    p.add_argument("--lambda-nce", type=float, default=0.0)
+    p.add_argument("--lambda-rank", type=float, default=0.0)
+    p.add_argument("--rank-margin", type=float, default=0.5)
+    p.add_argument("--val-metric", default="auto", choices=["auto", "coupling", "fused"])
     p.add_argument("--montage", default="temporal_6ch_fc_cp")
     p.add_argument("--ref-mode", default="good_subset_car")
     p.add_argument("--split-mode", default="within", choices=["within"])
