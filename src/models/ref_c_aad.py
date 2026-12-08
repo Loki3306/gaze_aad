@@ -1,0 +1,270 @@
+"""Ref-C: Boundary-free centre-cropped EEG-only AAD model.
+
+Structurally excludes outer boundary positions (bw = (receptive_field - 1) // 2)
+from both EEG and audio representations before coupling, spatial, and adversary
+heads during training, validation, and inference.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.models.maestro_classification import (
+    N_EEG_CH,
+    N_SPEAKERS,
+    AudioOnlyAdversary,
+    DilatedEncoder,
+    SpatialHead,
+)
+
+
+def compute_crop_width(n_t: int, receptive_field: int) -> int:
+    """Symmetric boundary crop radius bw=(RF-1)//2 with safe fallback for short test tensors."""
+    if n_t <= 0 or int(receptive_field) <= 1:
+        return 0
+    bw = (int(receptive_field) - 1) // 2
+    if 2 * bw >= n_t:
+        bw = max(1, n_t // 4)
+    if 2 * bw >= n_t:
+        bw = 0
+    return int(bw)
+
+
+class StableCouplingHead(nn.Module):
+    """Time-centred Pearson coupling head that maps near-constant inputs to exact zero."""
+
+    def __init__(self, d_common: int, init_tau: float = 0.07, norm_tol: float = 1e-5) -> None:
+        super().__init__()
+        self.w = nn.Linear(d_common, 1, bias=False)
+        self.log_tau = nn.Parameter(torch.tensor(math.log(1.0 / init_tau)))
+        self.norm_tol = float(norm_tol)
+
+    def corr(self, b: torch.Tensor, a: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+        bc = b - b.mean(dim=1, keepdim=True)
+        ac = a - a.mean(dim=1, keepdim=True)
+        nb = bc.norm(dim=1, keepdim=True)
+        na = ac.norm(dim=1, keepdim=True)
+        valid = (nb > self.norm_tol) & (na > self.norm_tol)
+        b_safe = torch.where(nb > self.norm_tol, bc / (nb + eps), torch.zeros_like(bc))
+        a_safe = torch.where(na > self.norm_tol, ac / (na + eps), torch.zeros_like(ac))
+        c = (b_safe * a_safe).sum(dim=1)
+        return torch.where(valid.squeeze(1), c, torch.zeros_like(c))
+
+    def score_from_corr(self, c: torch.Tensor) -> torch.Tensor:
+        return self.w(c).squeeze(-1) * self.log_tau.exp()
+
+    def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
+        s = torch.stack([self.score_from_corr(self.corr(brain_enc, a)) for a in audio_encs], dim=1)
+        return s - s.mean(dim=1, keepdim=True)
+
+
+class CroppedAudioEncoder(nn.Module):
+    """Wraps DilatedEncoder and applies the identical symmetric centre crop [:, bw:-bw, :]."""
+
+    def __init__(self, encoder: DilatedEncoder, receptive_field: int) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.receptive_field = int(receptive_field)
+
+    def forward_uncropped(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder(x)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.encoder(x)
+        bw = compute_crop_width(int(z.shape[1]), self.receptive_field)
+        if bw > 0:
+            return z[:, bw:-bw, :].contiguous()
+        return z
+
+
+class StepNormDilatedEncoder(nn.Module):
+    """DilatedEncoder variant replacing temporal GroupNorm with per-time-step LayerNorm."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        spatial_filters: int = 8,
+        dilation_filters: int = 16,
+        layers: int = 5,
+        kernel_size: int = 3,
+        spatial: bool = False,
+        direction: str = "centred",
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        assert direction in ("centred", "past", "future")
+        self.spatial = spatial
+        self.direction = direction
+        self.n_layers = layers
+
+        if spatial:
+            self.spatial_conv = nn.Conv1d(in_channels, spatial_filters, kernel_size=1)
+            first_in = spatial_filters
+        else:
+            first_in = in_channels
+
+        self.convs = nn.ModuleList()
+        self.norms = nn.ModuleList()
+        self.trims: list[int] = []
+        ch_in = first_in
+        for i in range(layers):
+            dilation = 2 ** i
+            full = dilation * (kernel_size - 1)
+            pad = full if direction in ("past", "future") else full // 2
+            self.convs.append(
+                nn.Conv1d(ch_in, dilation_filters, kernel_size, dilation=dilation, padding=pad)
+            )
+            self.norms.append(nn.LayerNorm(dilation_filters))
+            self.trims.append(pad if direction in ("past", "future") else 0)
+            ch_in = dilation_filters
+
+        self.drop = nn.Dropout(dropout)
+        self.out_channels = dilation_filters
+        self.receptive_field = 1 + sum(2 ** i * (kernel_size - 1) for i in range(layers))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: (B, T, C) -> (B, T, D)"""
+        x = x.transpose(1, 2)
+        if self.spatial:
+            x = self.spatial_conv(x)
+        for i, (conv, norm) in enumerate(zip(self.convs, self.norms)):
+            x = conv(x)
+            if self.trims[i] > 0:
+                x = x[:, :, :-self.trims[i]] if self.direction == "past" else x[:, :, self.trims[i]:]
+            x = norm(x.transpose(1, 2)).transpose(1, 2)
+            if i < self.n_layers - 1:
+                x = self.drop(F.relu(x))
+        return x.transpose(1, 2)
+
+
+class RefCAADModel(nn.Module):
+    """Boundary-free centre-cropped EEG-only AAD model (Ref-C).
+
+    Compatible with `Evaluator`, `total_loss`, and `_fast_val_contribution` because
+    `encode()` and `audio_encoder()` both output symmetrically centre-cropped
+    `[:, bw:-bw, :]` representations (`578` samples when `T=640, RF=63`).
+    """
+
+    def __init__(
+        self,
+        n_eeg_ch: int = N_EEG_CH,
+        D_eeg: int = 16,
+        D_common: int = 16,
+        spatial_filters: int = 8,
+        layers: int = 5,
+        direction: str = "centred",
+        dropout: float = 0.1,
+        adversary: bool = True,
+        n_classes: int = N_SPEAKERS,
+        norm_mode: str = "group",
+    ) -> None:
+        super().__init__()
+        if n_eeg_ch < 1:
+            raise ValueError(f"n_eeg_ch must be >= 1, got {n_eeg_ch}")
+        if norm_mode not in ("group", "step_layer"):
+            raise ValueError(f"norm_mode must be 'group' or 'step_layer', got '{norm_mode}'")
+
+        self.mode = "eeg"
+        self.D_common = D_common
+        self.n_classes = n_classes
+        self.n_eeg_ch = n_eeg_ch
+        self.norm_mode = norm_mode
+        self.modalities = ("eeg",)
+        self.couple_mod = "eeg"
+
+        enc_cls = DilatedEncoder if norm_mode == "group" else StepNormDilatedEncoder
+        eeg_enc = enc_cls(
+            in_channels=n_eeg_ch,
+            spatial_filters=spatial_filters,
+            dilation_filters=D_eeg,
+            layers=layers,
+            spatial=True,
+            direction=direction,
+            dropout=dropout,
+        )
+        aud_enc = enc_cls(
+            in_channels=1,
+            dilation_filters=D_common,
+            layers=layers,
+            spatial=False,
+            direction=direction,
+            dropout=dropout,
+        )
+        assert int(eeg_enc.receptive_field) == int(aud_enc.receptive_field)
+        self.receptive_field = int(eeg_enc.receptive_field)
+        self.boundary_width = (self.receptive_field - 1) // 2
+
+        self.encoders = nn.ModuleDict({"eeg": eeg_enc})
+        self.projs = nn.ModuleDict({"eeg": nn.Linear(D_eeg, D_common)})
+        self.audio_encoder = CroppedAudioEncoder(aud_enc, self.receptive_field)
+        self.head = StableCouplingHead(D_common)
+        self.adversary = AudioOnlyAdversary(D_common) if adversary else None
+        self.spatial_heads = nn.ModuleDict({"eeg": SpatialHead(D_common, n_spk=n_classes)})
+
+    def encode_uncropped(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        x = inputs.get("eeg")
+        if x is not None:
+            out["eeg"] = self.projs["eeg"](self.encoders["eeg"](x))
+        return out
+
+    def encode(self, inputs: dict[str, torch.Tensor | None]) -> dict[str, torch.Tensor]:
+        raw = self.encode_uncropped(inputs)
+        out: dict[str, torch.Tensor] = {}
+        for k, v in raw.items():
+            bw = compute_crop_width(int(v.shape[1]), self.receptive_field)
+            out[k] = v[:, bw:-bw, :].contiguous() if bw > 0 else v
+        return out
+
+    def encode_audio(self, audio: list[torch.Tensor]) -> list[torch.Tensor]:
+        return [self.audio_encoder(a) for a in audio]
+
+    def forward(
+        self,
+        eeg: torch.Tensor | None = None,
+        video=None,
+        gaze=None,
+        imu=None,
+        audio: list[torch.Tensor] | None = None,
+        spk_of_slot: torch.Tensor | None = None,
+        adv_lam: float = 1.0,
+        brain_override: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        enc = self.encode({"eeg": eeg})
+        brain_enc = brain_override if brain_override is not None else enc["eeg"]
+        spk_logits = {"eeg": self.spatial_heads["eeg"](brain_enc)}
+
+        out: dict[str, Any] = {
+            "spk_logits": spk_logits,
+            "brain_enc": brain_enc,
+            "receptive_field": self.receptive_field,
+            "cropped_seq_len": int(brain_enc.shape[1]),
+        }
+        if audio is None:
+            out["logits"] = spk_logits["eeg"]
+            return out
+
+        audio_encs = self.encode_audio(audio)
+        for k, a_k in enumerate(audio_encs):
+            if int(a_k.shape[1]) != int(brain_enc.shape[1]):
+                raise AssertionError(
+                    f"Cropped temporal length mismatch: brain={int(brain_enc.shape[1])}, audio[{k}]={int(a_k.shape[1])}"
+                )
+
+        couple_logits = self.head(brain_enc, audio_encs)
+        out["couple_logits"] = couple_logits
+        out["audio_encs"] = audio_encs
+
+        if spk_of_slot is not None:
+            slot_sp = torch.gather(spk_logits["eeg"], 1, spk_of_slot)
+        else:
+            slot_sp = spk_logits["eeg"]
+        out["logits"] = couple_logits + slot_sp
+
+        if self.adversary is not None and self.training:
+            out["adv_logits"] = self.adversary(audio_encs, lam=adv_lam)
+        return out

@@ -1,0 +1,175 @@
+"""Unit and CPU smoke tests for Ref-C boundary-free EEG-only AAD."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.evaluation.maestro_evaluator import Evaluator
+from src.models.maestro_losses import total_loss
+from src.models.ref_c_aad import RefCAADModel
+
+
+def _load_script24():
+    p = REPO_ROOT / "scripts" / "24_train_ref_c.py"
+    spec = importlib.util.spec_from_file_location("train_ref_c_24", p)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("norm_mode", ["group", "step_layer"])
+def test_ref_c_crops_to_578_and_zero_eeg_gives_exact_zero_coupling(norm_mode: str):
+    torch.manual_seed(0)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode=norm_mode)
+    model.eval()
+
+    bsz, n_t = 4, 640
+    eeg_real = torch.randn(bsz, n_t, 6)
+    eeg_zero = torch.zeros(bsz, n_t, 6)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(4)]
+    spk_of_slot = torch.tensor([[0, 1, 2, 3]] * bsz, dtype=torch.long)
+
+    with torch.no_grad():
+        out_real = model(eeg=eeg_real, audio=audio, spk_of_slot=spk_of_slot)
+        assert out_real["brain_enc"].shape == (bsz, 578, 16)
+        assert out_real["cropped_seq_len"] == 578
+        for a_enc in out_real["audio_encs"]:
+            assert a_enc.shape == (bsz, 578, 16)
+
+        out_zero = model(eeg=eeg_zero, audio=audio, spk_of_slot=spk_of_slot)
+        assert out_zero["brain_enc"].shape == (bsz, 578, 16)
+        assert float(out_zero["couple_logits"].abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize("norm_mode", ["group", "step_layer"])
+def test_ref_c_training_loss_and_evaluator_compatibility(norm_mode: str):
+    torch.manual_seed(4)
+    model = RefCAADModel(n_eeg_ch=6, norm_mode=norm_mode)
+    model.train()
+
+    bsz, n_t = 6, 128
+    eeg = torch.randn(bsz, n_t, 6)
+    audio = [torch.randn(bsz, n_t, 1) for _ in range(4)]
+    labels = torch.randint(0, 4, (bsz,))
+    subjects = torch.tensor([1, 1, 1, 2, 2, 2], dtype=torch.long)
+    spk_of_slot = torch.tensor([[0, 1, 2, 3]] * bsz, dtype=torch.long)
+
+    out = model(eeg=eeg, audio=audio, spk_of_slot=spk_of_slot)
+    loss, parts = total_loss(out, labels, subjects, model.head, spk_label=labels)
+    assert torch.isfinite(loss)
+    assert "task" in parts and "clip" in parts and "null" in parts
+    loss.backward()
+
+    grad_count = sum(1 for p in model.parameters() if p.grad is not None and float(p.grad.abs().max()) > 0)
+    assert grad_count > 0
+
+    model.eval()
+    loader = [(eeg, None, None, None, audio, labels, spk_of_slot, labels, subjects)]
+    ev = Evaluator(model, loader, torch.device("cpu"))
+    res = ev.battery(n_shuffle=2)
+    assert np.isfinite(res["accuracy"])
+    assert np.isfinite(res["zeros_accuracy"])
+
+
+def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
+    s24 = _load_script24()
+    torch.manual_seed(42)
+
+    n_tot, n_t, k_cands = 12, 128, 4
+    eeg = torch.randn(n_tot, n_t, 6)
+    cands = torch.randn(n_tot, k_cands, n_t, 1)
+    labels = torch.randint(0, k_cands, (n_tot,))
+    perms = torch.stack([torch.randperm(k_cands) for _ in range(n_tot)], dim=0)
+    win_content = np.array([f"eval_{i // 2:03d}" for i in range(n_tot)], dtype=object)
+    win_subjects = np.array([1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2], dtype=np.int64)
+    trial_ids = np.arange(n_tot, dtype=np.int64)
+
+    class FakeSplitGPU:
+        def __init__(self, _data, _bank, idx, device, train=False):
+            idx_t = torch.as_tensor(idx, dtype=torch.long)
+            self.N = len(idx)
+            self.K = k_cands
+            self.T = n_t
+            self.F = 1
+            self.device = device
+            self.eeg = eeg[idx_t]
+            self.A = cands[idx_t]
+            self.pos = labels[idx_t]
+            self.att = labels[idx_t]
+            self.subj = torch.from_numpy(win_subjects[idx]).to(device)
+            self.eval_perm = perms[idx_t]
+            self.eval_cands = cands[idx_t]
+            self.eval_labels = (self.eval_perm == self.pos.unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
+
+        def iter_eval_batches(self, batch_size: int):
+            for s0 in range(0, self.N, batch_size):
+                s1 = min(self.N, s0 + batch_size)
+                yield (
+                    self.eeg[s0:s1],
+                    None,
+                    None,
+                    None,
+                    [self.eval_cands[s0:s1, k] for k in range(self.K)],
+                    self.eval_labels[s0:s1],
+                    self.eval_perm[s0:s1],
+                    self.att[s0:s1],
+                    self.subj[s0:s1],
+                )
+
+    monkeypatch.setattr(s24, "get_default_cache_dir", lambda cache_dir=None: tmp_path)
+    monkeypatch.setattr(s24, "resolve_montage_channels", lambda _m: [f"C{i}" for i in range(6)])
+    monkeypatch.setattr(s24, "_load_h16", lambda: SimpleNamespace(MultiViewGPUSplitTensors=FakeSplitGPU))
+    monkeypatch.setattr(s24, "_load_h12", lambda: SimpleNamespace(_mode_seed=lambda s, _m: s, _fast_val_contribution=lambda *_a, **_kw: 0.1))
+    monkeypatch.setattr(s24, "build_eeg_subset_dataset", lambda **_kw: {"trial_ids": trial_ids})
+    monkeypatch.setattr(s24, "make_candidate_bank", lambda _d, **_kw: {"k": k_cands})
+    monkeypatch.setattr(s24, "content_per_window", lambda _d: win_content)
+    monkeypatch.setattr(s24, "subject_per_window", lambda _d: win_subjects)
+    monkeypatch.setattr(s24, "audio_only_probe", lambda _b, _c, seed=42: {"accuracy": 0.25, "n": n_tot})
+    monkeypatch.setattr(s24, "load_within_splits", lambda cache_dir=None: [{"fold": 1}])
+    monkeypatch.setattr(s24, "get_official_split_windows", lambda _d, _f: (np.arange(0, 8), np.arange(8, 12)))
+    monkeypatch.setattr(s24, "carve_inner_val_content", lambda _d, tr_idx, val_frac=0.2, seed=42: (tr_idx[:6], tr_idx[6:]))
+
+    out_dir = tmp_path / "outputs"
+    args = s24.parse_args(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--folds",
+            "1",
+            "--epochs",
+            "2",
+            "--batch-size",
+            "2",
+            "--n-boot",
+            "20",
+            "--cpu",
+        ]
+    )
+    summary = s24.run_ref_c_training(args)
+    run_dir = Path(summary["run_dir"])
+
+    for fname in [
+        "fold_01.pt",
+        "ref_c_fold_metrics.csv",
+        "ref_c_anti_cheating_pathway.csv",
+        "ref_c_subject_metrics.csv",
+        "ref_c_experiment_metadata.json",
+        "ref_c_summary.json",
+        "REF_C_TRAINING_AND_AUDIT_REPORT.md",
+    ]:
+        fp = run_dir / fname
+        assert fp.exists(), f"Missing Ref-C output: {fname}"
+        assert fp.stat().st_size > 0, f"Empty Ref-C output: {fname}"
+
+    assert summary["fold_metrics"][0]["zero_couple_max_abs"] == 0.0
