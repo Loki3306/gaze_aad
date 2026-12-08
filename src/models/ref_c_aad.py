@@ -37,7 +37,7 @@ def compute_crop_width(n_t: int, receptive_field: int) -> int:
 class StableCouplingHead(nn.Module):
     """Time-centred Pearson coupling head that maps near-constant inputs to exact zero."""
 
-    def __init__(self, d_common: int, init_tau: float = 0.07, norm_tol: float = 1e-5) -> None:
+    def __init__(self, d_common: int, init_tau: float = 0.07, norm_tol: float = 1e-4) -> None:
         super().__init__()
         self.w = nn.Linear(d_common, 1, bias=False)
         self.log_tau = nn.Parameter(torch.tensor(math.log(1.0 / init_tau)))

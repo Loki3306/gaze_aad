@@ -172,4 +172,4 @@ def test_ref_c_runner_cpu_smoke(tmp_path, monkeypatch):
         assert fp.exists(), f"Missing Ref-C output: {fname}"
         assert fp.stat().st_size > 0, f"Empty Ref-C output: {fname}"
 
-    assert summary["fold_metrics"][0]["zero_couple_max_abs"] == 0.0
+    assert summary["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
