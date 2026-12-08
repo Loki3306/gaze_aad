@@ -127,9 +127,10 @@ def _run_wave1_epoch(
     optimizer: torch.optim.Optimizer,
     lambda_nce: float = 0.0,
     lambda_rank: float = 0.0,
-) -> float:
+) -> tuple[float, dict[str, float]]:
     model.train(True)
     total_l, nb = 0.0, 0
+    parts_acc: dict[str, float] = {}
     for idx_list in sampler:
         b = torch.tensor(idx_list, dtype=torch.long, device=tr_gpu.device)
         B = b.numel()
@@ -138,7 +139,7 @@ def _run_wave1_epoch(
         cands = torch.gather(tr_gpu.A[b], 1, idx_exp)
         label = (perm == tr_gpu.pos[b].unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
         out = model(eeg=tr_gpu.eeg[b], audio=[cands[:, k] for k in range(tr_gpu.K)], spk_of_slot=perm)
-        loss, _ = wave1_total_loss(
+        loss, parts = wave1_total_loss(
             out,
             label,
             tr_gpu.subj[b],
@@ -152,8 +153,11 @@ def _run_wave1_epoch(
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         total_l += float(loss.detach())
+        for k, v in parts.items():
+            parts_acc[k] = parts_acc.get(k, 0.0) + float(v)
         nb += 1
-    return total_l / max(nb, 1)
+    denom = max(nb, 1)
+    return total_l / denom, {k: v / denom for k, v in parts_acc.items()}
 
 
 @torch.no_grad()
@@ -278,13 +282,16 @@ def run_wave1_experiment(
     seed: int = 42,
     folds_filter: list[int] | None = None,
     e0_dir: Path | None = None,
+    ref_mode: str | None = None,
     repo_id: str = DEFAULT_REPO_ID,
     cache_dir: str | None = None,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
     if exp_id not in WAVE1_EXPS:
         raise ValueError(f"Unknown Wave 1 experiment '{exp_id}'. Choose from {sorted(WAVE1_EXPS)}")
-    ecfg = WAVE1_EXPS[exp_id]
+    ecfg = dict(WAVE1_EXPS[exp_id])
+    eff_ref_mode = ref_mode if ref_mode is not None else ecfg["ref_mode"]
+    ecfg["effective_ref_mode"] = eff_ref_mode
     t_start = time.time()
     start_utc = datetime.now(timezone.utc).isoformat()
     set_seed(seed)
@@ -294,8 +301,9 @@ def run_wave1_experiment(
 
     selected_channels = resolve_montage_channels(montage)
     hop_eff = hop_sec if hop_sec is not None else (window_sec / 2.0 if window_sec < 30.0 else 15.0)
+    ref_tag = f"_{eff_ref_mode}" if ref_mode is not None else ""
     run_id = (
-        f"wave1_{exp_id}_{montage}_{split_setting}_w{window_sec:g}_h{hop_eff:g}"
+        f"wave1_{exp_id}{ref_tag}_{montage}_{split_setting}_w{window_sec:g}_h{hop_eff:g}"
         f"_s{seed}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     )
     run_dir = (output_dir or (REPO_ROOT / "outputs")) / run_id
@@ -307,7 +315,7 @@ def run_wave1_experiment(
         hop_sec=hop_eff,
         repo_id=repo_id,
         cache_dir=cdir,
-        ref_mode=ecfg["ref_mode"],
+        ref_mode=eff_ref_mode,
     )
     base_bank = make_candidate_bank(data, construction="qmatch", window_sec=window_sec, hop_sec=hop_eff, seed=seed)
     if ecfg["use_onset"]:
@@ -318,7 +326,7 @@ def run_wave1_experiment(
     else:
         bank = base_bank
         probe = audio_only_probe(base_bank, content_per_window(data), seed=seed)
-    logger.info("Starting %s | probe=%.4f | device=%s", run_id, probe["accuracy"], device)
+    logger.info("Starting %s | ref_mode=%s | lr=%.2e | probe=%.4f | device=%s", run_id, eff_ref_mode, lr, probe["accuracy"], device)
 
     folds = load_loso_splits(repo_id=repo_id, cache_dir=cdir) if split_setting == "loso" else load_within_splits(repo_id=repo_id, cache_dir=cdir)
     if folds_filter is not None:
@@ -356,19 +364,25 @@ def run_wave1_experiment(
             use_multilag=ecfg["use_multilag"],
             use_onset_audio=ecfg["use_onset"],
         ).to(device)
+        loaded_ckpt: str | None = None
         if e0_dir is not None:
             ckpt_e0 = Path(e0_dir) / f"fold_{fold_num:02d}.pt"
             if ckpt_e0.exists():
                 model.load_e0_checkpoint(ckpt_e0, map_location=device)
+                loaded_ckpt = str(ckpt_e0)
+                logger.info("Fold %02d | loaded_ckpt=%s | ref_mode=%s | lr=%.2e", fold_num, loaded_ckpt, eff_ref_mode, lr)
+            else:
+                raise FileNotFoundError(f"Expected checkpoint not found: {ckpt_e0}")
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
         ckpt_path = run_dir / f"fold_{fold_num:02d}.pt"
         best_contrib, bad = -9e9, 0
+        best_loss_parts: dict[str, float] = {}
 
         for _ in range(1, epochs + 1):
-            _run_wave1_epoch(
+            tr_loss, tr_parts = _run_wave1_epoch(
                 model,
                 tr_gpu,
                 sampler,
@@ -380,6 +394,7 @@ def run_wave1_experiment(
             sch.step(val_contrib)
             if val_contrib > best_contrib:
                 best_contrib = val_contrib
+                best_loss_parts = {"total": tr_loss, **tr_parts}
                 torch.save(model.state_dict(), ckpt_path)
                 bad = 0
             else:
@@ -394,6 +409,8 @@ def run_wave1_experiment(
         y_true = ev.labels.cpu().numpy()
         res["per_subject_accuracy"] = compute_per_subject_accuracy(y_true, y_pred, win_subjects[te_idx])
         res["best_val_contribution"] = float(best_contrib)
+        res["loaded_checkpoint"] = loaded_ckpt
+        res["loss_parts"] = best_loss_parts
         fold_results[fold_num] = res
         csv_rows.append({
             "fold": fold_num,
@@ -405,10 +422,20 @@ def run_wave1_experiment(
             "zeros_accuracy": res["zeros_accuracy"],
             "flip_rate": res["flip_rate"],
             "collapse": res["collapse"],
+            "loaded_checkpoint": loaded_ckpt or "",
+            "loss_total": best_loss_parts.get("total", float("nan")),
+            "loss_task": best_loss_parts.get("task", float("nan")),
+            "loss_within_nce": best_loss_parts.get("within_nce", float("nan")),
+            "loss_hard_rank": best_loss_parts.get("hard_rank", float("nan")),
         })
         logger.info(
-            "Fold %02d | acc=%.4f null=%.4f contrib=%+.4f macro_f1=%.4f",
-            fold_num, res["accuracy"], res["null_mean"], res["contribution"], res["classification_metrics"]["macro_f1"],
+            "Fold %02d | acc=%.4f null=%.4f contrib=%+.4f macro_f1=%.4f | losses=%s",
+            fold_num,
+            res["accuracy"],
+            res["null_mean"],
+            res["contribution"],
+            res["classification_metrics"]["macro_f1"],
+            {k: round(v, 4) for k, v in best_loss_parts.items()},
         )
 
     agg = h12.aggregate_fold_results(fold_results)
@@ -431,6 +458,9 @@ def run_wave1_experiment(
     if e0_dir is not None and (Path(e0_dir) / "fusion_summary.json").exists():
         e0_sum = json.loads((Path(e0_dir) / "fusion_summary.json").read_text(encoding="utf-8"))
         summary["paired_vs_e0"] = compare_summaries_paired(summary, e0_sum, seed=seed)
+    if e0_dir is not None and (Path(e0_dir) / "wave1_summary.json").exists():
+        w1_sum = json.loads((Path(e0_dir) / "wave1_summary.json").read_text(encoding="utf-8"))
+        summary["paired_vs_base"] = compare_summaries_paired(summary, w1_sum, seed=seed)
 
     (run_dir / "wave1_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     with open(run_dir / "fold_metrics.csv", "w", newline="", encoding="utf-8") as fh:
@@ -450,9 +480,16 @@ def main() -> None:
     parser.add_argument("--window-sec", type=float, default=10.0)
     parser.add_argument("--hop-sec", type=float, default=None)
     parser.add_argument("--montage", default="temporal_6ch_fc_cp")
+    parser.add_argument(
+        "--ref-mode",
+        choices=["subset_car", "good_subset_car", "robust_median_car", "none"],
+        default=None,
+        help="Optional override for experiment ref_mode (default: keep WAVE1_EXPS[exp]['ref_mode'])",
+    )
     parser.add_argument("--e0-dir", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--folds", type=int, nargs="+", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cache-dir", default=None)
@@ -474,9 +511,11 @@ def main() -> None:
             montage=args.montage,
             epochs=args.epochs,
             batch_size=args.batch_size,
+            lr=args.lr,
             folds_filter=args.folds,
             seed=args.seed,
             e0_dir=args.e0_dir,
+            ref_mode=args.ref_mode,
             cache_dir=args.cache_dir,
             output_dir=args.output_dir,
         )

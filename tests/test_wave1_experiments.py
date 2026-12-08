@@ -194,3 +194,79 @@ def test_wave1_runner_cpu_smoke(tmp_path: Path, monkeypatch, exp_id: str):
     assert summary["exp_id"] == exp_id
     assert len(list((tmp_path / "out").glob("*/wave1_summary.json"))) == 1
     assert len(list((tmp_path / "out").glob("*/fold_metrics.csv"))) == 1
+
+
+def test_wave1_ref_mode_lr_override_and_ref_b_checkpoint_loading(tmp_path, monkeypatch) -> None:
+    import importlib.util
+    from pathlib import Path
+    from src.models.wave1_aad import Wave1AADModel
+
+    spec = importlib.util.spec_from_file_location(
+        "run_wave1_16_override", Path("scripts/16_run_wave1_experiments.py")
+    )
+    runner = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(runner)
+
+    # Original WAVE1_EXPS defaults must remain preserved
+    for eid in ("A2b", "A2c", "A2d"):
+        assert runner.WAVE1_EXPS[eid]["ref_mode"] == "subset_car"
+
+    rng = np.random.default_rng(7)
+    n_win, t_samp = 24, 320
+    tids = ["T00", "T01", "T02", "T00", "T01", "T02"]
+    att_idxs = np.repeat(np.array([0, 1, 2, 0, 1, 2], dtype=np.int64), 4)
+    fake_data = {
+        "eeg": rng.standard_normal((n_win, t_samp, 6)).astype(np.float32),
+        "audio": [rng.standard_normal((n_win, t_samp, 1)).astype(np.float32) for _ in range(4)],
+        "att_idxs": att_idxs,
+        "trial_ids": np.repeat(np.arange(6, dtype=np.int64), 4),
+        "trial_meta_ids": np.arange(6, dtype=np.int64),
+        "trial_meta_att_idx": np.array([0, 1, 2, 0, 1, 2], dtype=np.int64),
+        "trial_meta_subject": np.array([3, 3, 3, 4, 4, 4], dtype=np.int64),
+        "trial_meta_tid": np.array(tids, dtype=object),
+    }
+    fake_bank = {
+        "construction": "qmatch",
+        "A": rng.standard_normal((n_win, 4, t_samp)).astype(np.float32),
+        "pos": att_idxs.astype(np.int64),
+    }
+
+    # Save a Wave1AADModel checkpoint (e0_base.* prefixed, like Ref-B)
+    ref_b_dir = tmp_path / "ref_b_dir"
+    ref_b_dir.mkdir()
+    torch.save(Wave1AADModel(n_eeg_ch=6).state_dict(), ref_b_dir / "fold_00.pt")
+
+    seen_ref_modes = []
+
+    def _fake_build(**kwargs):
+        seen_ref_modes.append(kwargs.get("ref_mode"))
+        return fake_data
+
+    monkeypatch.setattr(runner, "build_eeg_subset_dataset", _fake_build)
+    monkeypatch.setattr(runner, "make_candidate_bank", lambda *args, **kwargs: fake_bank)
+    monkeypatch.setattr(runner, "audio_only_probe", lambda *args, **kwargs: {"accuracy": 0.25})
+    monkeypatch.setattr(
+        runner,
+        "load_within_splits",
+        lambda repo_id, cache_dir: [{"fold": 0, "setting": "within", "train_trials": ["T00", "T01"], "test_trials": ["T02"]}],
+    )
+
+    summary = runner.run_wave1_experiment(
+        exp_id="A2d",
+        split_setting="within",
+        window_sec=5.0,
+        hop_sec=2.5,
+        epochs=1,
+        batch_size=4,
+        lr=1e-4,
+        e0_dir=ref_b_dir,
+        ref_mode="good_subset_car",
+        cache_dir=str(tmp_path),
+        output_dir=tmp_path / "out",
+    )
+    assert seen_ref_modes == ["good_subset_car"]
+    assert summary["exp_config"]["effective_ref_mode"] == "good_subset_car"
+    assert summary["folds"]["0"]["loaded_checkpoint"] == str(ref_b_dir / "fold_00.pt")
+    assert "within_nce" in summary["folds"]["0"]["loss_parts"]
+    assert "hard_rank" in summary["folds"]["0"]["loss_parts"]

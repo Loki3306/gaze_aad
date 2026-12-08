@@ -236,7 +236,9 @@ class Wave1AADModel(nn.Module):
             self.audio_encoder = self.e0_base.audio_encoder
 
     def load_e0_checkpoint(self, ckpt_path: str | Path, map_location: Any = None) -> None:
-        state = torch.load(ckpt_path, map_location=map_location)
+        from src.models.e7_e8_residual_model import extract_e0_state_dict
+
+        state = extract_e0_state_dict(torch.load(ckpt_path, map_location=map_location))
         self.e0_base.load_state_dict(state, strict=True)
         if self.use_multilag:
             self.head.init_from_coupling_head(self.e0_base.head)
