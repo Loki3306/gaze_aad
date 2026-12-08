@@ -41,6 +41,7 @@ from src.evaluation.confidence_forensics import (
     evaluate_fold_threshold_acceptance,
     paired_auroc_group_bootstrap,
 )
+from src.evaluation.temporal_artifact_analysis import verify_intervention_invariance
 from src.models.e7_e8_residual_model import extract_e0_state_dict
 from src.models.wave1_aad import Wave1AADModel
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
@@ -80,6 +81,7 @@ def _evaluate_paired_interventions(
     sp_gpu: Any,
     seed: int = 42,
     batch_size: int = 256,
+    input_hook: Any | None = None,
 ) -> dict[str, Any]:
     """Run real, zero, shuffled, mismatched-audio, and explicit brain_enc=0 on identical windows."""
     model.eval()
@@ -97,6 +99,7 @@ def _evaluate_paired_interventions(
     labels_all, perms_all = [], []
     audio_max_diff = 0.0
     perm_max_diff = 0.0
+    mismatch_audio_max_diff = 0.0
 
     offset = 0
     for eeg, _, _, _, audio, label, spk_of_slot, _, _ in sp_gpu.iter_eval_batches(batch_size):
@@ -104,25 +107,45 @@ def _evaluate_paired_interventions(
         sl = slice(offset, offset + bsz)
         offset += bsz
 
+        # Immutable cloned references for non-tautological invariance checks
+        ref_audio_stack = torch.stack([a.detach().clone() for a in audio], dim=1)
+        ref_spk_of_slot = spk_of_slot.detach().clone()
+
         eeg_zero = torch.zeros_like(eeg)
         eeg_shuf = shuf_eeg_full[sl]
-        aud_mis = [sp_gpu.eval_cands[roll_idx[sl], k] for k in range(sp_gpu.K)]
+        aud_mis = [sp_gpu.eval_cands[roll_idx[sl], k].clone() for k in range(sp_gpu.K)]
 
-        # Phase 5 invariance checks: audio & spk_of_slot unchanged between real and zero EEG
-        aud_real_stack = torch.stack(audio, dim=1)
-        audio_max_diff = max(audio_max_diff, float((aud_real_stack - aud_real_stack).abs().max().item()))
-        perm_max_diff = max(perm_max_diff, float((spk_of_slot - spk_of_slot).abs().max().item()))
+        cond_audio_map: dict[str, list[torch.Tensor]] = {
+            "real_eeg": [a.clone() for a in audio],
+            "zero_eeg": [a.clone() for a in audio],
+            "shuffled_eeg": [a.clone() for a in audio],
+            "mismatched_audio": aud_mis,
+            "zero_brain_emb": [a.clone() for a in audio],
+        }
+        cond_spk_map: dict[str, torch.Tensor] = {
+            cname: spk_of_slot.clone() for cname in (*INTERVENTIONS, "zero_brain_emb")
+        }
+        if input_hook is not None:
+            input_hook(cond_audio_map, cond_spk_map)
+
+        inv_pre = verify_intervention_invariance(
+            ref_audio_stack,
+            ref_spk_of_slot,
+            cond_audio_map,
+            cond_spk_map,
+            expect_mismatch_audio=("mismatched_audio",),
+        )
 
         cond_inputs = {
-            "real_eeg": (eeg, audio, None),
-            "zero_eeg": (eeg_zero, audio, None),
-            "shuffled_eeg": (eeg_shuf, audio, None),
-            "mismatched_audio": (eeg, aud_mis, None),
+            "real_eeg": (eeg, cond_audio_map["real_eeg"], cond_spk_map["real_eeg"], None),
+            "zero_eeg": (eeg_zero, cond_audio_map["zero_eeg"], cond_spk_map["zero_eeg"], None),
+            "shuffled_eeg": (eeg_shuf, cond_audio_map["shuffled_eeg"], cond_spk_map["shuffled_eeg"], None),
+            "mismatched_audio": (eeg, cond_audio_map["mismatched_audio"], cond_spk_map["mismatched_audio"], None),
         }
-        for cname, (eeg_in, aud_in, b_ov) in cond_inputs.items():
-            out = model(eeg=eeg_in, audio=aud_in, spk_of_slot=spk_of_slot, brain_override=b_ov)
+        for cname, (eeg_in, aud_in, spk_in, b_ov) in cond_inputs.items():
+            out = model(eeg=eeg_in, audio=aud_in, spk_of_slot=spk_in, brain_override=b_ov)
             sp = out["spk_logits"]["eeg"]
-            slot_sp = torch.gather(sp, 1, spk_of_slot)
+            slot_sp = torch.gather(sp, 1, spk_in)
             store[cname]["couple"].append(out["couple_logits"].cpu().numpy())
             store[cname]["spatial_slot"].append(slot_sp.cpu().numpy())
             store[cname]["fused"].append(out["logits"].cpu().numpy())
@@ -131,22 +154,39 @@ def _evaluate_paired_interventions(
         # Explicit brain_override = torch.zeros_like(brain_enc)
         real_b = model.encode({"eeg": eeg})["eeg"]
         zero_b = torch.zeros_like(real_b)
-        out_zb = model(eeg=eeg, audio=audio, spk_of_slot=spk_of_slot, brain_override=zero_b)
+        spk_zb = cond_spk_map["zero_brain_emb"]
+        out_zb = model(eeg=eeg, audio=cond_audio_map["zero_brain_emb"], spk_of_slot=spk_zb, brain_override=zero_b)
         sp_zb = out_zb["spk_logits"]["eeg"]
-        slot_sp_zb = torch.gather(sp_zb, 1, spk_of_slot)
+        slot_sp_zb = torch.gather(sp_zb, 1, spk_zb)
         store["zero_brain_emb"]["couple"].append(out_zb["couple_logits"].cpu().numpy())
         store["zero_brain_emb"]["spatial_slot"].append(slot_sp_zb.cpu().numpy())
         store["zero_brain_emb"]["fused"].append(out_zb["logits"].cpu().numpy())
         store["zero_brain_emb"]["brain_enc"].append(zero_b.cpu().numpy())
 
+        inv_post = verify_intervention_invariance(
+            ref_audio_stack,
+            ref_spk_of_slot,
+            cond_audio_map,
+            cond_spk_map,
+            expect_mismatch_audio=("mismatched_audio",),
+        )
+        audio_max_diff = max(audio_max_diff, inv_pre["audio_max_abs_diff"], inv_post["audio_max_abs_diff"])
+        perm_max_diff = max(perm_max_diff, inv_pre["spk_of_slot_max_abs_diff"], inv_post["spk_of_slot_max_abs_diff"])
+        mismatch_audio_max_diff = max(
+            mismatch_audio_max_diff,
+            inv_pre["mismatched_audio_max_abs_diff"],
+            inv_post["mismatched_audio_max_abs_diff"],
+        )
+
         labels_all.append(label.cpu().numpy())
-        perms_all.append(spk_of_slot.cpu().numpy())
+        perms_all.append(ref_spk_of_slot.cpu().numpy())
 
     result: dict[str, Any] = {
         "labels": np.concatenate(labels_all, axis=0),
         "spk_of_slot": np.concatenate(perms_all, axis=0),
         "audio_max_abs_diff": audio_max_diff,
         "spk_of_slot_max_abs_diff": perm_max_diff,
+        "mismatched_audio_max_abs_diff": mismatch_audio_max_diff,
         "mismatch_roll_shift": int(roll_shift),
     }
     for k, d in store.items():
