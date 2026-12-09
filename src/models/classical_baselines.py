@@ -65,12 +65,13 @@ class BackwardRidgeDecoder:
     def __init__(
         self,
         lags: tuple[int, ...] = DEFAULT_BASIL_LAGS,
-        alphas: tuple[float, ...] = (10.0, 100.0, 1000.0, 10000.0, 100000.0),
+        alphas: tuple[float, ...] = (100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0),
     ) -> None:
         self.lags = tuple(int(l) for l in lags)
         self.alphas = tuple(float(a) for a in alphas)
         self.w: np.ndarray | None = None
         self.best_alpha: float = self.alphas[0]
+        self.val_curve: dict[float, float] = {}
 
     def fit(
         self,
@@ -90,12 +91,14 @@ class BackwardRidgeDecoder:
         best_acc = -1.0
         best_w = None
         best_a = self.alphas[0]
+        self.val_curve = {}
         for alpha in self.alphas:
             w = np.linalg.solve(xtx + alpha * eye, xty).ravel()
             if eeg_vl is not None and cands_vl is not None and labels_vl is not None:
                 self.w = w
                 scores = self.score_candidates(eeg_vl, cands_vl)
                 acc = float(np.mean(np.argmax(scores, axis=1) == labels_vl))
+                self.val_curve[float(alpha)] = acc
                 if acc > best_acc:
                     best_acc = acc
                     best_w = w
@@ -128,12 +131,13 @@ class ForwardTRFDecoder:
     def __init__(
         self,
         lags: tuple[int, ...] = DEFAULT_BASIL_LAGS,
-        alphas: tuple[float, ...] = (1.0, 10.0, 100.0, 1000.0, 10000.0),
+        alphas: tuple[float, ...] = (10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0),
     ) -> None:
         self.lags = tuple(int(l) for l in lags)
         self.alphas = tuple(float(a) for a in alphas)
         self.w: np.ndarray | None = None
         self.best_alpha: float = self.alphas[0]
+        self.val_curve: dict[float, float] = {}
 
     def fit(
         self,
@@ -153,12 +157,14 @@ class ForwardTRFDecoder:
         best_acc = -1.0
         best_w = None
         best_a = self.alphas[0]
+        self.val_curve = {}
         for alpha in self.alphas:
             w = np.linalg.solve(ata + alpha * eye, aty)  # (L, C)
             if eeg_vl is not None and cands_vl is not None and labels_vl is not None:
                 self.w = w
                 scores = self.score_candidates(eeg_vl, cands_vl)
                 acc = float(np.mean(np.argmax(scores, axis=1) == labels_vl))
+                self.val_curve[float(alpha)] = acc
                 if acc > best_acc:
                     best_acc = acc
                     best_w = w
@@ -205,6 +211,7 @@ class RegularizedCCADecoder:
         self.wx: np.ndarray | None = None
         self.wy: np.ndarray | None = None
         self.best_reg: float = self.reg_grid[0]
+        self.val_curve: dict[float, float] = {}
 
     @staticmethod
     def _solve_rcca(x: np.ndarray, y: np.ndarray, reg: float, n_comp: int) -> tuple[np.ndarray, np.ndarray]:
@@ -241,12 +248,14 @@ class RegularizedCCADecoder:
         best_acc = -1.0
         best_pair = None
         best_r = self.reg_grid[0]
+        self.val_curve = {}
         for reg in self.reg_grid:
             wx, wy = self._solve_rcca(x_tr, y_tr, reg=reg, n_comp=self.n_components)
             if eeg_vl is not None and cands_vl is not None and labels_vl is not None:
                 self.wx, self.wy = wx, wy
                 scores = self.score_candidates(eeg_vl, cands_vl)
                 acc = float(np.mean(np.argmax(scores, axis=1) == labels_vl))
+                self.val_curve[float(reg)] = acc
                 if acc > best_acc:
                     best_acc = acc
                     best_pair = (wx, wy)
