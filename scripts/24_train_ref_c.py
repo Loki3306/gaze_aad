@@ -47,6 +47,13 @@ from src.evaluation.temporal_position_analysis import (
 )
 from src.models.ref_c_aad import VALID_EEG_BACKBONES, RefCAADModel
 from src.models.wave1_aad import audio_only_probe_multiview, make_multiview_candidate_bank
+from src.training.crossfit_distill import (
+    build_content_disjoint_inner_folds,
+    compute_distill_config_fingerprint,
+    compute_kl_distillation_loss,
+    load_and_verify_oof_teacher_targets,
+    save_oof_teacher_targets,
+)
 from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
 from src.preprocessing.montage import resolve_montage_channels
@@ -170,9 +177,12 @@ def _run_ref_c_epoch(
     w_aux: float = 0.3,
     w_adv: float = 0.3,
     loss_mode: str = "L1",
+    tr_teacher_logits: torch.Tensor | None = None,
+    lambda_distill: float = 0.0,
+    distill_temperature: float = 2.0,
 ) -> dict[str, float]:
     model.train(True)
-    loss_keys = ("total", "task", "aux", "clip", "null", "vic", "adv", "within_nce", "hard_rank")
+    loss_keys = ("total", "task", "aux", "clip", "null", "vic", "adv", "within_nce", "hard_rank", "distill")
     loss_sums: dict[str, float] = {k: 0.0 for k in loss_keys}
     grad_sums: dict[str, float] = {
         "grad_norm_total": 0.0,
@@ -211,6 +221,16 @@ def _run_ref_c_epoch(
             trial_id=tr_trial_id[b] if tr_trial_id is not None else None,
             loss_mode=loss_mode,
         )
+        distill_val = 0.0
+        if tr_teacher_logits is not None and lambda_distill > 0.0:
+            l_distill = compute_kl_distillation_loss(
+                out["couple_logits"],
+                tr_teacher_logits[b],
+                perm,
+                temperature=distill_temperature,
+            )
+            loss = loss + float(lambda_distill) * l_distill
+            distill_val = float(l_distill.item())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_sums["grad_norm_total"] += _module_grad_norm([model])
@@ -223,7 +243,12 @@ def _run_ref_c_epoch(
         optimizer.step()
 
         for k in loss_keys:
-            loss_sums[k] += float(parts.get(k, 0.0))
+            if k == "distill":
+                loss_sums[k] += distill_val
+            elif k == "total":
+                loss_sums[k] += float(parts.get(k, 0.0)) + float(lambda_distill) * distill_val
+            else:
+                loss_sums[k] += float(parts.get(k, 0.0))
         nb += 1
 
     denom = float(max(nb, 1))
@@ -834,6 +859,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append("noaux")
     if args.w_adv == 0.0:
         feat_tags.append("noadv")
+    if args.teacher_oof_dir and args.lambda_distill > 0.0:
+        feat_tags.append(f"distill{args.lambda_distill:g}_T{args.distill_temperature:g}")
     tag_str = ("_" + "_".join(feat_tags)) if feat_tags else ""
     val_metric_eff = (
         ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
@@ -896,6 +923,33 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         tr_gpu = h16.MultiViewGPUSplitTensors(data, bank, inner_tr, device, train=True)
         vl_gpu = h16.MultiViewGPUSplitTensors(data, bank, inner_vl, device, train=False)
         te_gpu = h16.MultiViewGPUSplitTensors(data, bank, te_idx, device, train=False)
+        tr_teacher_logits = None
+        if args.teacher_oof_dir is not None and args.lambda_distill > 0.0:
+            expected_fp = compute_distill_config_fingerprint(
+                teacher_montage=args.teacher_montage,
+                ref_mode=args.ref_mode,
+                cache_version=args.cache_version,
+                align_mode=args.align_mode,
+                bad_ch_policy=args.bad_ch_policy,
+                norm_mode=args.norm_mode,
+                n_segments=args.n_segments,
+                loss_mode=args.loss_mode,
+                lambda_nce=args.lambda_nce,
+                lambda_rank=args.lambda_rank,
+                window_sec=args.window_sec,
+                hop_sec=args.hop_sec,
+                seed=args.seed,
+                n_inner_folds=args.n_inner_folds,
+                outer_fold=fold_num,
+            )
+            tr_teacher_np = load_and_verify_oof_teacher_targets(
+                args.teacher_oof_dir,
+                outer_fold=fold_num,
+                data=data,
+                inner_tr_idx=inner_tr,
+                expected_fingerprint=expected_fp,
+            )
+            tr_teacher_logits = torch.from_numpy(tr_teacher_np).to(device)
         sampler = SubjectBatchSampler(win_subjects[inner_tr], args.batch_size, seed=args.seed + fold_num)
 
         set_seed(h12._mode_seed(args.seed + fold_num, "eeg"))
@@ -933,6 +987,9 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 w_aux=args.w_aux,
                 w_adv=args.w_adv,
                 loss_mode=args.loss_mode,
+                tr_teacher_logits=tr_teacher_logits,
+                lambda_distill=args.lambda_distill,
+                distill_temperature=args.distill_temperature,
             )
             val_contribs = _fast_val_contributions(model, vl_gpu, n_shuffle=3, seed=7)
             val_score = val_contribs[val_metric_eff]
@@ -1178,6 +1235,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "bad_ch_policy": args.bad_ch_policy,
         "val_metric": val_metric_eff,
         "init_dir": str(args.init_dir) if args.init_dir else None,
+        "teacher_oof_dir": str(args.teacher_oof_dir) if args.teacher_oof_dir else None,
+        "teacher_montage": args.teacher_montage if args.teacher_oof_dir else None,
+        "lambda_distill": args.lambda_distill,
+        "distill_temperature": args.distill_temperature,
         "montage": args.montage,
         "ref_mode": args.ref_mode,
         "split_mode": args.split_mode,
@@ -1291,6 +1352,221 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     return summary
 
 
+@torch.no_grad()
+def _predict_canonical_couple_logits(
+    model: RefCAADModel,
+    split_gpu: Any,
+    batch_size: int = 256,
+) -> np.ndarray:
+    """Predict canonical-order `(N, 4)` `couple_logits` using EEG + unpermuted candidates `A`."""
+    model.eval()
+    preds: list[np.ndarray] = []
+    for s0 in range(0, split_gpu.N, batch_size):
+        s1 = min(s0 + batch_size, split_gpu.N)
+        out = model(
+            eeg=split_gpu.eeg[s0:s1],
+            audio=[split_gpu.A[s0:s1, k] for k in range(split_gpu.K)],
+        )
+        preds.append(out["couple_logits"].detach().cpu().numpy().astype(np.float32))
+    return np.concatenate(preds, axis=0)
+
+
+def run_oof_teacher_generation(args: argparse.Namespace) -> dict[str, Any]:
+    """Generate strict trial/content-disjoint OOF 32ch teacher predictions for every outer fold."""
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    cdir = get_default_cache_dir(args.cache_dir)
+    h12 = _load_h12()
+    h16 = _load_h16()
+    selected_channels = resolve_montage_channels(args.montage)
+
+    data, bank, probe = _load_ref_c_dataset_and_bank(args, cdir, seed=args.seed)
+    win_subjects = subject_per_window(data)
+    win_content = content_per_window(data)
+    folds = load_within_splits(cache_dir=cdir)
+    if args.folds is not None:
+        fset = set(args.folds)
+        folds = [f for f in folds if int(f["fold"]) in fset]
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = (
+        Path(args.out_dir)
+        if args.out_dir
+        else (REPO_ROOT / "outputs" / f"ref_c_oof_teacher_{args.montage}_{args.loss_mode}_s{args.seed}_{ts}")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_root = out_dir / "teacher_ckpts"
+    ckpt_root.mkdir(parents=True, exist_ok=True)
+
+    val_metric_eff = (
+        ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
+        if args.val_metric == "auto"
+        else args.val_metric
+    )
+
+    outer_summaries: dict[str, Any] = {}
+    for fold_info in folds:
+        fold_num = int(fold_info["fold"])
+        tr_idx, te_idx = get_official_split_windows(data, fold_info)
+        inner_tr, inner_vl = carve_inner_val_content(data, tr_idx, val_frac=0.2, seed=args.seed + fold_num)
+
+        fp = compute_distill_config_fingerprint(
+            teacher_montage=args.montage,
+            ref_mode=args.ref_mode,
+            cache_version=args.cache_version,
+            align_mode=args.align_mode,
+            bad_ch_policy=args.bad_ch_policy,
+            norm_mode=args.norm_mode,
+            n_segments=args.n_segments,
+            loss_mode=args.loss_mode,
+            lambda_nce=args.lambda_nce,
+            lambda_rank=args.lambda_rank,
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+            seed=args.seed,
+            n_inner_folds=args.n_inner_folds,
+            outer_fold=fold_num,
+        )
+
+        # Resume if complete OOF file for this outer fold already matches fingerprint
+        oof_npz = out_dir / f"oof_fold_{fold_num:02d}.npz"
+        oof_man = out_dir / f"oof_fold_{fold_num:02d}_manifest.json"
+        if oof_npz.exists() and oof_man.exists():
+            try:
+                _ = load_and_verify_oof_teacher_targets(
+                    out_dir,
+                    outer_fold=fold_num,
+                    data=data,
+                    inner_tr_idx=inner_tr,
+                    expected_fingerprint=fp,
+                )
+                logger.info("Resuming: verified OOF targets already exist for outer fold %02d", fold_num)
+                outer_summaries[f"fold_{fold_num:02d}"] = {"status": "resumed", "fingerprint": fp}
+                continue
+            except Exception:
+                pass
+
+        inner_splits = build_content_disjoint_inner_folds(
+            data, inner_tr, n_inner_folds=args.n_inner_folds, seed=args.seed + fold_num
+        )
+        pos_map = {int(g): i for i, g in enumerate(inner_tr.tolist())}
+        oof_logits_full = np.full((len(inner_tr), 4), np.nan, dtype=np.float32)
+        inner_fold_ids = np.full(len(inner_tr), -1, dtype=np.int64)
+        ckpt_ids: list[str] = []
+        inner_audit: list[dict[str, Any]] = []
+
+        te_set = set(te_idx.tolist())
+        vl_set = set(inner_vl.tolist())
+        te_tids = set(data["trial_ids"][te_idx].tolist())
+        vl_tids = set(data["trial_ids"][inner_vl].tolist())
+
+        for j, (teacher_pool_idx, oof_idx) in enumerate(inner_splits):
+            teacher_tr_idx, teacher_es_idx = carve_inner_val_content(
+                data, teacher_pool_idx, val_frac=0.2, seed=args.seed + 100 * fold_num + j
+            )
+            # Hard isolation assertions before training
+            pool_set = set(teacher_pool_idx.tolist())
+            oof_set = set(oof_idx.tolist())
+            assert not (pool_set & oof_set), "OOF overlap in teacher pool!"
+            assert not (pool_set & te_set), "Outer test leaked into teacher pool!"
+            assert not (pool_set & vl_set), "Student inner_vl leaked into teacher pool!"
+            pool_tids = set(data["trial_ids"][teacher_pool_idx].tolist())
+            assert not (pool_tids & set(data["trial_ids"][oof_idx].tolist())), "Trial overlap!"
+            assert not (pool_tids & te_tids), "Outer test trial overlap!"
+            assert not (pool_tids & vl_tids), "Student inner_vl trial overlap!"
+
+            t_tr_gpu = h16.MultiViewGPUSplitTensors(data, bank, teacher_tr_idx, device, train=True)
+            t_es_gpu = h16.MultiViewGPUSplitTensors(data, bank, teacher_es_idx, device, train=False)
+            t_oof_gpu = h16.MultiViewGPUSplitTensors(data, bank, oof_idx, device, train=False)
+            sampler = SubjectBatchSampler(win_subjects[teacher_tr_idx], args.batch_size, seed=args.seed + 100 * fold_num + j)
+
+            set_seed(h12._mode_seed(args.seed + 100 * fold_num + j, "eeg"))
+            t_model = _build_ref_c_model(args, len(selected_channels), device)
+            opt = torch.optim.AdamW(t_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+            sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
+
+            ckpt_path = ckpt_root / f"teacher_f{fold_num:02d}_in{j:02d}.pt"
+            best_c, best_ep, bad = -9e9, 0, 0
+            for ep in range(1, args.epochs + 1):
+                _run_ref_c_epoch(
+                    t_model,
+                    t_tr_gpu,
+                    sampler,
+                    opt,
+                    lambda_nce=args.lambda_nce,
+                    lambda_rank=args.lambda_rank,
+                    nce_tau=args.nce_tau,
+                    rank_margin=args.rank_margin,
+                    w_aux=args.w_aux,
+                    w_adv=args.w_adv,
+                    loss_mode=args.loss_mode,
+                )
+                es_c = _fast_val_contributions(t_model, t_es_gpu, n_shuffle=3, seed=7)
+                score = es_c[val_metric_eff]
+                sch.step(score)
+                if score > best_c:
+                    best_c, best_ep, bad = score, ep, 0
+                    torch.save(t_model.state_dict(), ckpt_path)
+                else:
+                    bad += 1
+                if bad >= args.patience:
+                    break
+
+            t_model.load_state_dict(torch.load(ckpt_path, map_location=device))
+            oof_preds = _predict_canonical_couple_logits(t_model, t_oof_gpu)
+            oof_acc = float(np.mean(np.argmax(oof_preds, axis=1) == bank["pos"][oof_idx]))
+
+            for k_row, g in enumerate(oof_idx.tolist()):
+                idx_pos = pos_map[int(g)]
+                oof_logits_full[idx_pos] = oof_preds[k_row]
+                inner_fold_ids[idx_pos] = j
+
+            ckpt_sha = compute_file_sha256(ckpt_path)
+            ckpt_ids.append(f"{ckpt_path.name}:{ckpt_sha[:12]}")
+            inner_audit.append({
+                "inner_fold": j,
+                "n_teacher_train_windows": int(len(teacher_tr_idx)),
+                "n_teacher_es_windows": int(len(teacher_es_idx)),
+                "n_oof_windows": int(len(oof_idx)),
+                "n_oof_unique_contents": int(len(np.unique(win_content[oof_idx]))),
+                "best_epoch": int(best_ep),
+                "teacher_es_contrib": float(best_c),
+                "oof_couple_acc": oof_acc,
+            })
+            logger.info(
+                "OOF Teacher F%02d/in%02d | ep=%02d es_c=%.4f oof_acc=%.4f | n_oof=%d",
+                fold_num,
+                j,
+                best_ep,
+                best_c,
+                oof_acc,
+                len(oof_idx),
+            )
+
+        npz_p, man_p = save_oof_teacher_targets(
+            out_dir,
+            outer_fold=fold_num,
+            data=data,
+            inner_tr_idx=inner_tr,
+            oof_logits_canonical=oof_logits_full,
+            inner_fold_ids=inner_fold_ids,
+            config_fingerprint=fp,
+            teacher_ckpt_ids=ckpt_ids,
+            inner_folds_audit=inner_audit,
+        )
+        mean_oof_acc = float(np.mean(np.argmax(oof_logits_full, axis=1) == bank["pos"][inner_tr]))
+        outer_summaries[f"fold_{fold_num:02d}"] = {
+            "oof_npz": str(npz_p),
+            "manifest": str(man_p),
+            "fingerprint": fp,
+            "mean_oof_couple_acc": mean_oof_acc,
+            "n_windows": int(len(inner_tr)),
+        }
+        logger.info("Saved verified OOF fold %02d | oof_acc=%.4f | dir=%s", fold_num, mean_oof_acc, out_dir)
+
+    return {"out_dir": str(out_dir), "probe": probe, "folds": outer_summaries}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Ref-C boundary-free EEG-only AAD with anti-cheating audit")
     p.add_argument("--norm-mode", default="group", choices=["group", "step_layer"])
@@ -1320,6 +1596,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rebuild-cache", action="store_true")
     p.add_argument("--bad-ch-policy", default="keep", choices=["keep", "mask_zero", "exclude_trial"])
     p.add_argument("--init-dir", default=None)
+    p.add_argument("--generate-oof-teacher", action="store_true")
+    p.add_argument("--n-inner-folds", type=int, default=5)
+    p.add_argument("--teacher-oof-dir", default=None)
+    p.add_argument("--teacher-montage", default="full_32ch")
+    p.add_argument("--lambda-distill", type=float, default=0.0)
+    p.add_argument("--distill-temperature", type=float, default=2.0)
     p.add_argument("--montage", default="temporal_6ch_fc_cp")
     p.add_argument("--ref-mode", default="good_subset_car")
     p.add_argument("--split-mode", default="within", choices=["within"])
@@ -1342,6 +1624,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = parse_args(argv)
+    if args.generate_oof_teacher:
+        return run_oof_teacher_generation(args)
     if args.lag_sweep_only:
         return run_ref_c_lag_diagnostic(args)
     if args.error_audit_only or args.position_analysis_only:
