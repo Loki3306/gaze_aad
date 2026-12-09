@@ -146,6 +146,18 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows(rows)
 
 
+def _module_grad_norm(modules: list[torch.nn.Module | None]) -> float:
+    sq = 0.0
+    for mod in modules:
+        if mod is None:
+            continue
+        for p in mod.parameters():
+            if p.grad is not None:
+                g = p.grad.detach()
+                sq += float(torch.sum(g * g).item())
+    return float(sq ** 0.5)
+
+
 def _run_ref_c_epoch(
     model: RefCAADModel,
     tr_gpu: Any,
@@ -156,9 +168,22 @@ def _run_ref_c_epoch(
     nce_tau: float = 1.0,
     rank_margin: float = 0.5,
     w_aux: float = 0.3,
-) -> float:
+    w_adv: float = 0.3,
+    loss_mode: str = "L1",
+) -> dict[str, float]:
     model.train(True)
-    total_l, nb = 0.0, 0
+    loss_keys = ("total", "task", "aux", "clip", "null", "vic", "adv", "within_nce", "hard_rank")
+    loss_sums: dict[str, float] = {k: 0.0 for k in loss_keys}
+    grad_sums: dict[str, float] = {
+        "grad_norm_total": 0.0,
+        "grad_norm_eeg_encoder": 0.0,
+        "grad_norm_audio_encoder": 0.0,
+        "grad_norm_coupling_head": 0.0,
+        "grad_norm_spatial_head": 0.0,
+        "grad_norm_adversary": 0.0,
+    }
+    nb = 0
+    tr_trial_id = getattr(tr_gpu, "trial_id", None)
     for idx_list in sampler:
         b = torch.tensor(idx_list, dtype=torch.long, device=tr_gpu.device)
         bsz = b.numel()
@@ -172,25 +197,39 @@ def _run_ref_c_epoch(
             audio=[cands[:, k] for k in range(tr_gpu.K)],
             spk_of_slot=perm,
         )
-        loss, _ = wave1_total_loss(
+        loss, parts = wave1_total_loss(
             out,
             label,
             tr_gpu.subj[b],
             model.head,
-            cfg={"w_aux": w_aux},
+            cfg={"w_aux": w_aux, "w_adv": w_adv},
             spk_label=tr_gpu.att[b],
             lambda_nce=lambda_nce,
             lambda_rank=lambda_rank,
             nce_tau=nce_tau,
             rank_margin=rank_margin,
+            trial_id=tr_trial_id[b] if tr_trial_id is not None else None,
+            loss_mode=loss_mode,
         )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        grad_sums["grad_norm_total"] += _module_grad_norm([model])
+        grad_sums["grad_norm_eeg_encoder"] += _module_grad_norm([model.encoders["eeg"], model.projs["eeg"]])
+        grad_sums["grad_norm_audio_encoder"] += _module_grad_norm([model.audio_encoder])
+        grad_sums["grad_norm_coupling_head"] += _module_grad_norm([model.head])
+        grad_sums["grad_norm_spatial_head"] += _module_grad_norm([model.spatial_heads])
+        grad_sums["grad_norm_adversary"] += _module_grad_norm([model.adversary])
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        total_l += float(loss.detach())
+
+        for k in loss_keys:
+            loss_sums[k] += float(parts.get(k, 0.0))
         nb += 1
-    return total_l / max(nb, 1)
+
+    denom = float(max(nb, 1))
+    metrics = {f"loss_{k}": v / denom for k, v in loss_sums.items()}
+    metrics.update({k: v / denom for k, v in grad_sums.items()})
+    return metrics
 
 
 @torch.no_grad()
@@ -232,9 +271,15 @@ def _fast_val_contributions(
         nf, nc = _accs_for_perm(p)
         nulls_f.append(nf)
         nulls_c.append(nc)
+    null_f = sum(nulls_f) / max(len(nulls_f), 1)
+    null_c = sum(nulls_c) / max(len(nulls_c), 1)
     return {
-        "fused": float(real_f - (sum(nulls_f) / max(len(nulls_f), 1))),
-        "coupling": float(real_c - (sum(nulls_c) / max(len(nulls_c), 1))),
+        "fused": float(real_f - null_f),
+        "coupling": float(real_c - null_c),
+        "fused_real": float(real_f),
+        "fused_null": float(null_f),
+        "coupling_real": float(real_c),
+        "coupling_null": float(null_c),
     }
 
 
@@ -404,6 +449,9 @@ def _load_ref_c_dataset_and_bank(
             hop_sec=args.hop_sec,
             cache_dir=cdir,
             align_mode=args.align_mode,
+            cache_version=args.cache_version,
+            rebuild_cache=args.rebuild_cache,
+            bad_ch_policy=args.bad_ch_policy,
         )
 
     base_bank = make_candidate_bank(
@@ -776,8 +824,16 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append("a1a")
     if args.align_mode != "legacy":
         feat_tags.append(args.align_mode)
+    if args.cache_version != "v1_legacy":
+        feat_tags.append(args.cache_version)
+    if args.bad_ch_policy != "keep":
+        feat_tags.append(f"bad_{args.bad_ch_policy}")
+    if args.loss_mode != "L1":
+        feat_tags.append(args.loss_mode)
     if args.w_aux == 0.0:
         feat_tags.append("noaux")
+    if args.w_adv == 0.0:
+        feat_tags.append("noadv")
     tag_str = ("_" + "_".join(feat_tags)) if feat_tags else ""
     val_metric_eff = (
         ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
@@ -809,6 +865,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
 
     fold_rows: list[dict[str, Any]] = []
     pathway_rows: list[dict[str, Any]] = []
+    training_histories: dict[str, list[dict[str, Any]]] = {}
     ckpt_hashes: dict[str, str] = {}
 
     fold_weights: list[int] = []
@@ -860,9 +917,11 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=5, min_lr=1e-6)
         ckpt_path = run_dir / f"fold_{fold_num:02d}.pt"
         best_contrib, best_fused_c, best_couple_c, best_epoch, bad = -9e9, 0.0, 0.0, 0, 0
+        fold_hist: list[dict[str, Any]] = []
+        stop_reason = "max_epochs"
 
         for ep in range(1, args.epochs + 1):
-            _run_ref_c_epoch(
+            ep_metrics = _run_ref_c_epoch(
                 model,
                 tr_gpu,
                 sampler,
@@ -872,11 +931,15 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 nce_tau=args.nce_tau,
                 rank_margin=args.rank_margin,
                 w_aux=args.w_aux,
+                w_adv=args.w_adv,
+                loss_mode=args.loss_mode,
             )
             val_contribs = _fast_val_contributions(model, vl_gpu, n_shuffle=3, seed=7)
             val_score = val_contribs[val_metric_eff]
+            cur_lr = float(opt.param_groups[0]["lr"])
             sch.step(val_score)
-            if val_score > best_contrib:
+            is_best = val_score > best_contrib
+            if is_best:
                 best_contrib = val_score
                 best_fused_c = val_contribs["fused"]
                 best_couple_c = val_contribs["coupling"]
@@ -885,8 +948,25 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 bad = 0
             else:
                 bad += 1
+            fold_hist.append({
+                "fold": fold_num,
+                "epoch": ep,
+                "lr": cur_lr,
+                **ep_metrics,
+                "val_real_acc": float(val_contribs["fused_real"]),
+                "val_null_acc": float(val_contribs["fused_null"]),
+                "val_contribution": float(val_contribs["fused"]),
+                "val_coupling_acc": float(val_contribs["coupling_real"]),
+                "val_coupling_contribution": float(val_contribs["coupling"]),
+                "val_fused_acc": float(val_contribs["fused_real"]),
+                "is_best": bool(is_best),
+            })
             if bad >= args.patience:
+                stop_reason = "early_stop_patience"
                 break
+
+        training_histories[f"fold_{fold_num:02d}"] = fold_hist
+        _write_csv(run_dir / f"ref_c_fold_{fold_num:02d}_history.csv", fold_hist)
 
         model.load_state_dict(torch.load(ckpt_path, map_location=device))
         model.eval()
@@ -963,6 +1043,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "n_windows": n_fold,
             "n_trials": trial_agg["n_trials"],
             "best_epoch": best_epoch,
+            "early_stop_reason": stop_reason,
             "val_selection_metric": val_metric_eff,
             "best_val_contribution": float(best_contrib),
             "best_val_fused_contrib": float(best_fused_c),
@@ -1050,6 +1131,7 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
     _write_csv(run_dir / "ref_c_fold_metrics.csv", fold_rows)
     _write_csv(run_dir / "ref_c_anti_cheating_pathway.csv", pathway_rows)
     _write_csv(run_dir / "ref_c_subject_metrics.csv", subject_rows)
+    (run_dir / "ref_c_training_histories.json").write_text(json.dumps(training_histories, indent=2), encoding="utf-8")
     error_audit_tables = _run_and_save_error_audit(
         run_dir,
         data,
@@ -1090,6 +1172,10 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "nce_tau": args.nce_tau,
         "rank_margin": args.rank_margin,
         "w_aux": args.w_aux,
+        "w_adv": args.w_adv,
+        "loss_mode": args.loss_mode,
+        "cache_version": args.cache_version,
+        "bad_ch_policy": args.bad_ch_policy,
         "val_metric": val_metric_eff,
         "init_dir": str(args.init_dir) if args.init_dir else None,
         "montage": args.montage,
@@ -1216,6 +1302,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--nce-tau", type=float, default=1.0)
     p.add_argument("--rank-margin", type=float, default=0.5)
     p.add_argument("--w-aux", type=float, default=0.3)
+    p.add_argument("--w-adv", type=float, default=0.3)
+    p.add_argument("--loss-mode", default="L1", choices=["L0", "L1", "L2", "L3", "L4"])
     p.add_argument("--val-metric", default="auto", choices=["auto", "coupling", "fused"])
     p.add_argument("--use-multilag", action="store_true")
     p.add_argument("--lags", type=int, nargs="+", default=[0, 4, 8, 12, 16])
@@ -1227,7 +1315,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-bilateral", action="store_true")
     p.add_argument("--n-segments", type=int, default=1)
     p.add_argument("--use-onset", action="store_true")
-    p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad"])
+    p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad", "abs_time_pad"])
+    p.add_argument("--cache-version", default="v1_legacy", choices=["v1_legacy", "v2_repaired"])
+    p.add_argument("--rebuild-cache", action="store_true")
+    p.add_argument("--bad-ch-policy", default="keep", choices=["keep", "mask_zero", "exclude_trial"])
     p.add_argument("--init-dir", default=None)
     p.add_argument("--montage", default="temporal_6ch_fc_cp")
     p.add_argument("--ref-mode", default="good_subset_car")

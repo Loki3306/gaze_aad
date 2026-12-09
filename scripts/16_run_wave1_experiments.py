@@ -94,6 +94,7 @@ class MultiViewGPUSplitTensors:
         self.pos = torch.from_numpy(bank["pos"][self.gidx].astype(np.int64)).to(device)
         self.att = torch.from_numpy(data["att_idxs"][self.gidx].astype(np.int64)).to(device)
         self.subj = torch.from_numpy(subject_per_window(data)[self.gidx].astype(np.int64)).to(device)
+        self.trial_id = torch.from_numpy(data["trial_ids"][self.gidx].astype(np.int64)).to(device)
 
         if not train:
             perms = np.stack([np.random.default_rng(int(g)).permutation(self.K) for g in self.gidx], axis=0)

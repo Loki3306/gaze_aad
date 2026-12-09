@@ -45,17 +45,36 @@ def wave1_total_loss(
     lambda_rank: float = 0.0,
     nce_tau: float = 1.0,
     rank_margin: float = 0.5,
+    trial_id: torch.Tensor | None = None,
+    loss_mode: str = "L1",
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Official `total_loss` plus optional A2 within-window NCE and hard-negative ranking."""
-    loss, parts = total_loss(out, label, subject, head, cfg=cfg, spk_label=spk_label)
+    """Official `total_loss` plus optional A2 within-window NCE, hard-negative ranking, and L0-L4 modes."""
+    if loss_mode not in ("L0", "L1", "L2", "L3", "L4"):
+        raise ValueError(f"Unknown loss_mode '{loss_mode}'. Expected L0, L1, L2, L3, or L4.")
+    cfg_eff = dict(cfg or {})
+    trial_eff = trial_id if loss_mode in ("L2", "L3", "L4") else None
+    if loss_mode == "L4":
+        cfg_eff["w_clip"] = 0.0
+    lambda_nce_eff = 0.0 if loss_mode in ("L0", "L2") else float(lambda_nce)
+
+    loss, parts = total_loss(
+        out,
+        label,
+        subject,
+        head,
+        cfg=cfg_eff,
+        spk_label=spk_label,
+        trial_id=trial_eff,
+    )
     couple_logits = out.get("couple_logits")
     if couple_logits is not None:
-        if lambda_nce > 0:
+        if lambda_nce_eff > 0:
             v_nce = within_window_contrastive_loss(couple_logits, label, tau=nce_tau)
-            loss = loss + lambda_nce * v_nce
+            loss = loss + lambda_nce_eff * v_nce
             parts["within_nce"] = float(v_nce.detach())
         if lambda_rank > 0:
             v_rank = hard_negative_ranking_loss(couple_logits, label, margin=rank_margin)
             loss = loss + lambda_rank * v_rank
             parts["hard_rank"] = float(v_rank.detach())
+    parts["total"] = float(loss.detach())
     return loss, parts

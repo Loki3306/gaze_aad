@@ -8,8 +8,10 @@ from typing import Any
 
 import numpy as np
 from scipy.signal import butter, filtfilt, iirnotch, sosfiltfilt
+from scipy.stats import kurtosis
 
 from src.preprocessing.eeg_preprocessing import (
+    ADC_CLIP,
     EEG_FS_RAW,
     TARGET_FS,
     detect_bad_channels,
@@ -83,17 +85,65 @@ def select_eeg_channels(
     return eeg[:, indices].copy(), target_channels
 
 
+def compute_channel_diagnostics(
+    eeg_tc: np.ndarray,
+    ch_names: Sequence[str],
+    bads: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Compute per-channel artifact, amplitude, kurtosis, MAD, and correlation stats."""
+    data = np.asarray(eeg_tc, dtype=np.float64)
+    n_t, n_c = data.shape
+    stds = data.std(axis=0)
+    rms = np.sqrt(np.mean(data ** 2, axis=0))
+    kurts = kurtosis(data, axis=0, nan_policy="omit")
+    med = np.median(data, axis=0, keepdims=True)
+    mads = np.median(np.abs(data - med), axis=0)
+    sat_frac = (np.abs(data) >= ADC_CLIP).mean(axis=0)
+
+    flat_chs = [str(ch_names[i]) for i in range(n_c) if stds[i] < 1e-9]
+    sat_chs = [str(ch_names[i]) for i in range(n_c) if sat_frac[i] >= 0.1]
+
+    if n_c >= 2 and n_t >= 2:
+        centered = data - data.mean(axis=0, keepdims=True)
+        norms = np.linalg.norm(centered, axis=0, keepdims=True) + 1e-12
+        corr_mat = (centered.T @ centered) / (norms.T @ norms)
+        np.fill_diagonal(corr_mat, np.nan)
+        mean_inter_corr = np.nanmean(corr_mat, axis=1)
+    else:
+        mean_inter_corr = np.zeros(n_c, dtype=np.float64)
+
+    bad_set = set(bads or [])
+    bad_mask = np.array([1 if str(ch) in bad_set else 0 for ch in ch_names], dtype=np.int64)
+    return {
+        "flat_channels": flat_chs,
+        "saturated_channels": sat_chs,
+        "ch_std": stds.astype(np.float32).tolist(),
+        "ch_rms": rms.astype(np.float32).tolist(),
+        "ch_kurtosis": np.nan_to_num(kurts, nan=0.0).astype(np.float32).tolist(),
+        "ch_mad": mads.astype(np.float32).tolist(),
+        "mean_inter_ch_corr": np.nan_to_num(mean_inter_corr, nan=0.0).astype(np.float32).tolist(),
+        "bad_mask": bad_mask,
+    }
+
+
 def filter_reference_subset_eeg(
     eeg_raw: np.ndarray,
     ch_names: Sequence[str],
     montage: str | Sequence[str],
     fs_in: int = EEG_FS_RAW,
     ref_mode: str = "subset_car",
+    bad_ch_policy: str = "keep",
 ) -> tuple[np.ndarray, list[str], list[str], str]:
     """Subset raw EEG BEFORE filtering/referencing so excluded channels cannot leak.
 
+    Args:
+        bad_ch_policy: 'keep' (baseline: exclude bads from CAR, keep all channels),
+            or 'mask_zero' (zero detected bad channels after CAR + zscore).
+
     Returns `(eeg_proc_tc, selected_channels, detected_bads, ref_method)`.
     """
+    if bad_ch_policy not in ("keep", "mask_zero"):
+        raise ValueError(f"Unsupported bad_ch_policy '{bad_ch_policy}'. Use 'keep' or 'mask_zero'.")
     eeg_sub, selected_channels = select_eeg_channels(eeg_raw, ch_names, montage)
     eeg = eeg_sub.astype(np.float64)
 
@@ -133,7 +183,13 @@ def filter_reference_subset_eeg(
             f"Unsupported ref_mode '{ref_mode}'. Use 'subset_car', 'good_subset_car', 'robust_median_car', or 'none'."
         )
 
-    return zscore_channels(eeg.astype(np.float32)), selected_channels, bads, ref_method
+    out = zscore_channels(eeg.astype(np.float32))
+    if bad_ch_policy == "mask_zero" and bads:
+        bad_set = set(bads)
+        for i, ch in enumerate(selected_channels):
+            if ch in bad_set:
+                out[:, i] = 0.0
+    return out, selected_channels, bads, ref_method
 
 
 def preprocess_subset_and_align_eeg(
@@ -145,6 +201,7 @@ def preprocess_subset_and_align_eeg(
     fs_in: int = EEG_FS_RAW,
     target_fs: int = TARGET_FS,
     ref_mode: str = "subset_car",
+    bad_ch_policy: str = "keep",
 ) -> tuple[np.ndarray, dict]:
     """Subset raw EEG, filter/reference within subset, mask to overlap, and resample."""
     eeg_unix = map_eeg_to_unix(t_sec, timing)
@@ -155,12 +212,17 @@ def preprocess_subset_and_align_eeg(
         montage=montage,
         fs_in=fs_in,
         ref_mode=ref_mode,
+        bad_ch_policy=bad_ch_policy,
     )
     eeg_proc = resample_signal(eeg_filtered[mask], fs_in, target_fs)
+    diag = compute_channel_diagnostics(eeg_proc, selected_channels, bads=bads)
     info = {
         "selected_channels": selected_channels,
         "n_channels": len(selected_channels),
         "detected_bads": bads,
+        "bad_mask": diag["bad_mask"],
+        "bad_channel_stats": diag,
+        "bad_ch_policy": bad_ch_policy,
         "reference_method": ref_method,
         "n_raw": int(len(eeg_raw)),
         "n_masked": int(mask.sum()),

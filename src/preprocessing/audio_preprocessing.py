@@ -48,21 +48,27 @@ def extract_envelope(
     return zscore_channels(env)[:, np.newaxis]
 
 
-def extract_trial_attendable_envelopes(
+def extract_trial_attendable_envelopes_with_mask(
     audio_files: dict[int, dict[str, Any]],
     audio_layout: dict[str, Any],
     timing: TrialTimingInfo,
     fs_out: int = TARGET_FS,
     align_mode: str = "legacy",
-) -> list[np.ndarray]:
-    """Slice attendable speakers 1-4 and extract 64 Hz envelopes.
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Slice attendable speakers 1-4, extract 64 Hz envelopes, and return `(envelopes, valid_masks)`.
 
     Args:
         align_mode: 'legacy' preserves official `i0 = max(0, ...)` slicing;
-            'anchor_pad' prepends exact zeros when `audio_t0 > anchor_unix`.
+            'anchor_pad' extracts envelope on recorded audio then maps onto `[anchor_unix, ...]`
+            with zero-fill + `valid_mask=0` when `audio_t0 > anchor_unix`;
+            'abs_time_pad' enforces unified `[anchor_unix, anchor_unix + overlap_sec]`
+            time coordinates, extracting the envelope on recorded audio first (no pre-Hilbert
+            zero-pad ringing or z-score shift) and tracking missing intervals in `valid_masks`.
     """
-    if align_mode not in ("legacy", "anchor_pad"):
-        raise ValueError(f"Unknown align_mode '{align_mode}'. Expected 'legacy' or 'anchor_pad'.")
+    if align_mode not in ("legacy", "anchor_pad", "abs_time_pad"):
+        raise ValueError(
+            f"Unknown align_mode '{align_mode}'. Expected 'legacy', 'anchor_pad', or 'abs_time_pad'."
+        )
 
     attendable = sorted(
         [spk for spk in audio_layout["speakers"] if spk.get("attendable", True)],
@@ -71,7 +77,7 @@ def extract_trial_attendable_envelopes(
     anchor_unix = timing.anchor_unix
     trial_end_sec = timing.overlap_sec
 
-    raw_waveforms: list[tuple[np.ndarray, int, int]] = []
+    raw_waveforms: list[tuple[np.ndarray, int, int, int]] = []
     for spk in attendable:
         spk_n = int(spk["speaker"])
         dev_id = spk.get("device")
@@ -80,26 +86,67 @@ def extract_trial_attendable_envelopes(
         wav = ainfo["waveform"]
         sr = int(ainfo["sample_rate"])
 
-        # Preserves official dataloader.py lines 688-690 verbatim when align_mode == 'legacy'
         raw_i0 = int(round((anchor_unix - audio_t0) * sr))
+        raw_i1 = int(round((anchor_unix + trial_end_sec - audio_t0) * sr))
         i0 = max(0, raw_i0)
-        i1 = int(round((anchor_unix + trial_end_sec - audio_t0) * sr))
-        pad_left = max(0, -raw_i0) if align_mode == "anchor_pad" else 0
-        raw_waveforms.append((wav[i0:i1], sr, pad_left))
+        i1 = min(len(wav), raw_i1) if align_mode == "abs_time_pad" else raw_i1
+        pad_left = max(0, -raw_i0) if align_mode in ("anchor_pad", "abs_time_pad") else 0
+        pad_right = max(0, raw_i1 - len(wav)) if align_mode == "abs_time_pad" else 0
+        seg = wav[i0:max(i0, i1)]
+        raw_waveforms.append((seg, sr, pad_left, pad_right))
 
-    trial_target_rms = float(
-        np.mean([np.sqrt(np.mean(w.astype(np.float64) ** 2)) for w, _, _ in raw_waveforms])
-    )
+    valid_rms = [
+        float(np.sqrt(np.mean(w.astype(np.float64) ** 2)))
+        for w, _, _, _ in raw_waveforms
+        if len(w) > 0
+    ]
+    trial_target_rms = float(np.mean(valid_rms)) if valid_rms else 1.0
+    total_len = max(1, int(round(trial_end_sec * fs_out)))
+
     envs: list[np.ndarray] = []
-    for w, sr, pad_left in raw_waveforms:
-        if pad_left > 0:
-            cur_rms = float(np.sqrt(np.mean(w.astype(np.float64) ** 2))) + 1e-8
-            w_scaled = np.concatenate(
-                [np.zeros(pad_left, dtype=np.float64), w.astype(np.float64) * (trial_target_rms / cur_rms)]
-            )
-            envs.append(extract_envelope(w_scaled, sr, target_rms=None, fs_out=fs_out))
-        else:
-            envs.append(extract_envelope(w, sr, target_rms=trial_target_rms, fs_out=fs_out))
+    masks: list[np.ndarray] = []
+    for w, sr, pad_left, pad_right in raw_waveforms:
+        if align_mode == "legacy":
+            env = extract_envelope(w, sr, target_rms=trial_target_rms, fs_out=fs_out)
+            envs.append(env)
+            masks.append(np.ones((len(env), 1), dtype=np.uint8))
+            continue
+
+        if len(w) == 0:
+            envs.append(np.zeros((total_len, 1), dtype=np.float32))
+            masks.append(np.zeros((total_len, 1), dtype=np.uint8))
+            continue
+
+        # Extract envelope strictly on recorded audio `w` so missing segments do not
+        # introduce Hilbert/filter boundary transients or z-score mean/std shifts.
+        env_valid = extract_envelope(w, sr, target_rms=trial_target_rms, fs_out=fs_out)
+        start_idx = max(0, int(round((pad_left / float(sr)) * fs_out)))
+        grid = np.zeros((total_len, 1), dtype=np.float32)
+        mask = np.zeros((total_len, 1), dtype=np.uint8)
+        n_copy = min(len(env_valid), max(0, total_len - start_idx))
+        if n_copy > 0:
+            grid[start_idx : start_idx + n_copy] = env_valid[:n_copy]
+            mask[start_idx : start_idx + n_copy] = 1
+        envs.append(grid)
+        masks.append(mask)
+    return envs, masks
+
+
+def extract_trial_attendable_envelopes(
+    audio_files: dict[int, dict[str, Any]],
+    audio_layout: dict[str, Any],
+    timing: TrialTimingInfo,
+    fs_out: int = TARGET_FS,
+    align_mode: str = "legacy",
+) -> list[np.ndarray]:
+    """Slice attendable speakers 1-4 and extract 64 Hz envelopes."""
+    envs, _ = extract_trial_attendable_envelopes_with_mask(
+        audio_files,
+        audio_layout,
+        timing,
+        fs_out=fs_out,
+        align_mode=align_mode,
+    )
     return envs
 
 
