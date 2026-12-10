@@ -29,6 +29,7 @@ from src.models.maestro_classification import (
 )
 from src.models.multiband_eeg_residual import MultibandEEGResidualBranch
 from src.models.wave1_aad import MultiViewEnvelopeAudioEncoder
+from src.training.recon_aux import EnvelopeReconstructionHead
 
 VALID_EEG_BACKBONES: tuple[str, ...] = (
     "ref_c",
@@ -364,6 +365,7 @@ class RefCAADModel(nn.Module):
         band_width: int = 6,
         conformer_heads: int = 4,
         conformer_dim: int = 24,
+        use_recon_head: bool = False,
     ) -> None:
         super().__init__()
         if n_eeg_ch < 1:
@@ -490,6 +492,9 @@ class RefCAADModel(nn.Module):
                 dropout=float(dropout),
             )
             self.gamma_s = nn.Parameter(torch.zeros(1))
+        self.recon_head: EnvelopeReconstructionHead | None = (
+            EnvelopeReconstructionHead(d_in=D_common) if use_recon_head else None
+        )
 
     def load_base_checkpoint(self, ckpt_path: str | Path, map_location: Any = None) -> None:
         """Warm-start shared Ref-C backbone/head weights from an existing checkpoint."""
@@ -627,6 +632,7 @@ class RefCAADModel(nn.Module):
         spk_of_slot: torch.Tensor | None = None,
         adv_lam: float = 1.0,
         brain_override: torch.Tensor | None = None,
+        return_recon: bool = False,
     ) -> dict[str, Any]:
         enc = self.encode({"eeg": eeg})
         brain_enc = brain_override if brain_override is not None else enc["eeg"]
@@ -638,6 +644,8 @@ class RefCAADModel(nn.Module):
             "receptive_field": self.receptive_field,
             "cropped_seq_len": int(brain_enc.shape[1]),
         }
+        if self.recon_head is not None and (self.training or return_recon):
+            out["recon_env"] = self.recon_head(brain_enc)
         if audio is None:
             out["logits"] = spk_logits["eeg"]
             return out

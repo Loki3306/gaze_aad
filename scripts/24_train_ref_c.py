@@ -54,6 +54,7 @@ from src.training.crossfit_distill import (
     load_and_verify_oof_teacher_targets,
     save_oof_teacher_targets,
 )
+from src.training.recon_aux import compute_reconstruction_loss
 from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
 from src.preprocessing.montage import resolve_montage_channels
@@ -180,9 +181,28 @@ def _run_ref_c_epoch(
     tr_teacher_logits: torch.Tensor | None = None,
     lambda_distill: float = 0.0,
     distill_temperature: float = 2.0,
+    lambda_recon: float = 0.0,
+    recon_loss_mode: str = "delta_pcc",
 ) -> dict[str, float]:
     model.train(True)
-    loss_keys = ("total", "task", "aux", "clip", "null", "vic", "adv", "within_nce", "hard_rank", "distill")
+    loss_keys = (
+        "total",
+        "task",
+        "aux",
+        "clip",
+        "null",
+        "vic",
+        "adv",
+        "within_nce",
+        "hard_rank",
+        "distill",
+        "recon",
+        "recon_weighted",
+        "recon_rho_att",
+        "recon_rho_unatt",
+        "recon_delta_pcc",
+        "recon_rank_acc",
+    )
     loss_sums: dict[str, float] = {k: 0.0 for k in loss_keys}
     grad_sums: dict[str, float] = {
         "grad_norm_total": 0.0,
@@ -191,6 +211,7 @@ def _run_ref_c_epoch(
         "grad_norm_coupling_head": 0.0,
         "grad_norm_spatial_head": 0.0,
         "grad_norm_adversary": 0.0,
+        "grad_norm_recon_head": 0.0,
     }
     nb = 0
     tr_trial_id = getattr(tr_gpu, "trial_id", None)
@@ -231,6 +252,19 @@ def _run_ref_c_epoch(
             )
             loss = loss + float(lambda_distill) * l_distill
             distill_val = float(l_distill.item())
+        recon_diag: dict[str, float] = {}
+        recon_val = 0.0
+        if lambda_recon > 0.0 and "recon_env" in out:
+            bw = (model.receptive_field - 1) // 2
+            targets_aligned = cands[:, :, bw:-bw, 0] if bw > 0 else cands[:, :, :, 0]
+            l_recon, recon_diag = compute_reconstruction_loss(
+                out["recon_env"],
+                targets_aligned,
+                label,
+                mode=recon_loss_mode,
+            )
+            loss = loss + float(lambda_recon) * l_recon
+            recon_val = float(l_recon.item())
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_sums["grad_norm_total"] += _module_grad_norm([model])
@@ -239,14 +273,31 @@ def _run_ref_c_epoch(
         grad_sums["grad_norm_coupling_head"] += _module_grad_norm([model.head])
         grad_sums["grad_norm_spatial_head"] += _module_grad_norm([model.spatial_heads])
         grad_sums["grad_norm_adversary"] += _module_grad_norm([model.adversary])
+        grad_sums["grad_norm_recon_head"] += _module_grad_norm([model.recon_head])
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
 
         for k in loss_keys:
             if k == "distill":
                 loss_sums[k] += distill_val
+            elif k == "recon":
+                loss_sums[k] += recon_val
+            elif k == "recon_weighted":
+                loss_sums[k] += float(lambda_recon) * recon_val
+            elif k == "recon_rho_att":
+                loss_sums[k] += float(recon_diag.get("recon_rho_attended", 0.0))
+            elif k == "recon_rho_unatt":
+                loss_sums[k] += float(recon_diag.get("recon_rho_unattended", 0.0))
+            elif k == "recon_delta_pcc":
+                loss_sums[k] += float(recon_diag.get("recon_delta_pcc", 0.0))
+            elif k == "recon_rank_acc":
+                loss_sums[k] += float(recon_diag.get("recon_rank_acc", 0.0))
             elif k == "total":
-                loss_sums[k] += float(parts.get(k, 0.0)) + float(lambda_distill) * distill_val
+                loss_sums[k] += (
+                    float(parts.get(k, 0.0))
+                    + float(lambda_distill) * distill_val
+                    + float(lambda_recon) * recon_val
+                )
             else:
                 loss_sums[k] += float(parts.get(k, 0.0))
         nb += 1
@@ -649,6 +700,7 @@ def _build_ref_c_model(args: argparse.Namespace, n_eeg_ch: int, device: torch.de
         n_segments=args.n_segments,
         conformer_heads=args.conformer_heads,
         conformer_dim=args.conformer_dim,
+        use_recon_head=bool(float(getattr(args, "lambda_recon", 0.0)) > 0.0),
     ).to(device)
 
 
@@ -861,6 +913,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append("noadv")
     if args.teacher_oof_dir and args.lambda_distill > 0.0:
         feat_tags.append(f"distill{args.lambda_distill:g}_T{args.distill_temperature:g}")
+    if args.lambda_recon > 0.0:
+        feat_tags.append(f"recon{args.lambda_recon:g}_{args.recon_loss_mode}")
     tag_str = ("_" + "_".join(feat_tags)) if feat_tags else ""
     val_metric_eff = (
         ("coupling" if (args.lambda_nce > 0 or args.lambda_rank > 0) else "fused")
@@ -990,6 +1044,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
                 tr_teacher_logits=tr_teacher_logits,
                 lambda_distill=args.lambda_distill,
                 distill_temperature=args.distill_temperature,
+                lambda_recon=args.lambda_recon,
+                recon_loss_mode=args.recon_loss_mode,
             )
             val_contribs = _fast_val_contributions(model, vl_gpu, n_shuffle=3, seed=7)
             val_score = val_contribs[val_metric_eff]
@@ -1126,6 +1182,29 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "mismatched_audio_fused_acc": audit["mismatched_audio"]["fused_acc"],
             "zero_brain_emb_fused_acc": audit["zero_brain_emb"]["fused_acc"],
         })
+        if model.recon_head is not None:
+            with torch.no_grad():
+                bw = (model.receptive_field - 1) // 2
+                preds_rec = []
+                for s0 in range(0, te_gpu.N, 256):
+                    s1 = min(s0 + 256, te_gpu.N)
+                    r_out = model(eeg=te_gpu.eeg[s0:s1], audio=None, return_recon=True)
+                    preds_rec.append(r_out["recon_env"])
+                pred_all = torch.cat(preds_rec, dim=0)
+                t_all = te_gpu.eval_cands[:, :, bw:-bw, 0] if bw > 0 else te_gpu.eval_cands[:, :, :, 0]
+                _, rec_diag = compute_reconstruction_loss(
+                    pred_all, t_all, te_gpu.eval_labels, mode=args.recon_loss_mode
+                )
+                fold_rows[-1].update({f"eval_{k}": v for k, v in rec_diag.items()})
+                logger.info(
+                    "Fold %02d Recon Diag (%s) | rho_att=%.4f rho_unatt=%.4f delta=%.4f rank_acc=%.4f",
+                    fold_num,
+                    args.recon_loss_mode,
+                    rec_diag["recon_rho_attended"],
+                    rec_diag["recon_rho_unattended"],
+                    rec_diag["recon_delta_pcc"],
+                    rec_diag["recon_rank_acc"],
+                )
         logger.info(
             "Fold %02d (ep=%02d) | real=%.4f (couple=%.4f, spatial=%.4f) | zero=%.4f | shuf=%.4f | ssdt=%.4f | tshift=%.4f | mis=%.4f",
             fold_num,
@@ -1239,6 +1318,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "teacher_montage": args.teacher_montage if args.teacher_oof_dir else None,
         "lambda_distill": args.lambda_distill,
         "distill_temperature": args.distill_temperature,
+        "lambda_recon": args.lambda_recon,
+        "recon_loss_mode": args.recon_loss_mode,
         "montage": args.montage,
         "ref_mode": args.ref_mode,
         "split_mode": args.split_mode,
@@ -1602,6 +1683,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--teacher-montage", default="full_32ch")
     p.add_argument("--lambda-distill", type=float, default=0.0)
     p.add_argument("--distill-temperature", type=float, default=2.0)
+    p.add_argument("--lambda-recon", type=float, default=0.0)
+    p.add_argument("--recon-loss-mode", default="delta_pcc", choices=["attended_pcc", "delta_pcc"])
     p.add_argument("--montage", default="temporal_6ch_fc_cp")
     p.add_argument("--ref-mode", default="good_subset_car")
     p.add_argument("--split-mode", default="within", choices=["within"])
