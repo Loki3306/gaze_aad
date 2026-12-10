@@ -57,6 +57,14 @@ Measured on a `B=32, T=640, C=6, K=4` batch (`RefCAADModel`, `L3`, `lambda_nce=0
 
 ---
 
-## 7. Experimental Results (PENDING KAGGLE EXECUTION)
-- **Pooled 10s 4-class accuracy**: `PENDING` (vs `Exp D = 0.3912`, `Exp F = 0.4032` with teacher distillation)
-- **Per-fold / Per-subject / Negative controls / Reconstruction diagnostics**: `PENDING`
+## 7. Experimental Results (`2026-12-10`)
+- **Output dir**: `/kaggle/working/gaze_aad/outputs/ref_c_groupnorm_nce0.3_rank0_seg5_v2_repaired_L3_recon3_delta_pcc_temporal_6ch_fc_cp_good_subset_car_within_w10_h5_s42_20261210T065234Z`
+- **Pooled 10s 4-class accuracy**: **`0.3771`** (`-1.41 pp` vs `Exp D = 0.3912`, `-2.61 pp` vs `Exp F = 0.4032`)
+- **Negative controls**: `zero=0.2500`, `shuf=0.2427`, `mis=0.2480`, `subjects>zero=15/16` (down from `16/16` in `Exp D` and `Exp F`)
+- **Per-fold breakdown**:
+  - Fold 00 (`ep=14`): `real=0.3812` (`couple=0.3762, spatial=0.2500`) | `zero=0.2500, shuf=0.2544, ssdt=0.2362, tshift=0.2581, mis=0.2556` | Recon: `rho_att=0.0080, rho_unatt=-0.0017, delta=0.0096, rank_acc=0.2731`
+  - Fold 01 (`ep=19`): `real=0.3775` (`couple=0.3794, spatial=0.2500`) | `zero=0.2500, shuf=0.2531, ssdt=0.2431, tshift=0.2650, mis=0.2625` | Recon: `rho_att=0.0040, rho_unatt=-0.0028, delta=0.0068, rank_acc=0.2725`
+  - Fold 02 (`ep=22`): `real=0.3719` (`couple=0.3719, spatial=0.2719`) | `zero=0.2500, shuf=0.2275, ssdt=0.2700, tshift=0.2537, mis=0.2437` | Recon: `rho_att=0.0042, rho_unatt=0.0004, delta=0.0038, rank_acc=0.2556`
+  - Fold 03 (`ep=11`): `real=0.3744` (`couple=0.3731, spatial=0.2500`) | `zero=0.2500, shuf=0.2381, ssdt=0.2356, tshift=0.2687, mis=0.2362` | Recon: `rho_att=0.0080, rho_unatt=-0.0053, delta=0.0134, rank_acc=0.2800`
+  - Fold 04 (`ep=14`): `real=0.3806` (`couple=0.3812, spatial=0.2462`) | `zero=0.2500, shuf=0.2406, ssdt=0.2375, tshift=0.2494, mis=0.2419` | Recon: `rho_att=0.0137, rho_unatt=0.0034, delta=0.0102, rank_acc=0.2544`
+- **Diagnosis & Decision**: **Rejected (`Exp G1` did not beat `Exp D`)**. Across all 5 folds, `rho_att` remained near zero (`0.0040–0.0137`) and `rank_acc` (`0.2544–0.2800`) was barely above `0.25` chance, while the auxiliary gradient (`--lambda-recon 3.0`) degraded main 4-class decoding by `-1.41 pp` (`0.3771` vs `0.3912`) and dropped subject consistency from `16/16` to `15/16`. Forcing the 16-dim `Ref-C` EEG latent to reconstruct a single 1D broadband envelope via `delta_pcc` competes with the L3 contrastive objective without yielding usable envelope reconstruction.
