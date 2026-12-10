@@ -74,8 +74,11 @@ class StableCouplingHead(nn.Module):
     def score_from_corr(self, c: torch.Tensor) -> torch.Tensor:
         return self.w(c).squeeze(-1) * self.log_tau.exp()
 
+    def single_candidate_score(self, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        return self.score_from_corr(self.corr(b, a))
+
     def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
-        s = torch.stack([self.score_from_corr(self.corr(brain_enc, a)) for a in audio_encs], dim=1)
+        s = torch.stack([self.single_candidate_score(brain_enc, a) for a in audio_encs], dim=1)
         return s - s.mean(dim=1, keepdim=True)
 
 
@@ -120,9 +123,11 @@ class StableMultiLagCouplingHead(StableCouplingHead):
                 corrs.append(torch.zeros(b.shape[0], self.d_common, device=b.device, dtype=b.dtype))
         return torch.cat(corrs, dim=-1)
 
+    def single_candidate_score(self, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        return self.lag_w(self._multilag_corr(b, a)).squeeze(-1) * self.log_tau.exp()
+
     def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
-        tau = self.log_tau.exp()
-        s = torch.stack([self.lag_w(self._multilag_corr(brain_enc, a)).squeeze(-1) * tau for a in audio_encs], dim=1)
+        s = torch.stack([self.single_candidate_score(brain_enc, a) for a in audio_encs], dim=1)
         return s - s.mean(dim=1, keepdim=True)
 
 
@@ -151,10 +156,12 @@ class SegmentedCouplingHead(StableCouplingHead):
         corrs = [self.corr(bs, asg) for bs, asg in zip(b_segs, a_segs)]
         return torch.cat(corrs, dim=-1)
 
+    def single_candidate_score(self, b: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
+        return self.seg_w(self._segmented_corr(b, a)).squeeze(-1) * self.log_tau.exp()
+
     def forward(self, brain_enc: torch.Tensor, audio_encs: list[torch.Tensor]) -> torch.Tensor:
-        tau = self.log_tau.exp()
         s = torch.stack(
-            [self.seg_w(self._segmented_corr(brain_enc, a)).squeeze(-1) * tau for a in audio_encs],
+            [self.single_candidate_score(brain_enc, a) for a in audio_encs],
             dim=1,
         )
         return s - s.mean(dim=1, keepdim=True)
@@ -364,6 +371,7 @@ class RefCAADModel(nn.Module):
         band_width: int = 6,
         conformer_heads: int = 4,
         conformer_dim: int = 24,
+        audio_n_bands: int = 1,
     ) -> None:
         super().__init__()
         if n_eeg_ch < 1:
@@ -392,6 +400,9 @@ class RefCAADModel(nn.Module):
         self.use_bilateral = bool(use_bilateral)
         self.n_segments = int(n_segments)
         self.n_bands = int(n_bands)
+        self.audio_n_bands = int(audio_n_bands)
+        if self.audio_n_bands < 1:
+            raise ValueError(f"audio_n_bands must be >= 1, got {audio_n_bands}")
         self.conformer_heads = int(conformer_heads)
         self.conformer_dim = int(conformer_dim)
         self.modalities = ("eeg",)
@@ -478,6 +489,9 @@ class RefCAADModel(nn.Module):
             self.head = StableCouplingHead(D_common)
         self.adversary = AudioOnlyAdversary(D_common) if adversary else None
         self.spatial_heads = nn.ModuleDict({"eeg": SpatialHead(D_common, n_spk=n_classes)})
+        self.band_logits: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(self.audio_n_bands)) if self.audio_n_bands > 1 else None
+        )
 
         self.spectral_branch: MultibandEEGResidualBranch | None = None
         self.gamma_s: nn.Parameter | None = None
@@ -543,6 +557,7 @@ class RefCAADModel(nn.Module):
             "n_spatial_head_params": _cnt(self.spatial_heads),
             "n_adversary_params": _cnt(self.adversary),
             "n_spectral_branch_params": _cnt(self.spectral_branch) + (1 if self.gamma_s is not None else 0),
+            "n_band_weight_params": int(self.band_logits.numel()) if self.band_logits is not None else 0,
         }
 
     def architecture_metadata(self) -> dict[str, Any]:
@@ -578,6 +593,7 @@ class RefCAADModel(nn.Module):
             "pre_cropped_in_encoder": bool(getattr(enc, "outputs_cropped", False)),
             "n_segments": int(self.n_segments),
             "use_bilateral": bool(self.use_bilateral),
+            "audio_n_bands": int(self.audio_n_bands),
         })
         return base
 
@@ -615,7 +631,41 @@ class RefCAADModel(nn.Module):
         return out
 
     def encode_audio(self, audio: list[torch.Tensor]) -> list[torch.Tensor]:
-        return [self.audio_encoder(a) for a in audio]
+        if self.audio_n_bands <= 1:
+            return [self.audio_encoder(a) for a in audio]
+        w = F.softmax(self.band_logits, dim=0)
+        encs_mb = self._encode_audio_bands(audio)
+        return [torch.einsum("m,bmtd->btd", w, e_mb) for e_mb in encs_mb]
+
+    def _encode_audio_bands(self, audio: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Encode each `(B, T, M)` candidate independently per band via shared `audio_encoder`."""
+        out: list[torch.Tensor] = []
+        for a in audio:
+            if a.ndim != 3 or int(a.shape[-1]) != self.audio_n_bands:
+                raise ValueError(
+                    f"Expected multi-band audio (B, T, {self.audio_n_bands}), got {tuple(a.shape)}"
+                )
+            bsz, n_t, n_m = a.shape
+            flat = a.permute(0, 2, 1).reshape(bsz * n_m, n_t, 1)
+            z = self.audio_encoder(flat)
+            out.append(z.view(bsz, n_m, z.shape[1], z.shape[2]))
+        return out
+
+    def couple_from_encoded_audio_bands(
+        self, brain_enc: torch.Tensor, encs_mb: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute band-weighted `couple_logits` from pre-encoded `(B, M, T_crop, D)` candidates."""
+        assert self.band_logits is not None
+        band_w = F.softmax(self.band_logits, dim=0)
+        cand_scores = []
+        for e_mb in encs_mb:
+            band_s = torch.stack(
+                [self.head.single_candidate_score(brain_enc, e_mb[:, m]) for m in range(self.audio_n_bands)],
+                dim=1,
+            )
+            cand_scores.append((band_s * band_w.unsqueeze(0)).sum(dim=1))
+        s_stack = torch.stack(cand_scores, dim=1)
+        return s_stack - s_stack.mean(dim=1, keepdim=True), band_w
 
     def forward(
         self,
@@ -642,14 +692,24 @@ class RefCAADModel(nn.Module):
             out["logits"] = spk_logits["eeg"]
             return out
 
-        audio_encs = self.encode_audio(audio)
-        for k, a_k in enumerate(audio_encs):
-            if int(a_k.shape[1]) != int(brain_enc.shape[1]):
+        if self.audio_n_bands > 1:
+            encs_mb = self._encode_audio_bands(audio)
+            t_crop = int(encs_mb[0].shape[2])
+            if t_crop != int(brain_enc.shape[1]):
                 raise AssertionError(
-                    f"Cropped temporal length mismatch: brain={int(brain_enc.shape[1])}, audio[{k}]={int(a_k.shape[1])}"
+                    f"Cropped temporal length mismatch: brain={int(brain_enc.shape[1])}, audio={t_crop}"
                 )
-
-        couple_logits = self.head(brain_enc, audio_encs)
+            couple_logits, band_w = self.couple_from_encoded_audio_bands(brain_enc, encs_mb)
+            audio_encs = [torch.einsum("m,bmtd->btd", band_w, e_mb) for e_mb in encs_mb]
+            out["band_weights"] = band_w.detach()
+        else:
+            audio_encs = self.encode_audio(audio)
+            for k, a_k in enumerate(audio_encs):
+                if int(a_k.shape[1]) != int(brain_enc.shape[1]):
+                    raise AssertionError(
+                        f"Cropped temporal length mismatch: brain={int(brain_enc.shape[1])}, audio[{k}]={int(a_k.shape[1])}"
+                    )
+            couple_logits = self.head(brain_enc, audio_encs)
         out["couple_logits"] = couple_logits
         out["audio_encs"] = audio_encs
 

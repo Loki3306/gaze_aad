@@ -56,6 +56,10 @@ from src.training.crossfit_distill import (
 )
 from src.training.wave1_losses import wave1_total_loss
 from src.preprocessing.audio_preprocessing import audio_only_probe, make_candidate_bank
+from src.preprocessing.multiband_audio import (
+    audio_only_probe_multiband,
+    make_multiband_candidate_bank,
+)
 from src.preprocessing.montage import resolve_montage_channels
 from src.preprocessing.windowing import (
     SubjectBatchSampler,
@@ -272,7 +276,11 @@ def _fast_val_contributions(
     for s0 in range(0, n_tot, chunk):
         s1 = min(s0 + chunk, n_tot)
         embs_list.append(model.encode({"eeg": vl_gpu.eeg[s0:s1]})["eeg"])
-        auds_list.append(torch.stack([model.audio_encoder(vl_gpu.eval_cands[s0:s1, k]) for k in range(k_cands)], dim=1))
+        cands_chunk = [vl_gpu.eval_cands[s0:s1, k] for k in range(k_cands)]
+        if model.audio_n_bands > 1:
+            auds_list.append(torch.stack(model._encode_audio_bands(cands_chunk), dim=1))
+        else:
+            auds_list.append(torch.stack([model.audio_encoder(a) for a in cands_chunk], dim=1))
     embs = torch.cat(embs_list, dim=0)
     auds = torch.cat(auds_list, dim=0)
 
@@ -282,7 +290,10 @@ def _fast_val_contributions(
             s1 = min(s0 + chunk, n_tot)
             e_b = embs[s0:s1] if p_idx is None else embs[p_idx[s0:s1]]
             a_b = [auds[s0:s1, k] for k in range(k_cands)]
-            lg_c = model.head(e_b, a_b)
+            if model.audio_n_bands > 1:
+                lg_c, _ = model.couple_from_encoded_audio_bands(e_b, a_b)
+            else:
+                lg_c = model.head(e_b, a_b)
             slot = torch.gather(model.spatial_heads["eeg"](e_b), 1, vl_gpu.eval_perm[s0:s1])
             y_b = vl_gpu.eval_labels[s0:s1]
             corr_couple += int((lg_c.argmax(1) == y_b).sum())
@@ -477,25 +488,35 @@ def _load_ref_c_dataset_and_bank(
             cache_version=args.cache_version,
             rebuild_cache=args.rebuild_cache,
             bad_ch_policy=args.bad_ch_policy,
+            audio_feature_type=args.audio_feature_type,
+            n_audio_bands=args.audio_n_bands,
         )
 
-    base_bank = make_candidate_bank(
-        data,
-        construction="qmatch",
-        window_sec=args.window_sec,
-        hop_sec=args.hop_sec,
-        seed=seed,
-    )
     win_content = content_per_window(data)
-    if args.use_onset:
-        bank = make_multiview_candidate_bank(data, base_bank, use_onset=True)
-        probe = audio_only_probe_multiview(bank, win_content, seed=seed)
+    if args.audio_feature_type != "broadband":
+        if args.use_onset:
+            raise ValueError("Cannot combine --use-onset with non-broadband --audio-feature-type")
+        bank = make_multiband_candidate_bank(data, construction="qmatch")
+        probe = audio_only_probe_multiband(bank, win_content, seed=seed)
         if not probe.get("passed_shortcut_gate", probe["accuracy"] <= 0.28):
-            raise RuntimeError(f"Multi-view audio failed shortcut gate: {probe}")
+            raise RuntimeError(f"Multi-band audio failed shortcut gate: {probe}")
     else:
-        bank = base_bank
-        probe = audio_only_probe(bank, win_content, seed=seed)
-        assert probe["accuracy"] <= 0.28, f"Audio-only probe exceeded shortcut gate: {probe['accuracy']:.4f}"
+        base_bank = make_candidate_bank(
+            data,
+            construction="qmatch",
+            window_sec=args.window_sec,
+            hop_sec=args.hop_sec,
+            seed=seed,
+        )
+        if args.use_onset:
+            bank = make_multiview_candidate_bank(data, base_bank, use_onset=True)
+            probe = audio_only_probe_multiview(bank, win_content, seed=seed)
+            if not probe.get("passed_shortcut_gate", probe["accuracy"] <= 0.28):
+                raise RuntimeError(f"Multi-view audio failed shortcut gate: {probe}")
+        else:
+            bank = base_bank
+            probe = audio_only_probe(bank, win_content, seed=seed)
+            assert probe["accuracy"] <= 0.28, f"Audio-only probe exceeded shortcut gate: {probe['accuracy']:.4f}"
     return data, bank, probe
 
 
@@ -649,6 +670,7 @@ def _build_ref_c_model(args: argparse.Namespace, n_eeg_ch: int, device: torch.de
         n_segments=args.n_segments,
         conformer_heads=args.conformer_heads,
         conformer_dim=args.conformer_dim,
+        audio_n_bands=(args.audio_n_bands if args.audio_feature_type != "broadband" else 1),
     ).to(device)
 
 
@@ -847,6 +869,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append(f"seg{args.n_segments}")
     if args.use_onset:
         feat_tags.append("a1a")
+    if args.audio_feature_type != "broadband":
+        feat_tags.append(args.audio_feature_type)
     if args.align_mode != "legacy":
         feat_tags.append(args.align_mode)
     if args.cache_version != "v1_legacy":
@@ -1125,7 +1149,15 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
             "wrong_labels_acc": audit["wrong_labels_acc"],
             "mismatched_audio_fused_acc": audit["mismatched_audio"]["fused_acc"],
             "zero_brain_emb_fused_acc": audit["zero_brain_emb"]["fused_acc"],
+            "band_weights_json": (
+                json.dumps([round(float(x), 6) for x in torch.softmax(model.band_logits.detach(), dim=0).cpu().tolist()])
+                if model.band_logits is not None
+                else ""
+            ),
         })
+        if model.band_logits is not None:
+            bw = [round(float(x), 4) for x in torch.softmax(model.band_logits.detach(), dim=0).cpu().tolist()]
+            logger.info("Fold %02d Learned Band Weights: %s", fold_num, bw)
         logger.info(
             "Fold %02d (ep=%02d) | real=%.4f (couple=%.4f, spatial=%.4f) | zero=%.4f | shuf=%.4f | ssdt=%.4f | tshift=%.4f | mis=%.4f",
             fold_num,
@@ -1223,6 +1255,8 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "use_bilateral": args.use_bilateral,
         "n_segments": args.n_segments,
         "use_onset": args.use_onset,
+        "audio_feature_type": args.audio_feature_type,
+        "audio_n_bands": int(args.audio_n_bands if args.audio_feature_type != "broadband" else 1),
         "align_mode": args.align_mode,
         "lambda_nce": args.lambda_nce,
         "lambda_rank": args.lambda_rank,
@@ -1591,6 +1625,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-bilateral", action="store_true")
     p.add_argument("--n-segments", type=int, default=1)
     p.add_argument("--use-onset", action="store_true")
+    p.add_argument("--audio-feature-type", default="broadband", choices=["broadband", "gammatone8"])
+    p.add_argument("--audio-n-bands", type=int, default=8)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad", "abs_time_pad"])
     p.add_argument("--cache-version", default="v1_legacy", choices=["v1_legacy", "v2_repaired"])
     p.add_argument("--rebuild-cache", action="store_true")

@@ -28,7 +28,10 @@ class Evaluator:
                 for m, v in e.items():
                     embs[m].append(v.cpu())
                 if model.couple_mod is not None:
-                    a = torch.stack([model.audio_encoder(x.to(device)) for x in audio], 1)
+                    if getattr(model, "audio_n_bands", 1) > 1:
+                        a = torch.stack(model._encode_audio_bands([x.to(device) for x in audio]), 1)
+                    else:
+                        a = torch.stack([model.audio_encoder(x.to(device)) for x in audio], 1)
                     auds.append(a.cpu())
                 labels.append(lab)
                 perms.append(spk_of_slot)
@@ -72,7 +75,10 @@ class Evaluator:
             lg = None
             if m0.couple_mod is not None and self.aud is not None:
                 a = [self.aud[sl, k].to(self.device) for k in range(self.aud.shape[1])]
-                lg = m0.head(e[m0.couple_mod], a)
+                if getattr(m0, "audio_n_bands", 1) > 1:
+                    lg, _ = m0.couple_from_encoded_audio_bands(e[m0.couple_mod], a)
+                else:
+                    lg = m0.head(e[m0.couple_mod], a)
             if m0.spatial_heads:
                 sp = {m: m0.spatial_heads[m](e[m]) for m in m0.modalities if m in e}
                 key = next(iter(sp))

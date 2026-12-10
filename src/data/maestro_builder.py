@@ -23,6 +23,11 @@ from src.preprocessing.audio_preprocessing import (
     N_SPEAKERS,
     extract_trial_attendable_envelopes,
 )
+from src.preprocessing.multiband_audio import (
+    DEFAULT_GAMMATONE_CHANNELS,
+    extract_trial_multiband_envelopes,
+    gammatone_group_metadata,
+)
 from src.preprocessing.eeg_preprocessing import preprocess_and_align_eeg
 from src.preprocessing.montage import preprocess_subset_and_align_eeg, resolve_montage_channels
 from src.preprocessing.windowing import WINDOW_SEC, window_trial_arrays
@@ -166,6 +171,7 @@ def build_eeg_only_dataset(
 
     subj_list = subjects or [f"S{i:02d}" for i in range(1, 17)]
     audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
+    audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
 
     all_eeg: list[np.ndarray] = []
     all_audio: list[list[np.ndarray]] = [[] for _ in range(N_SPEAKERS)]
@@ -326,6 +332,109 @@ def _load_or_compute_subset_trial_64hz(
     return eeg_proc, envs, info
 
 
+def _validate_multiband_audio_npz(
+    z: Any,
+    *,
+    sid: str,
+    tid: str,
+    align_mode: str,
+    audio_feature_type: str,
+    n_audio_bands: int,
+    expected_revision: str = PINNED_REVISION,
+) -> bool:
+    """Return True iff multi-band audio `.npz` matches exact provenance & feature config."""
+    required_keys = (
+        "preproc_version",
+        "audio_feature_type",
+        "n_audio_bands",
+        "gammatone_channels",
+        "subject_id",
+        "trial_id",
+        "align_mode",
+        "timing_fingerprint",
+        "hf_revision",
+    )
+    for k in required_keys:
+        if k not in z:
+            return False
+    return (
+        str(z["preproc_version"].item()) == PREPROC_CACHE_VERSION
+        and str(z["audio_feature_type"].item()) == audio_feature_type
+        and int(z["n_audio_bands"].item()) == int(n_audio_bands)
+        and int(z["gammatone_channels"].item()) == DEFAULT_GAMMATONE_CHANNELS
+        and str(z["subject_id"].item()) == sid
+        and str(z["trial_id"].item()) == tid
+        and str(z["align_mode"].item()) == align_mode
+        and str(z["hf_revision"].item()) == expected_revision
+    )
+
+
+def _load_or_compute_multiband_audio_64hz(
+    sid: str,
+    tid: str,
+    audio_layout: dict[str, Any],
+    audio_manifest: dict[str, dict[str, str]],
+    repo_id: str,
+    cache_dir: Path,
+    audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]],
+    align_mode: str = "legacy",
+    audio_feature_type: str = "gammatone8",
+    n_audio_bands: int = 8,
+    rebuild_cache: bool = False,
+) -> list[np.ndarray]:
+    """Load or compute `(T, n_audio_bands)` audio envelopes in a separate cache directory."""
+    align_tag = "" if align_mode == "legacy" else f"_{align_mode}"
+    mb_dir = cache_dir / f"preprocessed_64hz_mb_{audio_feature_type}{align_tag}"
+    mb_dir.mkdir(parents=True, exist_ok=True)
+    npz_path = mb_dir / f"{sid}_{tid}.npz"
+
+    if npz_path.exists() and not rebuild_cache:
+        z = np.load(npz_path, allow_pickle=False)
+        if _validate_multiband_audio_npz(
+            z,
+            sid=sid,
+            tid=tid,
+            align_mode=align_mode,
+            audio_feature_type=audio_feature_type,
+            n_audio_bands=n_audio_bands,
+        ):
+            return [z[f"aud_{k}"].astype(np.float32) for k in range(N_SPEAKERS)]
+
+    mem_key = (sid, tid, align_mode, audio_feature_type, int(n_audio_bands))
+    tinfo = parse_timing_json(load_timing_json(sid, tid, repo_id=repo_id, cache_dir=cache_dir))
+    if mem_key not in audio_mb_mem:
+        afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cache_dir)
+        audio_mb_mem[mem_key] = extract_trial_multiband_envelopes(
+            afiles,
+            audio_layout,
+            tinfo,
+            align_mode=align_mode,
+            n_channels=DEFAULT_GAMMATONE_CHANNELS,
+            n_groups=int(n_audio_bands),
+        )
+    envs_mb = audio_mb_mem[mem_key]
+
+    save_dict: dict[str, Any] = {
+        f"aud_{k}": envs_mb[k].astype(np.float32) for k in range(N_SPEAKERS)
+    }
+    save_dict.update({
+        "preproc_version": np.array(PREPROC_CACHE_VERSION),
+        "audio_feature_type": np.array(audio_feature_type),
+        "n_audio_bands": np.array(int(n_audio_bands), dtype=np.int64),
+        "gammatone_channels": np.array(DEFAULT_GAMMATONE_CHANNELS, dtype=np.int64),
+        "band_metadata_json": np.array(
+            json.dumps(gammatone_group_metadata(DEFAULT_GAMMATONE_CHANNELS, int(n_audio_bands)))
+        ),
+        "subject_id": np.array(sid),
+        "trial_id": np.array(tid),
+        "align_mode": np.array(align_mode),
+        "timing_fingerprint": np.array(compute_timing_fingerprint(tinfo)),
+        "hf_revision": np.array(PINNED_REVISION),
+    })
+    np.savez_compressed(npz_path, **save_dict)
+    return envs_mb
+
+
 def build_eeg_subset_dataset(
     montage: str | list[str],
     subjects: list[str] | None = None,
@@ -340,10 +449,14 @@ def build_eeg_subset_dataset(
     rebuild_cache: bool = False,
     bad_ch_policy: str = "keep",
     max_bad_channels: int = 3,
+    audio_feature_type: str = "broadband",
+    n_audio_bands: int = 8,
 ) -> dict[str, Any]:
     """Build leakage-free subset EEG dataset; delegates `full_32ch` to `build_eeg_only_dataset`."""
     if bad_ch_policy not in ("keep", "mask_zero", "exclude_trial"):
         raise ValueError(f"Unknown bad_ch_policy '{bad_ch_policy}'")
+    if audio_feature_type not in ("broadband", "gammatone8"):
+        raise ValueError(f"Unknown audio_feature_type '{audio_feature_type}'")
     if montage == "full_32ch":
         return build_eeg_only_dataset(
             subjects=subjects,
@@ -371,6 +484,7 @@ def build_eeg_subset_dataset(
 
     subj_list = subjects or [f"S{i:02d}" for i in range(1, 17)]
     audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
+    audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
 
     all_eeg: list[np.ndarray] = []
     all_audio: list[list[np.ndarray]] = [[] for _ in range(N_SPEAKERS)]
@@ -406,6 +520,21 @@ def build_eeg_subset_dataset(
             if bad_ch_policy == "exclude_trial" and len(detected_bads) >= max_bad_channels:
                 n_excluded_bad_trials += 1
                 continue
+
+            if audio_feature_type != "broadband":
+                envs = _load_or_compute_multiband_audio_64hz(
+                    sid=sid,
+                    tid=tid,
+                    audio_layout=meta["audio_layout"],
+                    audio_manifest=audio_manifest,
+                    repo_id=repo_id,
+                    cache_dir=cdir,
+                    audio_mb_mem=audio_mb_mem,
+                    align_mode=align_mode,
+                    audio_feature_type=audio_feature_type,
+                    n_audio_bands=int(n_audio_bands),
+                    rebuild_cache=rebuild_cache,
+                )
 
             w = window_trial_arrays(
                 eeg_proc, envs, att_spk, window_sec=window_sec, hop_sec=hop_sec
