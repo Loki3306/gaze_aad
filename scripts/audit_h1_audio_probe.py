@@ -1,12 +1,12 @@
 """Forensic re-audit of the Exp H1 multi-band audio-only shortcut probe.
 
-Read-only diagnostic script covering Phases 1-6:
+Read-only diagnostic script covering Phases 1-6 (parallelized for multi-CPU + multi-GPU):
 1. Exact reproduction of the 8-band Gammatone audio-only probe.
 2. GroupKFold grouping, candidate ordering, and label alignment audit.
 3. Mathematical qmatch audit across all windows & bands on the real H1 cache.
 4. shape_features() decomposition (distribution vs modulation subbands) per band & combined.
 5. Statistical robustness (fold-wise, multi-seed content-shuffled GroupKFold,
-   content-cluster bootstrap 95% CI, 500-rep group-preserving permutation test,
+   content-cluster bootstrap 95% CI, 500-rep group-preserving permutation test on GPU,
    and nested group-disjoint inner-CV regularization sweep).
 6. Fair side-by-side Broadband vs Gammatone8 comparison on identical groups & splits.
 """
@@ -15,11 +15,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 from scipy.stats import kurtosis, skew
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
@@ -29,32 +34,107 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.data.maestro_builder import build_eeg_subset_dataset
-from src.preprocessing.audio_preprocessing import make_candidate_bank, shape_features
-from src.preprocessing.multiband_audio import (
-    make_multiband_candidate_bank,
-    quantile_match_multiband_candidates,
+from src.data.audio_loader import load_trial_audio_files
+from src.data.dataset_access import fetch_json_file
+from src.data.hf_streaming import DEFAULT_REPO_ID
+from src.data.maestro_builder import (
+    _load_or_compute_multiband_audio_64hz,
+    _load_or_compute_subset_trial_64hz,
+    build_eeg_subset_dataset,
 )
+from src.data.trial_loader import load_eeg_trial, load_metadata_bundle, load_timing_json
+from src.preprocessing.audio_preprocessing import make_candidate_bank, shape_features
+from src.preprocessing.montage import resolve_montage_channels
+from src.preprocessing.multiband_audio import make_multiband_candidate_bank
 from src.preprocessing.windowing import content_per_window, subject_per_window
 
-FEATURE_NAMES: tuple[str, ...] = (
-    "kurtosis",
-    "skew",
-    "p95_p5",
-    "neg_frac",
-    "mod_0.5_4",
-    "mod_4_8",
-    "mod_8_20",
-    "gini",
-)
 FEATURE_GROUPS: dict[str, tuple[int, ...]] = {
     "dist_only": (0, 1, 2, 3, 7),
     "mod_only": (4, 5, 6),
     "mod_0.5_4_only": (4,),
     "mod_4_8_only": (5,),
     "mod_8_20_only": (6,),
+    "mod_all": (4, 5, 6),
     "all_features": (0, 1, 2, 3, 4, 5, 6, 7),
 }
+
+
+def _download_trial_assets(
+    tid: str,
+    subjects: list[str],
+    audio_manifest: dict[str, dict[str, str]],
+    cdir: Path,
+) -> None:
+    load_trial_audio_files(tid, audio_manifest, repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+    for sid in subjects:
+        load_timing_json(sid, tid, repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+        load_eeg_trial(sid, tid, repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+
+
+def _process_subject_chunk(args_tuple: tuple[str, list[str], str]) -> int:
+    sid, tids, cache_dir_str = args_tuple
+    cdir = Path(cache_dir_str)
+    meta = load_metadata_bundle(repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+    audio_manifest = fetch_json_file("metadata/audio_manifest.json", repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+    selected = resolve_montage_channels("temporal_6ch_fc_cp")
+    eeg_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
+    mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
+    for tid in tids:
+        _load_or_compute_subset_trial_64hz(
+            sid=sid,
+            tid=tid,
+            montage_key="temporal_6ch_fc_cp",
+            montage=selected,
+            ref_mode="good_subset_car",
+            audio_layout=meta["audio_layout"],
+            audio_manifest=audio_manifest,
+            repo_id=DEFAULT_REPO_ID,
+            cache_dir=cdir,
+            audio_env_mem=eeg_mem,
+            align_mode="legacy",
+            cache_version="v2_repaired",
+            bad_ch_policy="keep",
+        )
+        _load_or_compute_multiband_audio_64hz(
+            sid=sid,
+            tid=tid,
+            audio_layout=meta["audio_layout"],
+            audio_manifest=audio_manifest,
+            repo_id=DEFAULT_REPO_ID,
+            cache_dir=cdir,
+            audio_mb_mem=mb_mem,
+            align_mode="legacy",
+            audio_feature_type="gammatone8",
+            n_audio_bands=8,
+        )
+    return len(tids)
+
+
+def _prewarm_cache_parallel(cdir: Path) -> None:
+    """Download HF assets in parallel threads, then build v2_repaired + gammatone8 caches across all CPU cores."""
+    mb_dir = cdir / "preprocessed_64hz_mb_gammatone8"
+    bb_dir = cdir / "preprocessed_64hz_v2_temporal_6ch_fc_cp_good_subset_car"
+    if mb_dir.exists() and len(list(mb_dir.glob("*.npz"))) >= 1600 and bb_dir.exists() and len(list(bb_dir.glob("*.npz"))) >= 1600:
+        print("[prewarm] Both v2_repaired and gammatone8 caches already have >=1600 .npz files; skipping.", flush=True)
+        return
+
+    t0 = time.time()
+    meta = load_metadata_bundle(repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+    audio_manifest = fetch_json_file("metadata/audio_manifest.json", repo_id=DEFAULT_REPO_ID, cache_dir=cdir)
+    trials_df = meta["trials"]
+    tids = [str(x) for x in trials_df[trials_df["kind"] == "main"]["trial_id"].tolist()]
+    subjects = [f"S{i:02d}" for i in range(1, 17)]
+
+    print(f"[prewarm] Downloading assets for {len(tids)} trials x {len(subjects)} subjects (8 threads)...", flush=True)
+    with ThreadPoolExecutor(max_workers=8) as tex:
+        list(tex.map(lambda tid: _download_trial_assets(tid, subjects, audio_manifest, cdir), tids))
+    print(f"[prewarm] Downloads ready in {time.time() - t0:.1f}s. Extracting caches across {os.cpu_count()} CPUs...", flush=True)
+
+    t1 = time.time()
+    tasks = [(sid, tids, str(cdir)) for sid in subjects]
+    with ProcessPoolExecutor(max_workers=min(len(subjects), os.cpu_count() or 4)) as pex:
+        list(pex.map(_process_subject_chunk, tasks))
+    print(f"[prewarm] Parallel cache extraction finished in {time.time() - t1:.1f}s.", flush=True)
 
 
 def _run_probe_matrix(
@@ -112,10 +192,8 @@ def _cluster_bootstrap_ci(
     n_g = len(uniq)
     grp_means = np.array([correct[groups == u].mean() for u in uniq], dtype=np.float64)
     rng = np.random.default_rng(seed)
-    boots = np.empty(n_boot, dtype=np.float64)
-    for b in range(n_boot):
-        pick = rng.integers(0, n_g, size=n_g)
-        boots[b] = grp_means[pick].mean()
+    picks = rng.integers(0, n_g, size=(n_boot, n_g))
+    boots = grp_means[picks].mean(axis=1)
     return {
         "mean": float(correct.mean()),
         "ci_low": float(np.percentile(boots, 2.5)),
@@ -123,6 +201,41 @@ def _cluster_bootstrap_ci(
         "n_groups": int(n_g),
         "n_boot": int(n_boot),
     }
+
+
+def _gpu_batched_logreg_shard(
+    X_tr_np: np.ndarray,
+    X_te_np: np.ndarray,
+    Y_tr_np: np.ndarray,
+    C: float,
+    device_str: str,
+    steps: int = 160,
+) -> np.ndarray:
+    """Fit P binary L2-regularized logistic regressions simultaneously on one GPU/CPU."""
+    device = torch.device(device_str)
+    X_tr = torch.from_numpy(X_tr_np).to(device=device, dtype=torch.float32)
+    X_te = torch.from_numpy(X_te_np).to(device=device, dtype=torch.float32)
+    Y_tr = torch.from_numpy(Y_tr_np).to(device=device, dtype=torch.float32)  # (N_tr, P)
+    n_feat = X_tr.shape[1]
+    n_perm = Y_tr.shape[1]
+
+    W = torch.zeros((n_feat, n_perm), device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.zeros((1, n_perm), device=device, dtype=torch.float32, requires_grad=True)
+    opt = torch.optim.Adam([W, b], lr=0.15)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+    l2_coef = 0.5 / float(C)
+
+    for _ in range(steps):
+        opt.zero_grad(set_to_none=True)
+        logits = X_tr @ W + b
+        loss = F.binary_cross_entropy_with_logits(logits, Y_tr, reduction="sum") + l2_coef * (W * W).sum()
+        loss.backward()
+        opt.step()
+        sched.step()
+
+    with torch.no_grad():
+        probs = torch.sigmoid(X_te @ W + b).cpu().numpy()
+    return probs
 
 
 def _permutation_test_grouped(
@@ -137,43 +250,45 @@ def _permutation_test_grouped(
     n_perm: int = 500,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Permute attended speaker labels at the content-group level using fixed OOF candidate scores."""
+    """Group-preserving permutation test parallelized across available GPUs (or CPU fallback)."""
     N = len(labels)
-    # Precompute OOF probabilities once? No — permuting labels changes y during LogisticRegression fit!
-    # For 500 permutations fast enough? Let's check: 1 fit on (32000, 64) takes ~0.1s -> 500 * 5 * 0.1s = 250s.
-    # Instead, use warm/fast L-BFGS or subsampled/exact GroupKFold: 500 reps with max_iter=300 on float32/64.
-    # Actually let's time 5 perms; for 500 reps, precomputing SVD or Ridge/LogisticRegression(tol=1e-3, max_iter=300) is ~30s!
     rng = np.random.default_rng(seed)
     uniq = np.unique(groups)
     grp_to_idx = [np.where(groups == u)[0] for u in uniq]
-    # Canonical label per content group
     grp_labels = np.array([int(labels[idx[0]]) for idx in grp_to_idx], dtype=np.int64)
 
-    g = np.repeat(groups, K)
-    splits = list(GroupKFold(n_splits=n_splits).split(X, np.zeros(N * K), groups=g))
-    # Pre-scale each fold once (X does not change across permutations!)
-    scaled_splits = []
-    for tr, te in splits:
-        sc = StandardScaler().fit(X[tr])
-        te_win = np.unique(te // K)
-        scaled_splits.append((tr, te, sc.transform(X[tr]), sc.transform(X[te]), te_win))
-
-    null_accs = np.empty(n_perm, dtype=np.float64)
+    lbl_perms = np.empty((n_perm, N), dtype=np.int64)
+    Y_perms = np.zeros((N * K, n_perm), dtype=np.float32)
+    win_offsets = np.arange(N) * K
     for p in range(n_perm):
         perm_grp_lbl = rng.permutation(grp_labels)
-        lbl_p = np.empty(N, dtype=np.int64)
         for idx, gl in zip(grp_to_idx, perm_grp_lbl):
-            lbl_p[idx] = gl
-        y_p = np.zeros(N * K, dtype=np.int64)
-        y_p[np.arange(N) * K + lbl_p] = 1
-        oof = np.zeros(N * K, dtype=np.float64)
-        for tr, te, X_tr, X_te, _ in scaled_splits:
-            clf = LogisticRegression(C=float(C), max_iter=300, tol=1e-3, random_state=seed)
-            clf.fit(X_tr, y_p[tr])
-            oof[te] = clf.predict_proba(X_te)[:, 1]
-        preds = oof.reshape(N, K).argmax(1)
-        null_accs[p] = float((preds == lbl_p).mean())
+            lbl_perms[p, idx] = gl
+        Y_perms[win_offsets + lbl_perms[p], p] = 1.0
 
+    n_gpus = torch.cuda.device_count()
+    devices = [f"cuda:{i}" for i in range(n_gpus)] if n_gpus > 0 else ["cpu"]
+    shards = np.array_split(np.arange(n_perm), len(devices))
+
+    g = np.repeat(groups, K)
+    oof_probs = np.zeros((N * K, n_perm), dtype=np.float32)
+    for tr, te in GroupKFold(n_splits=n_splits).split(X, np.zeros(N * K), groups=g):
+        sc = StandardScaler().fit(X[tr])
+        X_tr = sc.transform(X[tr]).astype(np.float32)
+        X_te = sc.transform(X[te]).astype(np.float32)
+        if len(devices) > 1:
+            with ThreadPoolExecutor(max_workers=len(devices)) as ex:
+                futs = [
+                    ex.submit(_gpu_batched_logreg_shard, X_tr, X_te, Y_perms[tr][:, sh], C, dev)
+                    for sh, dev in zip(shards, devices)
+                ]
+                for sh, fut in zip(shards, futs):
+                    oof_probs[te][:, sh] = fut.result()
+        else:
+            oof_probs[te] = _gpu_batched_logreg_shard(X_tr, X_te, Y_perms[tr], C, devices[0])
+
+    preds = oof_probs.reshape(N, K, n_perm).argmax(axis=1)  # (N, n_perm)
+    null_accs = (preds == lbl_perms.T).mean(axis=0)
     p_val = float((np.sum(null_accs >= observed_acc) + 1) / (n_perm + 1))
     return {
         "observed_acc": float(observed_acc),
@@ -183,6 +298,7 @@ def _permutation_test_grouped(
         "null_max": float(null_accs.max()),
         "p_value": p_val,
         "n_perm": int(n_perm),
+        "devices_used": devices,
     }
 
 
@@ -216,7 +332,7 @@ def _audit_qmatch(A_raw: np.ndarray, A_qm: np.ndarray) -> dict[str, Any]:
         mu = qm.mean(axis=2)
         sd = qm.std(axis=2)
         rms = np.sqrt(np.mean(qm ** 2, axis=2))
-        qs = np.percentile(qm, [10, 50, 90], axis=2)  # (3, N, K)
+        qs = np.percentile(qm, [10, 50, 90], axis=2)
         ku = kurtosis(qm, axis=2)
         sk = skew(qm, axis=2)
         a_abs = np.sort(np.abs(qm), axis=2)
@@ -230,7 +346,6 @@ def _audit_qmatch(A_raw: np.ndarray, A_qm: np.ndarray) -> dict[str, Any]:
         max_skew_diff = max(max_skew_diff, float((sk.max(1) - sk.min(1)).max()))
         max_gini_diff = max(max_gini_diff, float((gini.max(1) - gini.min(1)).max()))
 
-        # Sample 200 windows for 10-bin histogram L1 distance
         edges = np.linspace(-4.0, 4.0, 11)
         for i in range(0, N, max(1, N // 200)):
             h0, _ = np.histogram(qm[i, 0], bins=edges, density=True)
@@ -256,15 +371,20 @@ def _audit_qmatch(A_raw: np.ndarray, A_qm: np.ndarray) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
+    t_start = time.time()
     p = argparse.ArgumentParser(description="Forensic audit of Exp H1 audio-only probe")
     p.add_argument("--cache-dir", required=True)
     p.add_argument("--out-json", default=None)
     p.add_argument("--n-perm", type=int, default=500)
     p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--skip-prewarm", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
 
     cdir = Path(args.cache_dir)
+    if not args.skip_prewarm:
+        _prewarm_cache_parallel(cdir)
+
     data_mb = build_eeg_subset_dataset(
         montage="temporal_6ch_fc_cp",
         ref_mode="good_subset_car",
@@ -285,12 +405,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     labels = bank_qm["pos"]
     N, K, T, M = A_qm.shape
 
-    # Phase 1 & 2: Exact reproduction + grouping audit
-    band_feats = [shape_features(A_qm[:, :, :, m].reshape(N * K, T)) for m in range(M)]
+    # Parallel shape_features across the 8 bands
+    with ThreadPoolExecutor(max_workers=min(M, os.cpu_count() or 4)) as ex:
+        band_feats = list(ex.map(lambda m: shape_features(A_qm[:, :, :, m].reshape(N * K, T)), range(M)))
     X_all = np.concatenate(band_feats, axis=1)
-    repro = _run_probe_matrix(X_all, labels, win_content, K=K, n_splits=5, C=1.0, seed=args.seed)
 
-    # Check if np.arange(N)//5 matches actual (subject, trial_id) or content_tid
+    repro = _run_probe_matrix(X_all, labels, win_content, K=K, n_splits=5, C=1.0, seed=args.seed)
     _, trial_counts = np.unique(data_mb["trial_ids"], return_counts=True)
     _, content_counts = np.unique(win_content, return_counts=True)
     grouping_audit = {
@@ -307,50 +427,72 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "max_content_group_overlap": int(repro["max_group_overlap"]),
     }
 
-    # Phase 3: Mathematical qmatch audit
     qmatch_audit = _audit_qmatch(bank_raw["A"], A_qm)
 
-    # Phase 4: Feature & band decomposition
-    ablation_combined: dict[str, dict[str, Any]] = {}
-    for gname, f_idx in FEATURE_GROUPS.items():
-        cols = [bf[:, list(f_idx)] for bf in band_feats]
-        Xg = np.concatenate(cols, axis=1)
-        r = _run_probe_matrix(Xg, labels, win_content, K=K, n_splits=5, C=1.0, seed=args.seed)
-        ablation_combined[gname] = {"accuracy": r["accuracy"], "fold_std": r["fold_std"], "fold_accs": r["fold_accs"]}
+    # Parallelize ablations & C-sweep across CPU threads
+    n_workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+        comb_futs = {
+            gname: ex.submit(
+                _run_probe_matrix,
+                np.concatenate([bf[:, list(f_idx)] for bf in band_feats], axis=1),
+                labels,
+                win_content,
+                K=K,
+                n_splits=5,
+                C=1.0,
+                seed=args.seed,
+            )
+            for gname, f_idx in FEATURE_GROUPS.items()
+        }
+        band_futs = {
+            (m, gname): ex.submit(
+                _run_probe_matrix,
+                band_feats[m][:, list(f_idx)],
+                labels,
+                win_content,
+                K=K,
+                n_splits=5,
+                C=1.0,
+                seed=args.seed,
+            )
+            for m in range(M)
+            for gname, f_idx in FEATURE_GROUPS.items()
+        }
+        c_grid = [0.0001, 0.001, 0.01, 0.1, 1.0, 10.0]
+        reg_futs = {
+            str(c): ex.submit(_run_probe_matrix, X_all, labels, win_content, K=K, n_splits=5, C=c, seed=args.seed)
+            for c in c_grid
+        }
 
-    ablation_per_band: dict[str, dict[str, float]] = {}
-    for m in range(M):
-        ablation_per_band[f"band_{m}"] = {}
-        for gname, f_idx in FEATURE_GROUPS.items():
-            Xm = band_feats[m][:, list(f_idx)]
-            r = _run_probe_matrix(Xm, labels, win_content, K=K, n_splits=5, C=1.0, seed=args.seed)
-            ablation_per_band[f"band_{m}"][gname] = r["accuracy"]
+        ablation_combined = {
+            gname: {
+                "accuracy": f.result()["accuracy"],
+                "fold_std": f.result()["fold_std"],
+                "fold_accs": f.result()["fold_accs"],
+            }
+            for gname, f in comb_futs.items()
+        }
+        ablation_per_band = {
+            f"band_{m}": {gname: band_futs[(m, gname)].result()["accuracy"] for gname in FEATURE_GROUPS}
+            for m in range(M)
+        }
+        reg_outer_accs = {c_str: f.result()["accuracy"] for c_str, f in reg_futs.items()}
 
-    # Phase 5: Statistical robustness & nested-CV regularization sweep
     boot_mb = _cluster_bootstrap_ci(repro["correct_vec"], win_content, n_boot=args.n_boot, seed=args.seed)
     perm_mb = _permutation_test_grouped(
         X_all, labels, win_content, repro["accuracy"],
         K=K, n_splits=5, C=1.0, n_perm=args.n_perm, seed=args.seed,
     )
 
-    # Multi-seed content-order shuffling for 5 distinct GroupKFold partitions
     uniq_c = np.unique(win_content)
     seed_accs: list[float] = []
     for s in [42, 43, 44, 45, 46]:
-        rng_s = np.random.default_rng(s)
-        shuf_c = rng_s.permutation(uniq_c)
+        shuf_c = np.random.default_rng(s).permutation(uniq_c)
         c_to_int = {c: i for i, c in enumerate(shuf_c)}
         g_s = np.array([c_to_int[c] for c in win_content], dtype=np.int64)
-        rs = _run_probe_matrix(X_all, labels, g_s, K=K, n_splits=5, C=1.0, seed=s)
-        seed_accs.append(rs["accuracy"])
+        seed_accs.append(_run_probe_matrix(X_all, labels, g_s, K=K, n_splits=5, C=1.0, seed=s)["accuracy"])
 
-    # Nested group-disjoint regularization sweep
-    c_grid = [0.0001, 0.001, 0.01, 0.1, 1.0, 10.0]
-    reg_outer_accs = {
-        str(c): _run_probe_matrix(X_all, labels, win_content, K=K, n_splits=5, C=c, seed=args.seed)["accuracy"]
-        for c in c_grid
-    }
-    # Nested inner-CV selection
     y_all = np.zeros(N * K, dtype=np.int64)
     y_all[np.arange(N) * K + labels] = 1
     g_rep = np.repeat(win_content, K)
@@ -371,48 +513,44 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         selected_cs.append(best_c)
         sc = StandardScaler().fit(X_all[tr])
         clf = LogisticRegression(C=best_c, max_iter=2000, random_state=args.seed).fit(sc.transform(X_all[tr]), y_all[tr])
-        oof_te = clf.predict_proba(sc.transform(X_all[te]))[:, 1].reshape(len(te_win), K)
-        nested_preds[te_win] = oof_te.argmax(1)
+        nested_preds[te_win] = clf.predict_proba(sc.transform(X_all[te]))[:, 1].reshape(len(te_win), K).argmax(1)
     nested_acc = float((nested_preds == labels).mean())
 
-    # Phase 6: Fair Broadband vs Gammatone8 comparison
     bb_res: dict[str, Any] | None = None
     bb_dir = cdir / "preprocessed_64hz_v2_temporal_6ch_fc_cp_good_subset_car"
     if bb_dir.exists():
-        # Check if aud_0 exists in v2_repaired npz
         first_npz = next(bb_dir.glob("*.npz"), None)
-        if first_npz is not None:
-            z0 = np.load(first_npz, allow_pickle=False)
-            if "aud_0" in z0:
-                data_bb = build_eeg_subset_dataset(
-                    montage="temporal_6ch_fc_cp",
-                    ref_mode="good_subset_car",
-                    window_sec=10.0,
-                    hop_sec=5.0,
-                    cache_dir=cdir,
-                    align_mode="legacy",
-                    cache_version="v2_repaired",
-                    bad_ch_policy="keep",
-                    audio_feature_type="broadband",
-                )
-                bank_bb = make_candidate_bank(data_bb, construction="qmatch", window_sec=10.0, hop_sec=5.0, seed=args.seed)
-                X_bb = shape_features(bank_bb["A"].reshape(N * K, T))
-                r_bb = _run_probe_matrix(X_bb, bank_bb["pos"], content_per_window(data_bb), K=K, n_splits=5, C=1.0, seed=args.seed)
-                boot_bb = _cluster_bootstrap_ci(r_bb["correct_vec"], content_per_window(data_bb), n_boot=args.n_boot, seed=args.seed)
-                perm_bb = _permutation_test_grouped(
-                    X_bb, bank_bb["pos"], content_per_window(data_bb), r_bb["accuracy"],
-                    K=K, n_splits=5, C=1.0, n_perm=args.n_perm, seed=args.seed,
-                )
-                bb_res = {
-                    "accuracy": r_bb["accuracy"],
-                    "fold_mean": r_bb["fold_mean"],
-                    "fold_std": r_bb["fold_std"],
-                    "fold_accs": r_bb["fold_accs"],
-                    "bootstrap_ci": boot_bb,
-                    "permutation_test": perm_bb,
-                }
+        if first_npz is not None and "aud_0" in np.load(first_npz, allow_pickle=False):
+            data_bb = build_eeg_subset_dataset(
+                montage="temporal_6ch_fc_cp",
+                ref_mode="good_subset_car",
+                window_sec=10.0,
+                hop_sec=5.0,
+                cache_dir=cdir,
+                align_mode="legacy",
+                cache_version="v2_repaired",
+                bad_ch_policy="keep",
+                audio_feature_type="broadband",
+            )
+            bank_bb = make_candidate_bank(data_bb, construction="qmatch", window_sec=10.0, hop_sec=5.0, seed=args.seed)
+            X_bb = shape_features(bank_bb["A"].reshape(N * K, T))
+            r_bb = _run_probe_matrix(X_bb, bank_bb["pos"], content_per_window(data_bb), K=K, n_splits=5, C=1.0, seed=args.seed)
+            boot_bb = _cluster_bootstrap_ci(r_bb["correct_vec"], content_per_window(data_bb), n_boot=args.n_boot, seed=args.seed)
+            perm_bb = _permutation_test_grouped(
+                X_bb, bank_bb["pos"], content_per_window(data_bb), r_bb["accuracy"],
+                K=K, n_splits=5, C=1.0, n_perm=args.n_perm, seed=args.seed,
+            )
+            bb_res = {
+                "accuracy": r_bb["accuracy"],
+                "fold_mean": r_bb["fold_mean"],
+                "fold_std": r_bb["fold_std"],
+                "fold_accs": r_bb["fold_accs"],
+                "bootstrap_ci": boot_bb,
+                "permutation_test": perm_bb,
+            }
 
     report = {
+        "runtime_sec": round(time.time() - t_start, 2),
         "phase1_reproduction": {
             "accuracy": repro["accuracy"],
             "fold_accs": repro["fold_accs"],
