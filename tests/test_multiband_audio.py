@@ -11,6 +11,7 @@ import torch
 
 from src.data.maestro_builder import _validate_multiband_audio_npz
 from src.models.ref_c_aad import RefCAADModel
+from src.preprocessing.windowing import window_trial_arrays
 from src.preprocessing.multiband_audio import (
     audio_only_probe_multiband,
     extract_gammatone_subband_envelopes,
@@ -274,3 +275,17 @@ def test_cli_multiband_1fold_smoke(tmp_path: Path) -> None:
     assert res["metadata"]["audio_only_probe"]["accuracy"] <= 0.28
     assert res["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
     assert res["fold_metrics"][0]["band_weights_json"] != ""
+
+
+def test_window_trial_arrays_pads_short_multiband_trial() -> None:
+    rng = np.random.default_rng(99)
+    eeg = rng.normal(0.0, 1.0, size=(1915, 6)).astype(np.float32)
+    envs = [rng.normal(0.0, 1.0, size=(1915, 8)).astype(np.float32) for _ in range(4)]
+    w = window_trial_arrays(eeg, envs, attended_speaker=2, window_sec=10.0, hop_sec=5.0)
+    assert w is not None
+    assert w["n_windows"] == 5
+    assert w["effective_len"] == 1920
+    assert w["eeg"].shape == (5, 640, 6)
+    for k in range(4):
+        assert w["audio"][k].shape == (5, 640, 8)
+        assert np.all(w["audio"][k][4, -5:, :] == 0.0)
