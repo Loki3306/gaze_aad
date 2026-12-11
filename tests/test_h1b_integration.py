@@ -115,3 +115,107 @@ def test_h1b_cli_1fold_smoke_probe_and_model_share_bank(tmp_path: Path) -> None:
     assert res["metadata"]["audio_only_probe"]["construction"] == "qmatch_modeq4_8_mb8"
     assert res["metadata"]["audio_only_probe"]["accuracy"] <= 0.28
     assert res["fold_metrics"][0]["zero_couple_max_abs"] <= 1e-6
+
+
+def test_h1b_cache_alias_reuses_gammatone8_cache_and_skips_reextraction(tmp_path: Path) -> None:
+    import pandas as pd
+    import src.data.maestro_builder as mb
+    from src.data.hf_streaming import PINNED_REVISION
+
+    cdir = tmp_path
+    eeg_dir = cdir / "preprocessed_64hz_v2_temporal_6ch_fc_cp_good_subset_car"
+    gt_dir = cdir / "preprocessed_64hz_mb_gammatone8"
+    eeg_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+
+    T = 1920
+    rng = np.random.default_rng(5)
+    eeg = rng.normal(size=(T, 6)).astype(np.float32)
+    aud_bb = [rng.normal(size=(T, 1)).astype(np.float32) for _ in range(4)]
+    aud_mb = [rng.normal(size=(T, 8)).astype(np.float32) for _ in range(4)]
+
+    np.savez_compressed(
+        eeg_dir / "S01_eval_001.npz",
+        eeg=eeg,
+        **{f"aud_{k}": aud_bb[k] for k in range(4)},
+        preproc_version=np.array("v2"),
+        subject_id=np.array("S01"),
+        trial_id=np.array("eval_001"),
+        montage=np.array("temporal_6ch_fc_cp"),
+        ref_mode=np.array("good_subset_car"),
+        align_mode=np.array("legacy"),
+        bad_ch_policy=np.array("keep"),
+        timing_fingerprint=np.array("fp1"),
+        hf_revision=np.array(PINNED_REVISION),
+        detected_bads_json=np.array("[]"),
+        bad_mask=np.zeros(6, dtype=np.int64),
+    )
+    np.savez_compressed(
+        gt_dir / "S01_eval_001.npz",
+        **{f"aud_{k}": aud_mb[k] for k in range(4)},
+        preproc_version=np.array("v2"),
+        audio_feature_type=np.array("gammatone8"),
+        n_audio_bands=np.array(8, dtype=np.int64),
+        gammatone_channels=np.array(28, dtype=np.int64),
+        subject_id=np.array("S01"),
+        trial_id=np.array("eval_001"),
+        align_mode=np.array("legacy"),
+        timing_fingerprint=np.array("fp1"),
+        hf_revision=np.array(PINNED_REVISION),
+    )
+
+    fake_meta = {
+        "trials": pd.DataFrame([{"trial_id": "eval_001", "kind": "main", "attended_speaker": 1}]),
+        "audio_layout": {"speakers": [{"speaker": k, "attendable": True} for k in range(1, 5)]},
+    }
+    with (
+        patch.object(mb, "load_metadata_bundle", return_value=fake_meta),
+        patch.object(mb, "fetch_json_file", return_value={}),
+        patch.object(mb, "extract_trial_multiband_envelopes", side_effect=AssertionError("should not extract")) as m_ext,
+    ):
+        d_alias = mb.build_eeg_subset_dataset(
+            montage="temporal_6ch_fc_cp",
+            subjects=["S01"],
+            trial_ids=["eval_001"],
+            window_sec=10.0,
+            hop_sec=5.0,
+            cache_dir=cdir,
+            ref_mode="good_subset_car",
+            align_mode="legacy",
+            cache_version="v2_repaired",
+            bad_ch_policy="keep",
+            audio_feature_type="gammatone8_modeq4_8_qmatch",
+            n_audio_bands=8,
+        )
+        d_gt = mb.build_eeg_subset_dataset(
+            montage="temporal_6ch_fc_cp",
+            subjects=["S01"],
+            trial_ids=["eval_001"],
+            window_sec=10.0,
+            hop_sec=5.0,
+            cache_dir=cdir,
+            ref_mode="good_subset_car",
+            align_mode="legacy",
+            cache_version="v2_repaired",
+            bad_ch_policy="keep",
+            audio_feature_type="gammatone8",
+            n_audio_bands=8,
+        )
+        d_bb = mb.build_eeg_subset_dataset(
+            montage="temporal_6ch_fc_cp",
+            subjects=["S01"],
+            trial_ids=["eval_001"],
+            window_sec=10.0,
+            hop_sec=5.0,
+            cache_dir=cdir,
+            ref_mode="good_subset_car",
+            align_mode="legacy",
+            cache_version="v2_repaired",
+            bad_ch_policy="keep",
+            audio_feature_type="broadband",
+        )
+        assert m_ext.call_count == 0
+    assert not (cdir / "preprocessed_64hz_mb_gammatone8_modeq4_8_qmatch").exists()
+    for k in range(4):
+        assert np.array_equal(d_alias["audio"][k], d_gt["audio"][k])
+        assert d_bb["audio"][k].shape == (5, 640, 1)

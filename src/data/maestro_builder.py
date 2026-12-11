@@ -540,8 +540,8 @@ def build_eeg_subset_dataset(
     cache_suffix = (montage_key if ref_mode == "subset_car" else f"{montage_key}_{ref_mode}") + align_tag + bpol_tag
     proc_dir = cdir / f"{'preprocessed_64hz_v2_' if is_v2 else 'preprocessed_64hz_'}{cache_suffix}"
     mb_dir = (
-        cdir / f"preprocessed_64hz_mb_{audio_feature_type}{align_tag}"
-        if audio_feature_type != "broadband"
+        cdir / f"preprocessed_64hz_mb_{cache_audio_type}{align_tag}"
+        if cache_audio_type != "broadband"
         else None
     )
     tids_list = [str(t) for t in trials_df["trial_id"].tolist()]
