@@ -41,6 +41,7 @@ from src.evaluation.temporal_artifact_analysis import (
     snapshot_model_parameters,
     verify_intervention_invariance,
 )
+from src.evaluation.information_screen import compute_prob_metrics
 from src.evaluation.temporal_position_analysis import (
     build_temporal_position_analysis,
     format_temporal_position_markdown,
@@ -749,6 +750,135 @@ def _run_and_save_position_analysis(
         encoding="utf-8",
     )
     return pos_tables
+
+
+@torch.no_grad()
+def _collect_split_logits(
+    model: RefCAADModel,
+    split_gpu: Any,
+    *,
+    win_subjects: np.ndarray,
+    win_content: np.ndarray,
+    trial_ids_all: np.ndarray,
+    split_name: str,
+) -> dict[str, np.ndarray]:
+    model.eval()
+    fused_list, couple_list = [], []
+    for eeg, _, _, _, audio, _, spk_of_slot, _, _ in split_gpu.iter_eval_batches(256):
+        out = model(eeg=eeg, audio=audio, spk_of_slot=spk_of_slot)
+        fused_list.append(out["logits"].detach().cpu().numpy().astype(np.float32))
+        couple_list.append(out["couple_logits"].detach().cpu().numpy().astype(np.float32))
+    gidx = np.asarray(split_gpu.gidx, dtype=np.int64)
+    return {
+        "logits": np.concatenate(fused_list, axis=0),
+        "couple_logits": np.concatenate(couple_list, axis=0),
+        "true_slot": split_gpu.eval_labels.detach().cpu().numpy().astype(np.int64),
+        "spk_of_slot": split_gpu.eval_perm.detach().cpu().numpy().astype(np.int64),
+        "subject": np.asarray(win_subjects[gidx], dtype=np.int64),
+        "content_tid": np.asarray(win_content[gidx], dtype=str),
+        "trial_id": np.asarray(trial_ids_all[gidx], dtype=np.int64),
+        "window_index": gidx,
+        "split": np.full(len(gidx), split_name),
+    }
+
+
+@torch.no_grad()
+def run_ref_c_logit_export(args: argparse.Namespace) -> dict[str, Any]:
+    """Export calibration + outer_test logits and probabilistic metrics from frozen checkpoints."""
+    if not args.ckpt_dir:
+        raise ValueError("--ckpt-dir is required when --export-logits-only is set")
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    cdir = get_default_cache_dir(args.cache_dir)
+    h16 = _load_h16()
+    selected_channels = resolve_montage_channels(args.montage)
+
+    data, bank, probe = _load_ref_c_dataset_and_bank(args, cdir, seed=args.seed)
+    win_content = content_per_window(data)
+    win_subjects = subject_per_window(data)
+    folds = load_within_splits(cache_dir=cdir)
+    if args.folds is not None:
+        fset = set(args.folds)
+        folds = [f for f in folds if int(f["fold"]) in fset]
+
+    out_root = Path(args.out_dir) if args.out_dir else (Path(args.ckpt_dir) / "exported_logits")
+    out_root.mkdir(parents=True, exist_ok=True)
+    prefix = str(args.export_prefix or "h1b")
+
+    fold_summaries: list[dict[str, Any]] = []
+    pooled_outer_logits, pooled_outer_y = [], []
+    pooled_cal_logits, pooled_cal_y = [], []
+    for f_info in folds:
+        f_num = int(f_info["fold"])
+        ckpt = Path(args.ckpt_dir) / f"fold_{f_num:02d}.pt"
+        if not ckpt.exists():
+            raise FileNotFoundError(f"Missing Ref-C checkpoint: {ckpt}")
+        tr_idx, te_idx = get_official_split_windows(data, f_info)
+        inner_tr, inner_vl = carve_inner_val_content(data, tr_idx, val_frac=0.2, seed=args.seed + f_num)
+        vl_gpu = h16.MultiViewGPUSplitTensors(data, bank, inner_vl, device, train=False)
+        te_gpu = h16.MultiViewGPUSplitTensors(data, bank, te_idx, device, train=False)
+
+        model = _build_ref_c_model(args, len(selected_channels), device)
+        model.load_state_dict(torch.load(ckpt, map_location=device), strict=True)
+        model.eval()
+
+        cal_d = _collect_split_logits(
+            model, vl_gpu, win_subjects=win_subjects, win_content=win_content,
+            trial_ids_all=data["trial_ids"], split_name="calibration",
+        )
+        te_d = _collect_split_logits(
+            model, te_gpu, win_subjects=win_subjects, win_content=win_content,
+            trial_ids_all=data["trial_ids"], split_name="outer_test",
+        )
+        merged = {k: np.concatenate([cal_d[k], te_d[k]], axis=0) for k in cal_d}
+        npz_path = out_root / f"{prefix}_fold_{f_num:02d}_logits.npz"
+        np.savez_compressed(npz_path, **merged)
+
+        audit = _run_anti_cheating_audit(
+            model, te_gpu, trial_ids_te=data["trial_ids"][te_idx], subjects_te=win_subjects[te_idx], seed=args.seed + f_num
+        )
+        assert audit["zero_eeg"]["couple_max_abs_logit"] <= 1e-6
+
+        cal_m = compute_prob_metrics(cal_d["logits"], cal_d["true_slot"])
+        te_m = compute_prob_metrics(te_d["logits"], te_d["true_slot"])
+        pooled_cal_logits.append(cal_d["logits"])
+        pooled_cal_y.append(cal_d["true_slot"])
+        pooled_outer_logits.append(te_d["logits"])
+        pooled_outer_y.append(te_d["true_slot"])
+
+        fold_summaries.append({
+            "fold": f_num,
+            "npz_path": str(npz_path),
+            "calibration": cal_m,
+            "outer_test": te_m,
+            "negative_controls": {
+                "zero_eeg": audit["zero_eeg"]["fused_acc"],
+                "shuffled_eeg": audit["shuffled_eeg"]["fused_acc"],
+                "ssdt": audit["same_subj_diff_trial"]["fused_acc"],
+                "tshift": audit["time_shift"]["fused_acc"],
+                "mismatched_audio": audit["mismatched_audio"]["fused_acc"],
+                "zero_brain_emb": audit["zero_brain_emb"]["fused_acc"],
+            },
+        })
+        logger.info(
+            "Exported %s | cal_acc=%.4f cal_ce=%.4f | te_acc=%.4f te_ce=%.4f brier=%.4f",
+            npz_path.name, cal_m["accuracy"], cal_m["ce_bits"], te_m["accuracy"], te_m["ce_bits"], te_m["brier_score"],
+        )
+
+    pooled_cal = compute_prob_metrics(np.concatenate(pooled_cal_logits, 0), np.concatenate(pooled_cal_y, 0))
+    pooled_outer = compute_prob_metrics(np.concatenate(pooled_outer_logits, 0), np.concatenate(pooled_outer_y, 0))
+    summary = {
+        "export_prefix": prefix,
+        "ckpt_dir": str(args.ckpt_dir),
+        "out_dir": str(out_root),
+        "audio_feature_type": args.audio_feature_type,
+        "audio_only_probe": probe,
+        "pooled_calibration": pooled_cal,
+        "pooled_outer_test": pooled_outer,
+        "folds": fold_summaries,
+    }
+    (out_root / f"{prefix}_logit_export_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
 @torch.no_grad()
@@ -1631,6 +1761,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lag-sweep-only", action="store_true")
     p.add_argument("--error-audit-only", action="store_true")
     p.add_argument("--position-analysis-only", action="store_true")
+    p.add_argument("--export-logits-only", action="store_true")
+    p.add_argument("--export-prefix", default="h1b")
     p.add_argument("--ckpt-dir", default=None)
     p.add_argument("--use-e7", action="store_true")
     p.add_argument("--use-bilateral", action="store_true")
@@ -1679,6 +1811,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         return run_oof_teacher_generation(args)
     if args.lag_sweep_only:
         return run_ref_c_lag_diagnostic(args)
+    if args.export_logits_only:
+        return run_ref_c_logit_export(args)
     if args.error_audit_only or args.position_analysis_only:
         if not args.ckpt_dir:
             flag = "--position-analysis-only" if args.position_analysis_only else "--error-audit-only"
