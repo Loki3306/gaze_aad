@@ -502,8 +502,9 @@ def build_eeg_subset_dataset(
     """Build leakage-free subset EEG dataset; delegates `full_32ch` to `build_eeg_only_dataset`."""
     if bad_ch_policy not in ("keep", "mask_zero", "exclude_trial"):
         raise ValueError(f"Unknown bad_ch_policy '{bad_ch_policy}'")
-    if audio_feature_type not in ("broadband", "gammatone8"):
+    if audio_feature_type not in ("broadband", "gammatone8", "gammatone8_modeq4_8_qmatch"):
         raise ValueError(f"Unknown audio_feature_type '{audio_feature_type}'")
+    cache_audio_type = "gammatone8" if audio_feature_type == "gammatone8_modeq4_8_qmatch" else audio_feature_type
     if montage == "full_32ch":
         return build_eeg_only_dataset(
             subjects=subjects,
@@ -591,7 +592,7 @@ def build_eeg_subset_dataset(
                 n_excluded_bad_trials += 1
                 continue
 
-            if audio_feature_type != "broadband":
+            if cache_audio_type != "broadband":
                 envs = _load_or_compute_multiband_audio_64hz(
                     sid=sid,
                     tid=tid,
@@ -601,7 +602,7 @@ def build_eeg_subset_dataset(
                     cache_dir=cdir,
                     audio_mb_mem=audio_mb_mem,
                     align_mode=align_mode,
-                    audio_feature_type=audio_feature_type,
+                    audio_feature_type=cache_audio_type,
                     n_audio_bands=int(n_audio_bands),
                     rebuild_cache=rebuild_cache,
                 )

@@ -496,7 +496,11 @@ def _load_ref_c_dataset_and_bank(
     if args.audio_feature_type != "broadband":
         if args.use_onset:
             raise ValueError("Cannot combine --use-onset with non-broadband --audio-feature-type")
-        bank = make_multiband_candidate_bank(data, construction="qmatch")
+        bank = make_multiband_candidate_bank(
+            data,
+            construction="qmatch",
+            equalize_mod_4_8=(args.audio_feature_type == "gammatone8_modeq4_8_qmatch"),
+        )
         probe = audio_only_probe_multiband(bank, win_content, seed=seed)
         if not probe.get("passed_shortcut_gate", probe["accuracy"] <= 0.28):
             raise RuntimeError(f"Multi-band audio failed shortcut gate: {probe}")
@@ -1625,7 +1629,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-bilateral", action="store_true")
     p.add_argument("--n-segments", type=int, default=1)
     p.add_argument("--use-onset", action="store_true")
-    p.add_argument("--audio-feature-type", default="broadband", choices=["broadband", "gammatone8"])
+    p.add_argument(
+        "--audio-feature-type",
+        default="broadband",
+        choices=["broadband", "gammatone8", "gammatone8_modeq4_8_qmatch"],
+    )
     p.add_argument("--audio-n-bands", type=int, default=8)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad", "abs_time_pad"])
     p.add_argument("--cache-version", default="v1_legacy", choices=["v1_legacy", "v2_repaired"])

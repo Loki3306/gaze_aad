@@ -299,21 +299,71 @@ def quantile_match_multiband_candidates(A_mb: np.ndarray, chunk: int = 1000) -> 
     return out
 
 
+def smooth_band_mask(
+    freqs_hz: np.ndarray,
+    low_hz: float = 4.0,
+    high_hz: float = 8.0,
+    taper_hz: float = 1.0,
+) -> np.ndarray:
+    """Smooth raised-cosine frequency mask on `[low_hz - taper_hz, high_hz + taper_hz]` with 0 at DC."""
+    f = np.asarray(freqs_hz, dtype=np.float64)
+    w = np.zeros_like(f, dtype=np.float64)
+    lo0 = low_hz - taper_hz
+    hi1 = high_hz + taper_hz
+    w[(f >= low_hz) & (f <= high_hz)] = 1.0
+    if taper_hz > 0.0:
+        in_up = (f > lo0) & (f < low_hz)
+        w[in_up] = 0.5 * (1.0 - np.cos(np.pi * (f[in_up] - lo0) / taper_hz))
+        in_dn = (f > high_hz) & (f < hi1)
+        w[in_dn] = 0.5 * (1.0 + np.cos(np.pi * (f[in_dn] - high_hz) / taper_hz))
+    w[f <= 0.0] = 0.0
+    return w
+
+
+def equalize_modulation_4_8_hz(
+    A_mb: np.ndarray,
+    *,
+    fs: float = float(TARGET_FS),
+    low_hz: float = 4.0,
+    high_hz: float = 8.0,
+    taper_hz: float = 1.0,
+) -> np.ndarray:
+    """Equalize 4-8 Hz modulation Fourier magnitudes across the K candidates per window & band, preserving phase."""
+    if A_mb.ndim != 4:
+        raise ValueError(f"Expected 4D (N, K, T, M) array, got shape {A_mb.shape}")
+    N, K, T, M = A_mb.shape
+    x = np.transpose(A_mb.astype(np.float64), (0, 3, 1, 2))  # (N, M, K, T)
+    Z = np.fft.rfft(x, axis=-1)
+    freqs = np.fft.rfftfreq(T, d=1.0 / float(fs))
+    w = smooth_band_mask(freqs, low_hz=low_hz, high_hz=high_hz, taper_hz=taper_hz)[None, None, None, :]
+
+    mag = np.abs(Z)
+    phase = np.where(mag > 1e-12, Z / np.maximum(mag, 1e-12), 0.0 + 0.0j)
+    mag_target = mag.mean(axis=2, keepdims=True)
+    mag_new = (1.0 - w) * mag + w * mag_target
+    x_eq = np.fft.irfft(mag_new * phase, n=T, axis=-1)
+    return np.transpose(x_eq, (0, 2, 3, 1)).astype(np.float32)
+
+
 def make_multiband_candidate_bank(
     data: dict[str, Any],
     construction: str = "qmatch",
     n_cand: int = N_SPEAKERS,
+    equalize_mod_4_8: bool = False,
 ) -> dict[str, Any]:
-    """Assemble `(N, K, T, M)` multi-band candidate bank with per-band `qmatch`."""
+    """Assemble `(N, K, T, M)` multi-band candidate bank with optional 4-8 Hz mod equalization -> per-band `qmatch`."""
     if construction not in ("raw", "qmatch"):
         raise ValueError(f"Multi-band bank supports 'raw' or 'qmatch', got '{construction}'")
     A = np.stack([data["audio"][k] for k in range(n_cand)], axis=1).astype(np.float32)
     if A.ndim != 4:
         raise ValueError(f"Expected 4D stacked audio (N, K, T, M), got shape {A.shape}")
+    if equalize_mod_4_8:
+        A = equalize_modulation_4_8_hz(A, fs=float(TARGET_FS), low_hz=4.0, high_hz=8.0, taper_hz=1.0)
     if construction == "qmatch":
         A = quantile_match_multiband_candidates(A)
+    tag = "_modeq4_8" if equalize_mod_4_8 else ""
     return {
-        "construction": f"{construction}_mb{A.shape[-1]}",
+        "construction": f"{construction}{tag}_mb{A.shape[-1]}",
         "A": np.ascontiguousarray(A, dtype=np.float32),
         "pos": data["att_idxs"].astype(np.int64),
         "spk_meaningful": True,
