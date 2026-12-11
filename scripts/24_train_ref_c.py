@@ -498,6 +498,7 @@ def _load_ref_c_dataset_and_bank(
             bad_ch_policy=args.bad_ch_policy,
             audio_feature_type=args.audio_feature_type,
             n_audio_bands=args.audio_n_bands,
+            num_workers=args.num_workers,
         )
 
     win_content = content_per_window(data)
@@ -1800,6 +1801,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--n-boot", type=int, default=500)
     p.add_argument("--folds", type=int, nargs="+", default=None)
     p.add_argument("--cache-dir", default=None)
+    p.add_argument("--num-workers", type=int, default=1, help="Parallel worker processes for trial preprocessing.")
     p.add_argument("--out-dir", default=None)
     p.add_argument("--cpu", action="store_true")
     return p.parse_args(argv)

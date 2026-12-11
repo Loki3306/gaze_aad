@@ -4,7 +4,8 @@ Instead of building all 1,600 trials (8,000 windows), this script selects only
 the 20 R1 trials (100 windows) using the exact same deterministic selector as
 `scripts/27_realtime_replay.py`, loads/caches only those 20 trials, runs the
 frozen H1b fold checkpoints, and exports `h1b_fold_XX_logits.npz` with the
-original canonical `window_index = global_trial_idx * 5 + w_pos`.
+original canonical `window_index = global_trial_idx * 5 + w_pos` and exact
+per-window candidate permutations.
 """
 from __future__ import annotations
 
@@ -22,16 +23,17 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.data.dataset_access import fetch_json_file  # noqa: E402
+from src.data.hf_streaming import DEFAULT_REPO_ID, get_default_cache_dir  # noqa: E402
 from src.data.maestro_builder import (  # noqa: E402
-    DEFAULT_REPO_ID,
     _load_or_compute_multiband_audio_64hz,
     _load_or_compute_subset_trial_64hz,
-    load_metadata_bundle,
     window_trial_arrays,
 )
-from src.splits.official_split_loader import load_within_splits  # noqa: E402
+from src.data.trial_loader import load_metadata_bundle  # noqa: E402
 from src.deployment.h1b_runtime import FROZEN_H1B_CONFIG, lock_and_load_h1b_checkpoints  # noqa: E402
 from src.preprocessing.multiband_audio import make_multiband_candidate_bank  # noqa: E402
+from src.splits.official_split_loader import load_within_splits  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +60,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=str, required=True, help="Output directory for h1b_fold_XX_logits.npz")
     p.add_argument("--tier", type=str, default="R1", choices=["R0", "R1", "R2", "R3"])
     p.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    p.add_argument("--subjects", type=str, nargs="*", default=None)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--cache-dir", type=str, default=None)
     p.add_argument("--repo-id", type=str, default=DEFAULT_REPO_ID)
@@ -66,37 +69,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def export_r1_reference_logits(args: argparse.Namespace) -> dict[str, Any]:
-    cdir = Path(args.cache_dir) if args.cache_dir else None
+    cdir = get_default_cache_dir(args.cache_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = Path(args.ckpt_dir)
-    device = torch.device(args.device)
+    device = torch.device(args.device if (args.device != "cuda" or torch.cuda.is_available()) else "cpu")
+
+    folds_meta = load_within_splits(cache_dir=cdir)
+    tid_to_fold: dict[str, int] = {}
+    for fm in folds_meta:
+        f_num = int(fm["fold"])
+        for t_str in fm["test_trials"]:
+            tid_to_fold[str(t_str)] = f_num
 
     meta = load_metadata_bundle(repo_id=args.repo_id, cache_dir=cdir)
-    trials_df = meta["trials"].sort_values("trial_id").reset_index(drop=True)
-    within_folds = load_within_splits(repo_id=args.repo_id, cache_dir=cdir)
-    tid_to_fold: dict[str, int] = {}
-    for f_idx, f_dict in enumerate(within_folds):
-        for tid in f_dict["test_trials"]:
-            tid_to_fold[str(tid)] = f_idx
+    audio_manifest = fetch_json_file("metadata/audio_manifest.json", repo_id=args.repo_id, cache_dir=cdir)
+    trials_df = meta["trials"]
+    trials_df = trials_df[trials_df["kind"] == "main"].copy()
 
-    all_subjects = [f"S{s:02d}" for s in range(1, 17)]
+    subj_list = args.subjects if args.subjects else [f"S{s:02d}" for s in range(1, 17)]
+    subj_filter = set(subj_list)
+    needed_folds = sorted(set(args.folds)) if args.folds else [0, 1, 2, 3, 4]
+    fold_filter = set(needed_folds)
+
+    # Canonical global ordering matching maestro_builder.py and 27_realtime_replay.py
     all_pairs: list[dict[str, Any]] = []
     g_trial_idx = 0
-    for sid in all_subjects:
+    for sid in [f"S{s:02d}" for s in range(1, 17)]:
         s_int = int(sid.lstrip("S"))
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
-            all_pairs.append({
-                "sid": sid,
-                "subject_int": s_int,
-                "tid": tid,
-                "att_idx": att_spk - 1,
-                "att_spk": att_spk,
-                "fold": tid_to_fold[tid],
-                "global_trial_idx": g_trial_idx,
-            })
+            f_num = tid_to_fold[tid]
+            if sid in subj_filter and f_num in fold_filter:
+                all_pairs.append({
+                    "sid": sid,
+                    "subject_int": s_int,
+                    "tid": tid,
+                    "att_idx": att_spk - 1,
+                    "att_spk": att_spk,
+                    "fold": f_num,
+                    "global_trial_idx": g_trial_idx,
+                })
             g_trial_idx += 1
 
     select_fn = _load_replay_selector()
@@ -108,18 +122,19 @@ def export_r1_reference_logits(args: argparse.Namespace) -> dict[str, Any]:
     audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
     audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
 
-    by_fold: dict[int, list[dict[str, Any]]] = {f: [] for f in args.folds}
+    by_fold: dict[int, list[dict[str, Any]]] = {f: [] for f in needed_folds}
     for item in selected:
         if item["fold"] in by_fold:
             by_fold[item["fold"]].append(item)
 
-    runtimes = lock_and_load_h1b_checkpoints(ckpt_dir, folds=list(args.folds), device=device)
+    models, _ = lock_and_load_h1b_checkpoints(ckpt_dir, folds=needed_folds, device=device)
     summary: dict[str, Any] = {"tier": args.tier, "n_trials": len(selected), "folds": {}}
-    for f_num in args.folds:
+
+    for f_num in needed_folds:
         items = by_fold.get(f_num, [])
         if not items:
             continue
-        model = runtimes[f_num].model
+        model = models[f_num]
         model.eval()
 
         fold_logits: list[np.ndarray] = []
@@ -139,20 +154,21 @@ def export_r1_reference_logits(args: argparse.Namespace) -> dict[str, Any]:
                 montage=selected_channels,
                 ref_mode=FROZEN_H1B_CONFIG["ref_mode"],
                 audio_layout=meta["audio_layout"],
-                audio_manifest=meta["audio_manifest"],
+                audio_manifest=audio_manifest,
                 repo_id=args.repo_id,
                 cache_dir=cdir,
                 audio_env_mem=audio_env_mem,
                 align_mode=FROZEN_H1B_CONFIG["align_mode"],
-                cache_version=FROZEN_H1B_CONFIG["cache_version"],
+                cache_version="v2_repaired",
                 rebuild_cache=args.rebuild_cache,
                 bad_ch_policy=FROZEN_H1B_CONFIG["bad_ch_policy"],
+                include_broadband=False,
             )
             envs = _load_or_compute_multiband_audio_64hz(
                 sid=item["sid"],
                 tid=item["tid"],
                 audio_layout=meta["audio_layout"],
-                audio_manifest=meta["audio_manifest"],
+                audio_manifest=audio_manifest,
                 repo_id=args.repo_id,
                 cache_dir=cdir,
                 audio_mb_mem=audio_mb_mem,
@@ -171,27 +187,36 @@ def export_r1_reference_logits(args: argparse.Namespace) -> dict[str, Any]:
             if w is None:
                 raise RuntimeError(f"Windowing returned None for {item['sid']} {item['tid']}")
 
-            eeg_w = w["eeg"].astype(np.float32)  # (N_w, C, T)
+            eeg_w = w["eeg"].astype(np.float32)  # (N_w, 640, 6)
             n_w = int(w["n_windows"])
-            cand_w = make_multiband_candidate_bank(
-                [w["audio"][k] for k in range(4)],
-                audio_feature_type="gammatone8_modeq4_8_qmatch",
-            ).astype(np.float32)
-
-            with torch.no_grad():
-                eeg_t = torch.from_numpy(eeg_w).to(device)
-                aud_t = torch.from_numpy(cand_w).to(device)
-                out = model(eeg_t, aud_t)
-                logits_np = out["logits"].detach().cpu().numpy().astype(np.float32)
+            bank = make_multiband_candidate_bank(
+                {"audio": [w["audio"][k] for k in range(4)], "att_idxs": w["att_idxs"]},
+                construction="qmatch",
+                equalize_mod_4_8=True,
+            )
+            A_qm = bank["A"]  # (N_w, 4, 640, 8)
 
             for wi in range(n_w):
-                fold_logits.append(logits_np[wi])
-                fold_true_slot.append(int(item["att_idx"]))
-                fold_spk_of_slot.append(np.arange(4, dtype=np.int64))
+                g_win_idx = int(item["global_trial_idx"]) * 5 + wi
+                perm = np.random.default_rng(g_win_idx).permutation(4).astype(np.int64)
+                true_slot = int(np.where(perm == int(item["att_idx"]))[0][0])
+
+                eeg_t = torch.from_numpy(eeg_w[wi : wi + 1]).to(device)
+                aud_perm = A_qm[wi, perm, :, :]  # (4, 640, 8)
+                audio_list = [torch.from_numpy(aud_perm[k : k + 1]).to(device) for k in range(4)]
+                perm_t = torch.from_numpy(perm).unsqueeze(0).to(device)
+
+                with torch.no_grad():
+                    out = model(eeg=eeg_t, audio=audio_list, spk_of_slot=perm_t)
+                    logits_np = out["logits"].squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+                fold_logits.append(logits_np)
+                fold_true_slot.append(true_slot)
+                fold_spk_of_slot.append(perm)
                 fold_subj.append(int(item["subject_int"]))
                 fold_ctid.append(str(item["tid"]))
                 fold_tid.append(int(item["global_trial_idx"]))
-                fold_widx.append(int(item["global_trial_idx"]) * 5 + wi)
+                fold_widx.append(g_win_idx)
                 fold_split.append("outer_test")
 
         out_npz = out_dir / f"h1b_fold_{f_num:02d}_logits.npz"

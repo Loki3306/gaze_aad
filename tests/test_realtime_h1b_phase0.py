@@ -364,3 +364,109 @@ def test_equal_weight_content_group_accuracy_matches_bootstrap_estimand() -> Non
     assert abs(stats["observed_10s_acc"] - 0.5) < 1e-9
     assert abs(stats["observed_10s_acc_window_weighted"] - (2.0 / 12.0)) < 1e-9
     assert stats["acc_ci_low"] <= stats["observed_10s_acc"] <= stats["acc_ci_high"]
+
+
+def test_r1_exporter_parity_against_replay(tmp_path: Path) -> None:
+    import src.data.maestro_builder as mb
+    from src.evaluation.information_screen import load_fold_logits_npz
+
+    m27 = _load_script("scripts/27_realtime_replay.py", "m27_par_test")
+    m28 = _load_script("scripts/28_benchmark_h1b.py", "m28_par_test")
+    m29 = _load_script("scripts/29_export_r1_reference_logits.py", "m29_par_test")
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    for f in (0, 1):
+        model = build_frozen_h1b_model(torch.device("cpu"))
+        torch.save(model.state_dict(), ckpt_dir / f"fold_{f:02d}.pt")
+
+    raw_trial = m28._make_synthetic_raw_trial(seed=23)
+    fake_meta = {
+        "trials": pd.DataFrame([
+            {"trial_id": "eval_002", "kind": "main", "attended_speaker": 2},
+            {"trial_id": "eval_001", "kind": "main", "attended_speaker": 1},
+            {"trial_id": "practice_001", "kind": "practice", "attended_speaker": 1},
+        ]),
+        "audio_layout": raw_trial["audio_layout"],
+    }
+    fake_folds = [
+        {"fold": 1, "setting": "within", "train_trials": ["eval_001"], "test_trials": ["eval_002"]},
+        {"fold": 0, "setting": "within", "train_trials": ["eval_002"], "test_trials": ["eval_001"]},
+    ]
+    fake_tjson = {
+        "align": {"anchor_unix": 1000.5, "end_unix": 1030.5, "overlap_sec": 30.0},
+        "eeg": {"first_sample_unix": 1000.0, "t0_internal_sec": 0.0},
+        "audio": {
+            "t0_unix": 1000.0,
+            "devices": [
+                {"device_id_raw": 6, "playback_start_unix": 1000.0},
+                {"device_id_raw": 5, "playback_start_unix": 1000.0},
+                {"device_id_raw": 3, "playback_start_unix": 1000.0},
+            ],
+        },
+    }
+    raw_eeg_ret = {
+        "eeg_raw": raw_trial["eeg_raw"],
+        "ch_names": raw_trial["ch_names"],
+        "t_sec": raw_trial["t_sec"],
+    }
+
+    cache_dir = tmp_path / "cache"
+    exp_dir = tmp_path / "r1_logits"
+    rep_dir = tmp_path / "replay_out"
+
+    with (
+        patch.object(m29, "load_within_splits", return_value=fake_folds),
+        patch.object(m29, "load_metadata_bundle", return_value=fake_meta),
+        patch.object(m29, "fetch_json_file", return_value={"eval_001": {}, "eval_002": {}}),
+        patch.object(mb, "load_timing_json", return_value=fake_tjson),
+        patch.object(mb, "load_eeg_trial", return_value=raw_eeg_ret),
+        patch.object(mb, "load_trial_audio_files", return_value=raw_trial["audio_files"]),
+    ):
+        m29.export_r1_reference_logits(m29.parse_args([
+            "--ckpt-dir", str(ckpt_dir),
+            "--tier", "R2",
+            "--folds", "0", "1",
+            "--subjects", "S01", "S02", "S03",
+            "--device", "cpu",
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(exp_dir),
+        ]))
+
+    # Verify exported NPZs load cleanly and have canonical window_index, true_slot, spk_of_slot
+    f0 = load_fold_logits_npz(exp_dir / "h1b_fold_00_logits.npz", split_filter="outer_test")
+    f1 = load_fold_logits_npz(exp_dir / "h1b_fold_01_logits.npz", split_filter="outer_test")
+    assert f0["logits"].shape[1] == 4 and f1["logits"].shape[1] == 4
+    for d in (f0, f1):
+        for i in range(len(d["window_index"])):
+            expected_perm = np.random.default_rng(int(d["window_index"][i])).permutation(4)
+            assert np.array_equal(d["spk_of_slot"][i], expected_perm)
+            assert 0 <= int(d["true_slot"][i]) < 4
+
+    with (
+        patch.object(m27, "load_within_splits", return_value=fake_folds),
+        patch.object(m27, "load_metadata_bundle", return_value=fake_meta),
+        patch.object(m27, "fetch_json_file", return_value={"eval_001": {}, "eval_002": {}}),
+        patch.object(m27, "load_timing_json", return_value=fake_tjson),
+        patch.object(m27, "load_eeg_trial", return_value=raw_eeg_ret),
+        patch.object(m27, "load_trial_audio_files", return_value=raw_trial["audio_files"]),
+    ):
+        rep_res = m27.run_realtime_replay(m27.parse_args([
+            "--ckpt-dir", str(ckpt_dir),
+            "--h1b-logits-dir", str(exp_dir),
+            "--require-parity",
+            "--tier", "R2",
+            "--device", "cpu",
+            "--folds", "0", "1",
+            "--subjects", "S01", "S02", "S03",
+            "--no-prefetch",
+            "--n-perm", "50",
+            "--n-boot", "50",
+            "--cache-dir", str(cache_dir),
+            "--out-dir", str(rep_dir),
+        ]))
+
+    par = rep_res["parity"]
+    assert par["n_windows_compared_against_exported_logits"] == par["n_windows_expected"]
+    assert par["slot_order_mismatches_vs_export"] == 0
+    assert par["max_logit_abs_diff_vs_export"] < 1e-4

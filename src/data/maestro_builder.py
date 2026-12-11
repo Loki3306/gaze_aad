@@ -182,32 +182,6 @@ def build_eeg_only_dataset(
 
     for sid in subj_list:
         s_int = int(sid.lstrip("S"))
-        if num_workers > 1:
-            from concurrent.futures import ProcessPoolExecutor
-
-            tasks = [
-                (
-                    sid,
-                    str(row["trial_id"]),
-                    montage_key,
-                    selected_channels,
-                    ref_mode,
-                    meta["audio_layout"],
-                    audio_manifest,
-                    repo_id,
-                    cdir,
-                    align_mode,
-                    cache_version,
-                    rebuild_cache,
-                    bad_ch_policy,
-                    cache_audio_type,
-                    int(n_audio_bands),
-                )
-                for _, row in trials_df.iterrows()
-            ]
-            with ProcessPoolExecutor(max_workers=int(num_workers)) as pool:
-                for fut in [pool.submit(_prewarm_subset_trial_worker, t) for t in tasks]:
-                    fut.result()
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
@@ -277,6 +251,7 @@ def _load_or_compute_subset_trial_64hz(
     cache_version: str = "v1_legacy",
     rebuild_cache: bool = False,
     bad_ch_policy: str = "keep",
+    include_broadband: bool = True,
 ) -> tuple[np.ndarray, list[np.ndarray], dict[str, Any]]:
     """Return `(eeg_subset_64hz (T, C), envs_64hz [4 x (T, 1)], info)` with zero excluded-channel leakage."""
     if align_mode not in ("legacy", "anchor_pad", "abs_time_pad"):
@@ -305,7 +280,8 @@ def _load_or_compute_subset_trial_64hz(
         ):
             bads = json.loads(str(z["detected_bads_json"].item())) if "detected_bads_json" in z else []
             bmask = z["bad_mask"] if "bad_mask" in z else np.zeros(z["eeg"].shape[1], dtype=np.int64)
-            return z["eeg"], [z[f"aud_{k}"] for k in range(N_SPEAKERS)], {
+            envs_out = [z[f"aud_{k}"] for k in range(N_SPEAKERS)] if include_broadband else []
+            return z["eeg"], envs_out, {
                 "detected_bads": bads,
                 "bad_mask": bmask,
             }
@@ -321,6 +297,8 @@ def _load_or_compute_subset_trial_64hz(
         ref_mode=ref_mode,
         bad_ch_policy="mask_zero" if bad_ch_policy == "mask_zero" else "keep",
     )
+    if not include_broadband:
+        return eeg_proc.astype(np.float32), [], info
 
     # Key MUST include sid (subject_id) so each listener gets their own timing-aligned envelopes
     env_key = (sid, tid, align_mode)
