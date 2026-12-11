@@ -219,3 +219,37 @@ def test_h1b_cache_alias_reuses_gammatone8_cache_and_skips_reextraction(tmp_path
     for k in range(4):
         assert np.array_equal(d_alias["audio"][k], d_gt["audio"][k])
         assert d_bb["audio"][k].shape == (5, 640, 1)
+
+
+def test_vectorized_multiband_coupling_matches_reference_loop() -> None:
+    import torch
+    from src.models.ref_c_aad import RefCAADModel
+
+    torch.manual_seed(42)
+    for n_seg in (1, 5):
+        model = RefCAADModel(n_eeg_ch=6, norm_mode="group", n_segments=n_seg, audio_n_bands=8)
+        with torch.no_grad():
+            model.band_logits.copy_(torch.linspace(-0.5, 0.5, 8))
+        model.eval()
+        eeg = torch.randn(4, 640, 6)
+        aud = [torch.randn(4, 640, 8) for _ in range(4)]
+
+        with torch.no_grad():
+            out_vec = model(eeg=eeg, audio=aud)
+            brain_enc = out_vec["brain_enc"]
+            encs_ref = [
+                torch.stack([model.audio_encoder(a[:, :, m : m + 1]) for m in range(8)], dim=1)
+                for a in aud
+            ]
+            w = torch.softmax(model.band_logits, dim=0)
+            cand_scores = []
+            for e_mb in encs_ref:
+                bs = torch.stack(
+                    [model.head.single_candidate_score(brain_enc, e_mb[:, m]) for m in range(8)],
+                    dim=1,
+                )
+                cand_scores.append((bs * w.unsqueeze(0)).sum(dim=1))
+            s_ref = torch.stack(cand_scores, dim=1)
+            couple_ref = s_ref - s_ref.mean(dim=1, keepdim=True)
+
+        assert torch.allclose(out_vec["couple_logits"], couple_ref, atol=1e-5)

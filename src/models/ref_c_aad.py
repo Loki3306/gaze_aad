@@ -61,15 +61,18 @@ class StableCouplingHead(nn.Module):
         self.norm_tol = float(norm_tol)
 
     def corr(self, b: torch.Tensor, a: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        bc = b - b.mean(dim=1, keepdim=True)
-        ac = a - a.mean(dim=1, keepdim=True)
-        nb = bc.norm(dim=1, keepdim=True)
-        na = ac.norm(dim=1, keepdim=True)
-        valid = (nb > self.norm_tol) & (na > self.norm_tol)
-        b_safe = torch.where(nb > self.norm_tol, bc / (nb + eps), torch.zeros_like(bc))
-        a_safe = torch.where(na > self.norm_tol, ac / (na + eps), torch.zeros_like(ac))
-        c = (b_safe * a_safe).sum(dim=1)
-        return torch.where(valid.squeeze(1), c, torch.zeros_like(c))
+        with torch.amp.autocast("cuda", enabled=False):
+            bf = b.float()
+            af = a.float()
+            bc = bf - bf.mean(dim=-2, keepdim=True)
+            ac = af - af.mean(dim=-2, keepdim=True)
+            nb = bc.norm(dim=-2, keepdim=True)
+            na = ac.norm(dim=-2, keepdim=True)
+            valid = (nb > self.norm_tol) & (na > self.norm_tol)
+            b_safe = torch.where(nb > self.norm_tol, bc / (nb + eps), torch.zeros_like(bc))
+            a_safe = torch.where(na > self.norm_tol, ac / (na + eps), torch.zeros_like(ac))
+            c = (b_safe * a_safe).sum(dim=-2)
+            return torch.where(valid.squeeze(-2), c, torch.zeros_like(c))
 
     def score_from_corr(self, c: torch.Tensor) -> torch.Tensor:
         return self.w(c).squeeze(-1) * self.log_tau.exp()
@@ -638,33 +641,53 @@ class RefCAADModel(nn.Module):
         return [torch.einsum("m,bmtd->btd", w, e_mb) for e_mb in encs_mb]
 
     def _encode_audio_bands(self, audio: list[torch.Tensor]) -> list[torch.Tensor]:
-        """Encode each `(B, T, M)` candidate independently per band via shared `audio_encoder`."""
-        out: list[torch.Tensor] = []
+        """Encode all K `(B, T, M)` candidates across M bands in a single batched `audio_encoder` call."""
+        if not audio:
+            return []
         for a in audio:
             if a.ndim != 3 or int(a.shape[-1]) != self.audio_n_bands:
                 raise ValueError(
                     f"Expected multi-band audio (B, T, {self.audio_n_bands}), got {tuple(a.shape)}"
                 )
-            bsz, n_t, n_m = a.shape
-            flat = a.permute(0, 2, 1).reshape(bsz * n_m, n_t, 1)
-            z = self.audio_encoder(flat)
-            out.append(z.view(bsz, n_m, z.shape[1], z.shape[2]))
-        return out
+        n_cand = len(audio)
+        stacked = torch.stack(audio, dim=1)  # (B, K, T, M)
+        bsz, _, n_t, n_m = stacked.shape
+        flat = stacked.permute(0, 1, 3, 2).reshape(bsz * n_cand * n_m, n_t, 1)
+        z = self.audio_encoder(flat)  # (B*K*M, T_crop, D)
+        z_view = z.view(bsz, n_cand, n_m, z.shape[1], z.shape[2])
+        return [z_view[:, k] for k in range(n_cand)]
 
     def couple_from_encoded_audio_bands(
         self, brain_enc: torch.Tensor, encs_mb: list[torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute band-weighted `couple_logits` from pre-encoded `(B, M, T_crop, D)` candidates."""
+        """Compute band-weighted `couple_logits` from pre-encoded `(B, M, T_crop, D)` candidates (batched)."""
         assert self.band_logits is not None
         band_w = F.softmax(self.band_logits, dim=0)
-        cand_scores = []
-        for e_mb in encs_mb:
-            band_s = torch.stack(
-                [self.head.single_candidate_score(brain_enc, e_mb[:, m]) for m in range(self.audio_n_bands)],
-                dim=1,
-            )
-            cand_scores.append((band_s * band_w.unsqueeze(0)).sum(dim=1))
-        s_stack = torch.stack(cand_scores, dim=1)
+        a_stack = torch.stack(encs_mb, dim=1)  # (B, K, M, T_crop, D)
+        if isinstance(self.head, SegmentedCouplingHead):
+            b_segs = torch.tensor_split(brain_enc, self.head.n_segments, dim=1)
+            a_segs = torch.tensor_split(a_stack, self.head.n_segments, dim=3)
+            corrs = [
+                self.head.corr(bs[:, None, None, :, :], asg)
+                for bs, asg in zip(b_segs, a_segs)
+            ]
+            c_all = torch.cat(corrs, dim=-1)  # (B, K, M, S*D)
+            band_s = self.head.seg_w(c_all).squeeze(-1) * self.head.log_tau.exp()
+        elif isinstance(self.head, StableMultiLagCouplingHead):
+            cand_scores = []
+            for e_mb in encs_mb:
+                bs = torch.stack(
+                    [self.head.single_candidate_score(brain_enc, e_mb[:, m]) for m in range(self.audio_n_bands)],
+                    dim=1,
+                )
+                cand_scores.append((bs * band_w.unsqueeze(0)).sum(dim=1))
+            s_stack = torch.stack(cand_scores, dim=1)
+            return s_stack - s_stack.mean(dim=1, keepdim=True), band_w
+        else:
+            c_all = self.head.corr(brain_enc[:, None, None, :, :], a_stack)  # (B, K, M, D)
+            band_s = self.head.score_from_corr(c_all)  # (B, K, M)
+
+        s_stack = (band_s * band_w.view(1, 1, -1)).sum(dim=2)  # (B, K)
         return s_stack - s_stack.mean(dim=1, keepdim=True), band_w
 
     def forward(

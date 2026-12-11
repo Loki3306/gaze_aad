@@ -198,6 +198,9 @@ def _run_ref_c_epoch(
     }
     nb = 0
     tr_trial_id = getattr(tr_gpu, "trial_id", None)
+    use_amp = tr_gpu.device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    n_batches = len(sampler)
     for idx_list in sampler:
         b = torch.tensor(idx_list, dtype=torch.long, device=tr_gpu.device)
         bsz = b.numel()
@@ -206,45 +209,49 @@ def _run_ref_c_epoch(
         cands = torch.gather(tr_gpu.A[b], 1, idx_exp)
         label = (perm == tr_gpu.pos[b].unsqueeze(1)).nonzero(as_tuple=False)[:, 1]
 
-        out = model(
-            eeg=tr_gpu.eeg[b],
-            audio=[cands[:, k] for k in range(tr_gpu.K)],
-            spk_of_slot=perm,
-        )
-        loss, parts = wave1_total_loss(
-            out,
-            label,
-            tr_gpu.subj[b],
-            model.head,
-            cfg={"w_aux": w_aux, "w_adv": w_adv},
-            spk_label=tr_gpu.att[b],
-            lambda_nce=lambda_nce,
-            lambda_rank=lambda_rank,
-            nce_tau=nce_tau,
-            rank_margin=rank_margin,
-            trial_id=tr_trial_id[b] if tr_trial_id is not None else None,
-            loss_mode=loss_mode,
-        )
-        distill_val = 0.0
-        if tr_teacher_logits is not None and lambda_distill > 0.0:
-            l_distill = compute_kl_distillation_loss(
-                out["couple_logits"],
-                tr_teacher_logits[b],
-                perm,
-                temperature=distill_temperature,
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            out = model(
+                eeg=tr_gpu.eeg[b],
+                audio=[cands[:, k] for k in range(tr_gpu.K)],
+                spk_of_slot=perm,
             )
-            loss = loss + float(lambda_distill) * l_distill
-            distill_val = float(l_distill.item())
+            loss, parts = wave1_total_loss(
+                out,
+                label,
+                tr_gpu.subj[b],
+                model.head,
+                cfg={"w_aux": w_aux, "w_adv": w_adv},
+                spk_label=tr_gpu.att[b],
+                lambda_nce=lambda_nce,
+                lambda_rank=lambda_rank,
+                nce_tau=nce_tau,
+                rank_margin=rank_margin,
+                trial_id=tr_trial_id[b] if tr_trial_id is not None else None,
+                loss_mode=loss_mode,
+            )
+            distill_val = 0.0
+            if tr_teacher_logits is not None and lambda_distill > 0.0:
+                l_distill = compute_kl_distillation_loss(
+                    out["couple_logits"],
+                    tr_teacher_logits[b],
+                    perm,
+                    temperature=distill_temperature,
+                )
+                loss = loss + float(lambda_distill) * l_distill
+                distill_val = float(l_distill.item())
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        grad_sums["grad_norm_total"] += _module_grad_norm([model])
-        grad_sums["grad_norm_eeg_encoder"] += _module_grad_norm([model.encoders["eeg"], model.projs["eeg"]])
-        grad_sums["grad_norm_audio_encoder"] += _module_grad_norm([model.audio_encoder])
-        grad_sums["grad_norm_coupling_head"] += _module_grad_norm([model.head])
-        grad_sums["grad_norm_spatial_head"] += _module_grad_norm([model.spatial_heads])
-        grad_sums["grad_norm_adversary"] += _module_grad_norm([model.adversary])
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        if nb == n_batches - 1:
+            grad_sums["grad_norm_total"] += _module_grad_norm([model])
+            grad_sums["grad_norm_eeg_encoder"] += _module_grad_norm([model.encoders["eeg"], model.projs["eeg"]])
+            grad_sums["grad_norm_audio_encoder"] += _module_grad_norm([model.audio_encoder])
+            grad_sums["grad_norm_coupling_head"] += _module_grad_norm([model.head])
+            grad_sums["grad_norm_spatial_head"] += _module_grad_norm([model.spatial_heads])
+            grad_sums["grad_norm_adversary"] += _module_grad_norm([model.adversary])
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         for k in loss_keys:
             if k == "distill":
@@ -257,7 +264,7 @@ def _run_ref_c_epoch(
 
     denom = float(max(nb, 1))
     metrics = {f"loss_{k}": v / denom for k, v in loss_sums.items()}
-    metrics.update({k: v / denom for k, v in grad_sums.items()})
+    metrics.update(grad_sums)
     return metrics
 
 
