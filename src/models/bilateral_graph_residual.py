@@ -77,7 +77,7 @@ class SixNodeGraphAttentionLayer(nn.Module):
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / (self.head_dim ** 0.5)
         mask = (self.adj_mask > 0).view(1, 1, 1, n_nodes, n_nodes)
-        scores = scores.masked_fill(~mask, -1e9)
+        scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
         attn = F.softmax(scores, dim=-1)
         attn = self.attn_drop(attn)
 

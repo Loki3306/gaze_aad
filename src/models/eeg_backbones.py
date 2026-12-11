@@ -262,7 +262,7 @@ class _LocalRelPosSelfAttention(nn.Module):
         bias = self.rel_bias[:, rel_clamped]  # (H, T, T)
 
         scores = scores + bias.unsqueeze(0)
-        scores = scores.masked_fill(~in_win.unsqueeze(0).unsqueeze(0), -1e9)
+        scores = scores.masked_fill(~in_win.unsqueeze(0).unsqueeze(0), torch.finfo(scores.dtype).min)
         attn = F.softmax(scores, dim=-1)
         attn = self.attn_drop(attn)
 
@@ -568,7 +568,7 @@ class _GraphTemporalResidualBlock(nn.Module):
         v = self.v_proj(h).view(bsz, n_t, n_nodes, self.n_heads, self.head_dim).permute(0, 1, 3, 2, 4)
         scores = torch.matmul(q, k.transpose(-2, -1)) * (self.head_dim ** -0.5)
         mask = (self.adj_mask > 0).view(1, 1, 1, n_nodes, n_nodes)
-        scores = scores.masked_fill(~mask, -1e9)
+        scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
         attn = self.drop(F.softmax(scores, dim=-1))
         gat_feat = torch.matmul(attn, v).permute(0, 1, 3, 2, 4).contiguous().view(bsz, n_t, n_nodes, self.node_dim)
 
