@@ -172,7 +172,7 @@ def extract_gammatone_subband_envelopes(
     f_low: float = DEFAULT_F_LOW_HZ,
     f_high: float = DEFAULT_F_HIGH_HZ,
     power: float = DEFAULT_POWER_COMPRESS,
-    use_gpu: bool | None = None,
+    use_gpu: bool = False,
 ) -> np.ndarray:
     """Extract `(T_out, n_groups)` float32 power-compressed Gammatone subband envelopes at 64 Hz."""
     x = np.asarray(audio, dtype=np.float64).reshape(-1)
@@ -183,8 +183,7 @@ def extract_gammatone_subband_envelopes(
     sos_all, groups, lp_sos = _cached_gammatone_filterbank(
         int(fs_in), int(n_channels), int(n_groups), float(f_low), float(f_high)
     )
-    use_cuda = torch.cuda.is_available() if use_gpu is None else bool(use_gpu)
-    if use_cuda:
+    if use_gpu:
         grp_means = _gammatone_rectified_groups_torch(
             x, sos_all, groups, power=float(power), device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
