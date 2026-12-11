@@ -64,6 +64,93 @@ from src.utils.reproducibility import collect_environment_metadata, set_seed
 logger = get_logger("realtime_replay_27")
 
 
+_WORKER_RUNTIME: H1bOfflineRuntime | None = None
+
+
+def _preprocess_replay_trial_worker(task: tuple[Any, ...]) -> dict[str, Any]:
+    global _WORKER_RUNTIME
+    if _WORKER_RUNTIME is None:
+        torch.set_num_threads(1)
+        _WORKER_RUNTIME = H1bOfflineRuntime(device=torch.device("cpu"), use_gpu_gammatone=False)
+    sid, tid, att_spk, audio_layout, audio_manifest, repo_id, cdir = task
+    t0 = time.perf_counter()
+    t_json = load_timing_json(sid, tid, repo_id=repo_id, cache_dir=cdir)
+    tinfo = parse_timing_json(t_json)
+    eeg_raw_d = load_eeg_trial(sid, tid, repo_id=repo_id, cache_dir=cdir)
+    eeg_rx_ms = (time.perf_counter() - t0) * 1000.0
+
+    t0 = time.perf_counter()
+    afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cdir)
+    aud_rx_ms = (time.perf_counter() - t0) * 1000.0
+
+    return _WORKER_RUNTIME.preprocess_raw_trial_timed(
+        eeg_raw=eeg_raw_d["eeg_raw"],
+        ch_names=eeg_raw_d["ch_names"],
+        t_sec=eeg_raw_d["t_sec"],
+        audio_files=afiles,
+        audio_layout=audio_layout,
+        timing=tinfo,
+        attended_speaker=att_spk,
+        eeg_packet_rx_ms=eeg_rx_ms,
+        audio_packet_rx_ms=aud_rx_ms,
+    )
+
+
+def _iter_preprocessed_trials(
+    selected: list[dict[str, Any]],
+    runtime: H1bOfflineRuntime,
+    audio_layout: dict[str, Any],
+    audio_manifest: dict[str, dict[str, str]],
+    repo_id: str,
+    cdir: Path,
+    num_workers: int,
+    allow_parallel: bool,
+):
+    use_par = int(num_workers) > 1 and allow_parallel
+    if not use_par:
+        for t_idx, item in enumerate(selected):
+            sid, tid, att_spk = item["sid"], item["tid"], item["att_spk"]
+            t0 = time.perf_counter()
+            t_json = load_timing_json(sid, tid, repo_id=repo_id, cache_dir=cdir)
+            tinfo = parse_timing_json(t_json)
+            eeg_raw_d = load_eeg_trial(sid, tid, repo_id=repo_id, cache_dir=cdir)
+            eeg_rx_ms = (time.perf_counter() - t0) * 1000.0
+
+            t0 = time.perf_counter()
+            afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cdir)
+            aud_rx_ms = (time.perf_counter() - t0) * 1000.0
+
+            prep = runtime.preprocess_raw_trial_timed(
+                eeg_raw=eeg_raw_d["eeg_raw"],
+                ch_names=eeg_raw_d["ch_names"],
+                t_sec=eeg_raw_d["t_sec"],
+                audio_files=afiles,
+                audio_layout=audio_layout,
+                timing=tinfo,
+                attended_speaker=att_spk,
+                eeg_packet_rx_ms=eeg_rx_ms,
+                audio_packet_rx_ms=aud_rx_ms,
+            )
+            yield t_idx, item, prep
+        return
+
+    from concurrent.futures import ProcessPoolExecutor
+
+    chunk_size = max(16, int(num_workers) * 8)
+    with ProcessPoolExecutor(max_workers=int(num_workers)) as pool:
+        for c_start in range(0, len(selected), chunk_size):
+            chunk = selected[c_start : c_start + chunk_size]
+            futs = [
+                pool.submit(
+                    _preprocess_replay_trial_worker,
+                    (it["sid"], it["tid"], it["att_spk"], audio_layout, audio_manifest, repo_id, cdir),
+                )
+                for it in chunk
+            ]
+            for local_i, fut in enumerate(futs):
+                yield c_start + local_i, chunk[local_i], fut.result()
+
+
 def _select_balanced_trials(all_pairs: list[dict[str, Any]], n_trials: int = 20) -> list[dict[str, Any]]:
     """Pick trials covering all attended classes, maximizing distinct content IDs and subject spread.
 
@@ -353,35 +440,20 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     with monitor:
-        for t_idx, item in enumerate(selected):
+        for t_idx, item, prep in _iter_preprocessed_trials(
+            selected=selected,
+            runtime=runtime,
+            audio_layout=meta["audio_layout"],
+            audio_manifest=audio_manifest,
+            repo_id=args.repo_id,
+            cdir=cdir,
+            num_workers=int(getattr(args, "num_workers", 1)),
+            allow_parallel=(args.tier != "R3" and not args.gpu_gammatone),
+        ):
             sid, tid = item["sid"], item["tid"]
             att_spk, f_num = item["att_spk"], item["fold"]
             g_tid = item["global_trial_idx"]
             model = models[f_num]
-
-            # Stage 1: Raw EEG packet/file reception
-            t0 = time.perf_counter()
-            t_json = load_timing_json(sid, tid, repo_id=args.repo_id, cache_dir=cdir)
-            tinfo = parse_timing_json(t_json)
-            eeg_raw_d = load_eeg_trial(sid, tid, repo_id=args.repo_id, cache_dir=cdir)
-            eeg_rx_ms = (time.perf_counter() - t0) * 1000.0
-
-            # Stage 2: Raw 4-stream audio packet/file reception
-            t0 = time.perf_counter()
-            afiles = load_trial_audio_files(tid, audio_manifest, repo_id=args.repo_id, cache_dir=cdir)
-            aud_rx_ms = (time.perf_counter() - t0) * 1000.0
-
-            prep = runtime.preprocess_raw_trial_timed(
-                eeg_raw=eeg_raw_d["eeg_raw"],
-                ch_names=eeg_raw_d["ch_names"],
-                t_sec=eeg_raw_d["t_sec"],
-                audio_files=afiles,
-                audio_layout=meta["audio_layout"],
-                timing=tinfo,
-                attended_speaker=att_spk,
-                eeg_packet_rx_ms=eeg_rx_ms,
-                audio_packet_rx_ms=aud_rx_ms,
-            )
 
             # Optional numerical parity verification against stored caches
             eeg_npz = eeg_cache_dir / f"{sid}_{tid}.npz"
@@ -798,6 +870,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--gpu-gammatone", action="store_true", help="Accelerate 28-ch Gammatone IIR on CUDA")
     p.add_argument("--threads", type=int, default=None, help="Fixed PyTorch CPU thread count")
+    p.add_argument("--num-workers", type=int, default=1, help="Parallel CPU workers for trial preprocessing (R2)")
     p.add_argument("--folds", type=int, nargs="+", default=None)
     p.add_argument("--subjects", nargs="+", default=None)
     p.add_argument("--max-paced-minutes", type=float, default=30.0)

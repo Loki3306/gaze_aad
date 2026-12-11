@@ -584,23 +584,12 @@ def build_eeg_subset_dataset(
     n_excluded_bad_trials = 0
     tid_ctr = 0
 
-    for sid in subj_list:
-        s_int = int(sid.lstrip("S"))
-        if len(tids_list) >= 10:
-            _prefetch_subject_hf_files(
-                sid,
-                tids_list,
-                proc_dir=proc_dir,
-                mb_dir=mb_dir,
-                audio_manifest=audio_manifest,
-                repo_id=repo_id,
-                cache_dir=cdir,
-                rebuild_cache=rebuild_cache,
-            )
-        if num_workers > 1:
-            from concurrent.futures import ProcessPoolExecutor
+    if num_workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
 
-            tasks = [
+        uncached_tasks: list[tuple[Any, ...]] = []
+        for sid in subj_list:
+            sid_tasks = [
                 (
                     sid,
                     str(row["trial_id"]),
@@ -619,10 +608,41 @@ def build_eeg_subset_dataset(
                     int(n_audio_bands),
                 )
                 for _, row in trials_df.iterrows()
+                if rebuild_cache
+                or not (proc_dir / f"{sid}_{row['trial_id']}.npz").exists()
+                or (mb_dir is not None and not (mb_dir / f"{sid}_{row['trial_id']}.npz").exists())
             ]
+            if sid_tasks:
+                if len(tids_list) >= 10:
+                    _prefetch_subject_hf_files(
+                        sid,
+                        [t[1] for t in sid_tasks],
+                        proc_dir=proc_dir,
+                        mb_dir=mb_dir,
+                        audio_manifest=audio_manifest,
+                        repo_id=repo_id,
+                        cache_dir=cdir,
+                        rebuild_cache=rebuild_cache,
+                    )
+                uncached_tasks.extend(sid_tasks)
+        if uncached_tasks:
             with ProcessPoolExecutor(max_workers=int(num_workers)) as pool:
-                for fut in [pool.submit(_prewarm_subset_trial_worker, t) for t in tasks]:
+                for fut in [pool.submit(_prewarm_subset_trial_worker, t) for t in uncached_tasks]:
                     fut.result()
+
+    for sid in subj_list:
+        s_int = int(sid.lstrip("S"))
+        if len(tids_list) >= 10 and num_workers <= 1:
+            _prefetch_subject_hf_files(
+                sid,
+                tids_list,
+                proc_dir=proc_dir,
+                mb_dir=mb_dir,
+                audio_manifest=audio_manifest,
+                repo_id=repo_id,
+                cache_dir=cdir,
+                rebuild_cache=rebuild_cache,
+            )
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
