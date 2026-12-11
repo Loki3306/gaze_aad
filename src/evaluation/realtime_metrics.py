@@ -56,9 +56,12 @@ def compute_scientific_performance(
         if len(present_spks) > 0
         else 0.0
     )
-    macro_p = float(precision_score(true_spk, pred_spk, labels=labels_list, average="macro", zero_division=0))
-    macro_r = float(recall_score(true_spk, pred_spk, labels=labels_list, average="macro", zero_division=0))
-    macro_f1 = float(f1_score(true_spk, pred_spk, labels=labels_list, average="macro", zero_division=0))
+    # Macro metrics use only classes present in the ground truth so absent classes cannot silently deflate recall.
+    present_list = [int(s) for s in present_spks.tolist()]
+    four_class_valid = len(present_list) == n_classes
+    macro_p = float(precision_score(true_spk, pred_spk, labels=present_list, average="macro", zero_division=0))
+    macro_r = float(recall_score(true_spk, pred_spk, labels=present_list, average="macro", zero_division=0))
+    macro_f1 = float(f1_score(true_spk, pred_spk, labels=present_list, average="macro", zero_division=0))
     cm = confusion_matrix(true_spk, pred_spk, labels=labels_list).tolist()
 
     per_speaker: list[dict[str, Any]] = []
@@ -132,6 +135,8 @@ def compute_scientific_performance(
         "n_trials": int(len(uniq_trials)),
         "window_10s_accuracy": acc_10s,
         "balanced_accuracy": bal_acc,
+        "classes_present": present_list,
+        "four_class_metrics_valid": bool(four_class_valid),
         "macro_precision": macro_p,
         "macro_recall": macro_r,
         "macro_f1": macro_f1,
@@ -260,6 +265,12 @@ def compute_statistical_significance(
             trial_pred_counts[ti, c] = float(np.sum(pred_spk[idx] == c))
 
     subj_trial_groups = [np.where(trial_subj == s)[0] for s in np.unique(trial_subj)]
+    n_permutable = int(sum(len(g) for g in subj_trial_groups if len(g) >= 2))
+    perm_scheme = "subject_stratified"
+    if n_permutable < 0.5 * len(uniq_trials):
+        # Subject-stratified shuffling is degenerate when most subjects have a single trial.
+        subj_trial_groups = [np.arange(len(uniq_trials))]
+        perm_scheme = "global_trial_fallback"
     rng = np.random.default_rng(seed)
     null_accs = np.empty(n_perm, dtype=np.float64)
     tot_w = float(trial_lens.sum())
@@ -279,25 +290,27 @@ def compute_statistical_significance(
     picks = rng.integers(0, n_g, size=(n_boot, n_g))
     boot_real = c_means_real[picks].mean(axis=1)
 
-    # 3. Paired content-cluster sign-flip permutation test & bootstrap CI vs each negative control
+    # 3. Paired content-cluster sign-flip permutation test & bootstrap CI vs each negative control.
+    # Group-level estimand: equal-weight mean of per-content-group accuracy differences, used consistently
+    # for the observed delta, bootstrap CI and sign-flip null.
     paired_controls: dict[str, Any] = {}
     if control_preds:
         for cname, c_pred_slot in control_preds.items():
             ctrl_ok = (np.asarray(c_pred_slot, dtype=np.int64) == y_slot).astype(np.float64)
             c_means_ctrl = np.array([ctrl_ok[ctids == u].mean() for u in uniq_c], dtype=np.float64)
             diff_g = c_means_real - c_means_ctrl
-            obs_delta = float(real_correct.mean() - ctrl_ok.mean())
+            obs_delta = float(diff_g.mean())
+            obs_delta_window_weighted = float(real_correct.mean() - ctrl_ok.mean())
 
             boot_d = diff_g[picks].mean(axis=1)
             # Paired cluster sign-flip permutation test (n_perm replicates)
             signs = rng.choice(np.array([-1.0, 1.0]), size=(n_perm, n_g))
-            c_weights = np.array([float(np.sum(ctids == u)) for u in uniq_c], dtype=np.float64)
-            c_weights /= max(1.0, c_weights.sum())
-            null_deltas = (signs * diff_g[None, :]) @ c_weights
+            null_deltas = (signs * diff_g[None, :]).mean(axis=1)
             p_paired = float((1 + np.sum(null_deltas >= obs_delta)) / (n_perm + 1))
             paired_controls[cname] = {
                 "control_acc": float(ctrl_ok.mean()),
                 "delta_acc": obs_delta,
+                "delta_acc_window_weighted": obs_delta_window_weighted,
                 "ci_low": float(np.percentile(boot_d, 2.5)),
                 "ci_high": float(np.percentile(boot_d, 97.5)),
                 "p_value_paired_cluster_perm": p_paired,
@@ -308,10 +321,16 @@ def compute_statistical_significance(
         "n_boot": int(n_boot),
         "n_trials": int(len(uniq_trials)),
         "n_content_groups": int(n_g),
+        "n_distinct_sign_flip_configs": int(2 ** min(n_g, 62)),
+        "inference_reliable": bool(n_g >= 20),
+        "inference_note": (
+            "OK" if n_g >= 20 else f"Only {n_g} content groups (<20): CIs and p-values are not reliable."
+        ),
         "observed_10s_acc": obs_acc,
         "acc_ci_low": float(np.percentile(boot_real, 2.5)),
         "acc_ci_high": float(np.percentile(boot_real, 97.5)),
         "trial_blocked_perm_vs_chance": {
+            "scheme": perm_scheme,
             "null_mean": float(null_accs.mean()),
             "null_std": float(null_accs.std()),
             "null_p95": float(np.percentile(null_accs, 95)),

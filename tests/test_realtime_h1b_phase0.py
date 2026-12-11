@@ -296,3 +296,48 @@ def test_scripts_27_and_28_end_to_end_deliverables(tmp_path: Path) -> None:
     manifest = json.loads((r_out / "run_manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["checkpoint_sha256"]) == 2
     assert rep_res["scientific"]["n_windows"] == 15
+
+
+def test_r1_selector_covers_all_classes_and_many_content_ids() -> None:
+    m27 = _load_script("scripts/27_realtime_replay.py", "m27_selector_test")
+    pairs = []
+    g = 0
+    for s in range(1, 17):
+        for c in range(100):
+            pairs.append({
+                "sid": f"S{s:02d}", "subject_int": s, "tid": f"eval_{c + 1:03d}",
+                "att_idx": c % 4, "att_spk": c % 4 + 1, "fold": c % 5, "global_trial_idx": g,
+            })
+            g += 1
+    sel = m27._select_trials_for_tier(pairs, "R1")
+    assert len(sel) == 20
+    assert {it["att_idx"] for it in sel} == {0, 1, 2, 3}
+    assert len({it["tid"] for it in sel}) == 20
+    assert len({(it["sid"], it["tid"]) for it in sel}) == 20
+
+
+def test_metrics_flag_missing_classes_degenerate_perm_and_consistent_weighting() -> None:
+    rng = np.random.default_rng(3)
+    n_trials, wpt = 8, 5
+    n = n_trials * wpt
+    tids = np.repeat(np.arange(n_trials), wpt)
+    subjs = np.repeat(np.arange(n_trials), wpt)  # one trial per subject -> stratified perm degenerate
+    ctids = np.repeat(np.array(["a", "b"] * (n_trials // 2)), wpt)
+    perms = np.tile(np.arange(4), (n, 1))
+    true_slot = np.repeat(np.array([0, 1] * (n_trials // 2)), wpt)  # only classes 0,1 present
+    logits = rng.normal(size=(n, 4)).astype(np.float32)
+    logits[np.arange(n), true_slot] += 2.0
+
+    sci = compute_scientific_performance(logits, true_slot, perms, subjs, tids)
+    assert sci["four_class_metrics_valid"] is False
+    assert sci["classes_present"] == [0, 1]
+    assert abs(sci["macro_recall"] - sci["balanced_accuracy"]) < 1e-9
+
+    stats = compute_statistical_significance(
+        logits, true_slot, perms, subjs, tids, ctids,
+        control_preds={"zero_eeg": np.zeros(n, dtype=np.int64)}, n_perm=200, n_boot=100, seed=1,
+    )
+    assert stats["inference_reliable"] is False
+    assert stats["trial_blocked_perm_vs_chance"]["scheme"] == "global_trial_fallback"
+    pc = stats["paired_vs_controls"]["zero_eeg"]
+    assert "delta_acc_window_weighted" in pc

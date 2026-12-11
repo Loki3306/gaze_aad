@@ -444,6 +444,16 @@ class ResourceAndPowerMonitor:
         elif len(ps) == 1:
             active_energy_j = ps[0] * wall_sec
 
+        if "external_wall_meter" in backends:
+            power_scope = "whole_machine_wall"
+        elif "rapl" in backends and any(b in backends for b in ("nvml", "nvidia_smi")):
+            power_scope = "cpu_package_plus_gpu_device"
+        elif "rapl" in backends:
+            power_scope = "cpu_package_only"
+        elif any(b in backends for b in ("nvml", "nvidia_smi")):
+            power_scope = "gpu_device_only_NOT_whole_system"
+        else:
+            power_scope = "unavailable"
         avg_power_w = (active_energy_j / wall_sec) if active_energy_j is not None else None
         active_kwh = (active_energy_j / 3.6e6) if active_energy_j is not None else None
 
@@ -486,6 +496,7 @@ class ResourceAndPowerMonitor:
             "gpu_mem_mb_peak": round(float(np.max(gpu_mems)), 2) if gpu_mems else None,
             "torch_cuda_peak_allocated_mb": round(float(torch_peak_vram_mb), 2),
             "power_backends_used": backends,
+            "power_scope": power_scope,
             "idle_power_watts": self.idle_power_watts,
             "avg_measured_power_watts": round(avg_power_w, 4) if avg_power_w is not None else None,
             "total_active_energy_joules": round(active_energy_j, 4) if active_energy_j is not None else None,

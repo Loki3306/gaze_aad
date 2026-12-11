@@ -64,6 +64,37 @@ from src.utils.reproducibility import collect_environment_metadata, set_seed
 logger = get_logger("realtime_replay_27")
 
 
+def _select_balanced_trials(all_pairs: list[dict[str, Any]], n_trials: int = 20) -> list[dict[str, Any]]:
+    """Pick trials covering all attended classes, maximizing distinct content IDs and subject spread.
+
+    Cycles attended classes 0..3; within a class prefers an unseen content_tid and the least-used subject.
+    """
+    by_cls: dict[int, list[dict[str, Any]]] = {}
+    for it in all_pairs:
+        by_cls.setdefault(int(it["att_idx"]), []).append(it)
+    classes = sorted(by_cls.keys())
+    picked: list[dict[str, Any]] = []
+    used_ids: set[tuple[str, str]] = set()
+    seen_tids: set[str] = set()
+    subj_use: dict[str, int] = {}
+    target = min(n_trials, len(all_pairs))
+    ci = 0
+    while len(picked) < target and classes:
+        cls = classes[ci % len(classes)]
+        ci += 1
+        pool = [x for x in by_cls[cls] if (x["sid"], x["tid"]) not in used_ids]
+        if not pool:
+            classes = [c for c in classes if c != cls]
+            continue
+        pool.sort(key=lambda x: (x["tid"] in seen_tids, subj_use.get(x["sid"], 0), x["global_trial_idx"]))
+        it = pool[0]
+        picked.append(it)
+        used_ids.add((it["sid"], it["tid"]))
+        seen_tids.add(it["tid"])
+        subj_use[it["sid"]] = subj_use.get(it["sid"], 0) + 1
+    return picked
+
+
 def _select_trials_for_tier(
     all_pairs: list[dict[str, Any]],
     tier: str,
@@ -82,20 +113,7 @@ def _select_trials_for_tier(
                 break
         return picked
     if tier == "R1":
-        # 20 trials stratified across the 16 subjects
-        picked = []
-        by_s: dict[str, list[dict[str, Any]]] = {}
-        for item in all_pairs:
-            by_s.setdefault(item["sid"], []).append(item)
-        round_idx = 0
-        while len(picked) < min(20, len(all_pairs)):
-            for sid in sorted(by_s.keys()):
-                if round_idx < len(by_s[sid]):
-                    picked.append(by_s[sid][round_idx])
-                    if len(picked) >= 20:
-                        break
-            round_idx += 1
-        return picked
+        return _select_balanced_trials(all_pairs, n_trials=20)
     if tier == "R3":
         # Each trial is 30s (0.5 min)
         n_tr = max(1, int(round(max_paced_minutes * 2.0)))
@@ -546,6 +564,20 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
         ) if args.tier == "R2" else None,
     }
 
+    if args.require_parity:
+        if n_export_compared == 0:
+            raise RuntimeError(
+                "--require-parity set but 0 windows were compared against exported H1b logits. "
+                "Provide --h1b-logits-dir containing h1b_fold_XX_logits.npz for the selected folds."
+            )
+        if slot_order_mismatches > 0 or max_export_logit_diff > args.parity_atol:
+            raise RuntimeError(
+                f"Parity failed: slot mismatches={slot_order_mismatches}, "
+                f"max logit diff={max_export_logit_diff:.3e} > atol={args.parity_atol:.1e}"
+            )
+    if n_export_compared == 0:
+        logger.warning("PARITY NOT VERIFIED: 0 windows compared against exported logits (no --h1b-logits-dir match).")
+
     manifest = {
         "benchmark_mode": "Mode_A_Offline_Equivalent_Raw_Replay",
         "tier": args.tier,
@@ -643,6 +675,12 @@ def _write_markdown_report(path: Path, manifest: dict[str, Any], bundle: dict[st
         "> evaluated separately in Mode B.",
         "",
         "## 1. Parity & Checkpoint Verification",
+        (
+            "> **PARITY NOT VERIFIED**: 0 windows were compared against exported H1b logits. "
+            "Strict checkpoint loading alone does not prove raw-to-logit equivalence."
+            if par["n_windows_compared_against_exported_logits"] == 0
+            else "> Parity checked against exported H1b logits."
+        ),
         f"- **Git commit**: `{manifest['environment']['git_commit']}`",
         f"- **Checkpoints verified (`strict=True`)**: `{len(manifest['checkpoint_sha256'])}` folds",
         f"- **Cache parity (`n={par['n_trials_compared_against_cache']}` trials)**: "
@@ -651,6 +689,16 @@ def _write_markdown_report(path: Path, manifest: dict[str, Any], bundle: dict[st
         f"slot mismatches = `{par['slot_order_mismatches_vs_export']}`, max logit diff = `{par['max_logit_abs_diff_vs_export']}`",
         "",
         "## 2. Scientific Performance (Separate 10s Window vs 30s Trial Metrics)",
+        (
+            f"> **WARNING**: only classes {sci['classes_present']} are present in this sample; macro/balanced metrics are NOT four-class results."
+            if not sci.get("four_class_metrics_valid", True)
+            else f"> All four attended classes present ({sci['classes_present']})."
+        ),
+        (
+            f"> **WARNING**: {stats['inference_note']}"
+            if not stats.get("inference_reliable", True)
+            else f"> Inference groups OK ({stats['n_content_groups']} content groups)."
+        ),
         f"- **10-second window accuracy (`n={sci['n_windows']}`)**: **`{sci['window_10s_accuracy']:.4f}`** "
         f"(95% content-cluster CI `[{stats['acc_ci_low']:.4f}, {stats['acc_ci_high']:.4f}]`, "
         f"trial-blocked perm `p = {stats['trial_blocked_perm_vs_chance']['p_value']:.4f}`)",
@@ -718,7 +766,8 @@ def _write_markdown_report(path: Path, manifest: dict[str, Any], bundle: dict[st
         f"RAM avg/peak=`{res['proc_ram_mb_avg']} / {res['proc_ram_mb_peak']} MB`",
         f"- **GPU**: util avg/peak=`{res['gpu_util_pct_avg']} / {res['gpu_util_pct_peak']}%`, "
         f"torch peak VRAM=`{res['torch_cuda_peak_allocated_mb']} MB`",
-        f"- **Power telemetry backends**: `{res['power_backends_used']}` (avg power=`{res['avg_measured_power_watts']} W`, idle=`{res['idle_power_watts']} W`)",
+        f"- **Power telemetry backends**: `{res['power_backends_used']}` | **scope: `{res['power_scope']}`** "
+        f"(avg power=`{res['avg_measured_power_watts']} W`, idle=`{res['idle_power_watts']} W`)",
         f"- **Energy**: total active=`{res['total_active_energy_joules']} J` (`{res['total_active_energy_kwh']} kWh`), "
         f"incremental=`{res['incremental_energy_joules']} J`, per prediction=`{res['energy_per_prediction_joules']} J`, "
         f"per 30s trial=`{res['energy_per_30s_trial_joules']} J`",
@@ -741,6 +790,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-paced-minutes", type=float, default=30.0)
     p.add_argument("--pace-speedup", type=float, default=1.0, help="1.0 = real wall-clock 5s cadence for R3")
     p.add_argument("--no-prefetch", action="store_true")
+    p.add_argument(
+        "--require-parity",
+        action="store_true",
+        help="Fail if no windows were compared against exported H1b logits (requires --h1b-logits-dir) or if parity exceeds tolerance.",
+    )
+    p.add_argument("--parity-atol", type=float, default=1e-3)
     p.add_argument("--power-poll-sec", type=float, default=0.2)
     p.add_argument("--idle-watts", type=float, default=None)
     p.add_argument("--external-active-watts", type=float, default=None)
