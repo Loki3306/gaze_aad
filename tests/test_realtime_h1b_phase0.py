@@ -341,3 +341,26 @@ def test_metrics_flag_missing_classes_degenerate_perm_and_consistent_weighting()
     assert stats["trial_blocked_perm_vs_chance"]["scheme"] == "global_trial_fallback"
     pc = stats["paired_vs_controls"]["zero_eeg"]
     assert "delta_acc_window_weighted" in pc
+    assert "observed_10s_acc_window_weighted" in stats
+
+
+def test_equal_weight_content_group_accuracy_matches_bootstrap_estimand() -> None:
+    # Unequal content-group sizes: group A has 10 windows (0% acc), group B has 2 windows (100% acc)
+    # Window-weighted = 2/12 = 0.1667; group-weighted = (0.0 + 1.0)/2 = 0.5000
+    n = 12
+    tids = np.arange(n)
+    subjs = np.zeros(n, dtype=np.int64)
+    ctids = np.array(["A"] * 10 + ["B"] * 2)
+    perms = np.tile(np.arange(4), (n, 1))
+    true_slot = np.zeros(n, dtype=np.int64)
+    logits = np.zeros((n, 4), dtype=np.float32)
+    logits[:10, 1] = 5.0  # wrong on group A
+    logits[10:, 0] = 5.0  # right on group B
+
+    stats = compute_statistical_significance(
+        logits, true_slot, perms, subjs, tids, ctids,
+        control_preds={}, n_perm=50, n_boot=200, seed=7,
+    )
+    assert abs(stats["observed_10s_acc"] - 0.5) < 1e-9
+    assert abs(stats["observed_10s_acc_window_weighted"] - (2.0 / 12.0)) < 1e-9
+    assert stats["acc_ci_low"] <= stats["observed_10s_acc"] <= stats["acc_ci_high"]

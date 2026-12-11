@@ -251,7 +251,7 @@ def compute_statistical_significance(
     pred_spk = perm[np.arange(n), pred_slot]
     true_spk = perm[np.arange(n), y_slot]
     real_correct = (pred_slot == y_slot).astype(np.float64)
-    obs_acc = float(real_correct.mean())
+    obs_acc_window_weighted = float(real_correct.mean())
 
     # 1. Trial-blocked, subject-stratified permutation test against chance
     uniq_trials = np.unique(tids)
@@ -281,12 +281,13 @@ def compute_statistical_significance(
             perm_t_spk[s_t_idx] = rng.permutation(trial_true_spk[s_t_idx])
         null_accs[b] = trial_pred_counts[t_arange, perm_t_spk].sum() / max(1.0, tot_w)
 
-    p_vs_chance = float((1 + np.sum(null_accs >= obs_acc)) / (n_perm + 1))
+    p_vs_chance = float((1 + np.sum(null_accs >= obs_acc_window_weighted)) / (n_perm + 1))
 
     # 2. Content-group cluster bootstrap 95% CI for accuracy
     uniq_c = np.unique(ctids)
     n_g = len(uniq_c)
     c_means_real = np.array([real_correct[ctids == u].mean() for u in uniq_c], dtype=np.float64)
+    obs_acc_group_weighted = float(c_means_real.mean())
     picks = rng.integers(0, n_g, size=(n_boot, n_g))
     boot_real = c_means_real[picks].mean(axis=1)
 
@@ -326,7 +327,8 @@ def compute_statistical_significance(
         "inference_note": (
             "OK" if n_g >= 20 else f"Only {n_g} content groups (<20): CIs and p-values are not reliable."
         ),
-        "observed_10s_acc": obs_acc,
+        "observed_10s_acc": obs_acc_group_weighted,
+        "observed_10s_acc_window_weighted": obs_acc_window_weighted,
         "acc_ci_low": float(np.percentile(boot_real, 2.5)),
         "acc_ci_high": float(np.percentile(boot_real, 97.5)),
         "trial_blocked_perm_vs_chance": {

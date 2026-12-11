@@ -300,7 +300,12 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
             if p_npz.exists():
                 te_ref = load_fold_logits_npz(p_npz, split_filter="outer_test")
                 for i_w, g_w in enumerate(te_ref["window_index"].tolist()):
-                    exported_ref_by_gidx[int(g_w)] = {
+                    g_w_int = int(g_w)
+                    if g_w_int in exported_ref_by_gidx:
+                        raise ValueError(
+                            f"Duplicate window_index={g_w_int} in exported H1b logits (fold {f_num})."
+                        )
+                    exported_ref_by_gidx[g_w_int] = {
                         "logits": te_ref["logits"][i_w],
                         "spk_of_slot": te_ref["spk_of_slot"][i_w],
                         "true_slot": int(te_ref["true_slot"][i_w]),
@@ -316,6 +321,7 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
     n_cache_compared = 0
     max_export_logit_diff = 0.0
     n_export_compared = 0
+    export_compared_by_fold: dict[int, int] = {}
     slot_order_mismatches = 0
 
     pred_rows: list[dict[str, Any]] = []
@@ -422,6 +428,7 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
                         max_export_logit_diff, float(np.max(np.abs(inf["logits"] - ref_e["logits"])))
                     )
                     n_export_compared += 1
+                    export_compared_by_fold[f_num] = export_compared_by_fold.get(f_num, 0) + 1
 
                 amort = prep["per_window_amortized_ms"]
                 wt = inf["timings_ms"]
@@ -555,6 +562,8 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
         "max_eeg_64hz_abs_diff_vs_cache": max_eeg_cache_diff if n_cache_compared > 0 else None,
         "max_gammatone8_abs_diff_vs_cache": max_mb_cache_diff if n_cache_compared > 0 else None,
         "n_windows_compared_against_exported_logits": n_export_compared,
+        "n_windows_expected": len(pred_rows),
+        "export_compared_by_fold": {str(k): int(v) for k, v in sorted(export_compared_by_fold.items())},
         "slot_order_mismatches_vs_export": slot_order_mismatches,
         "max_logit_abs_diff_vs_export": max_export_logit_diff if n_export_compared > 0 else None,
         "frozen_reference_10s_acc": FROZEN_H1B_CONFIG["frozen_10s_reference_acc"],
@@ -569,6 +578,10 @@ def run_realtime_replay(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(
                 "--require-parity set but 0 windows were compared against exported H1b logits. "
                 "Provide --h1b-logits-dir containing h1b_fold_XX_logits.npz for the selected folds."
+            )
+        if n_export_compared != len(pred_rows):
+            raise RuntimeError(
+                f"Incomplete parity coverage: {n_export_compared}/{len(pred_rows)} windows compared"
             )
         if slot_order_mismatches > 0 or max_export_logit_diff > args.parity_atol:
             raise RuntimeError(
