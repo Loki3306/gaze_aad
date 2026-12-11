@@ -249,22 +249,28 @@ def _permutation_test_grouped(
     C: float = 1.0,
     n_perm: int = 500,
     seed: int = 42,
+    lbl_perms: np.ndarray | None = None,
+    Y_perms: np.ndarray | None = None,
+    return_null_accs: bool = False,
 ) -> dict[str, Any]:
     """Group-preserving permutation test parallelized across available GPUs (or CPU fallback)."""
     N = len(labels)
-    rng = np.random.default_rng(seed)
     uniq = np.unique(groups)
     grp_to_idx = [np.where(groups == u)[0] for u in uniq]
-    grp_labels = np.array([int(labels[idx[0]]) for idx in grp_to_idx], dtype=np.int64)
-
-    lbl_perms = np.empty((n_perm, N), dtype=np.int64)
-    Y_perms = np.zeros((N * K, n_perm), dtype=np.float32)
-    win_offsets = np.arange(N) * K
-    for p in range(n_perm):
-        perm_grp_lbl = rng.permutation(grp_labels)
-        for idx, gl in zip(grp_to_idx, perm_grp_lbl):
-            lbl_perms[p, idx] = gl
-        Y_perms[win_offsets + lbl_perms[p], p] = 1.0
+    att_constant_per_group = all(len(np.unique(labels[idx])) == 1 for idx in grp_to_idx)
+    if lbl_perms is None or Y_perms is None:
+        rng = np.random.default_rng(seed)
+        grp_labels = np.array([int(labels[idx[0]]) for idx in grp_to_idx], dtype=np.int64)
+        lbl_perms = np.empty((n_perm, N), dtype=np.int64)
+        Y_perms = np.zeros((N * K, n_perm), dtype=np.float32)
+        win_offsets = np.arange(N) * K
+        for p in range(n_perm):
+            perm_grp_lbl = rng.permutation(grp_labels)
+            for idx, gl in zip(grp_to_idx, perm_grp_lbl):
+                lbl_perms[p, idx] = gl
+            Y_perms[win_offsets + lbl_perms[p], p] = 1.0
+    else:
+        n_perm = int(lbl_perms.shape[0])
 
     n_gpus = torch.cuda.device_count()
     devices = [f"cuda:{i}" for i in range(n_gpus)] if n_gpus > 0 else ["cpu"]
@@ -283,23 +289,28 @@ def _permutation_test_grouped(
                     for sh, dev in zip(shards, devices)
                 ]
                 for sh, fut in zip(shards, futs):
-                    oof_probs[te][:, sh] = fut.result()
+                    oof_probs[np.ix_(te, sh)] = fut.result()
         else:
             oof_probs[te] = _gpu_batched_logreg_shard(X_tr, X_te, Y_perms[tr], C, devices[0])
 
     preds = oof_probs.reshape(N, K, n_perm).argmax(axis=1)  # (N, n_perm)
     null_accs = (preds == lbl_perms.T).mean(axis=0)
     p_val = float((np.sum(null_accs >= observed_acc) + 1) / (n_perm + 1))
-    return {
+    out: dict[str, Any] = {
         "observed_acc": float(observed_acc),
         "null_mean": float(null_accs.mean()),
         "null_std": float(null_accs.std()),
         "null_p95": float(np.percentile(null_accs, 95)),
+        "null_p99": float(np.percentile(null_accs, 99)),
         "null_max": float(null_accs.max()),
         "p_value": p_val,
         "n_perm": int(n_perm),
+        "att_constant_per_group": bool(att_constant_per_group),
         "devices_used": devices,
     }
+    if return_null_accs:
+        out["null_accs"] = null_accs
+    return out
 
 
 def _audit_qmatch(A_raw: np.ndarray, A_qm: np.ndarray) -> dict[str, Any]:
