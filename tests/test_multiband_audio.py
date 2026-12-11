@@ -289,3 +289,34 @@ def test_window_trial_arrays_pads_short_multiband_trial() -> None:
     for k in range(4):
         assert w["audio"][k].shape == (5, 640, 8)
         assert np.all(w["audio"][k][4, -5:, :] == 0.0)
+
+
+def test_gammatone_torch_lfilter_matches_scipy_sosfilt() -> None:
+    rng = np.random.default_rng(77)
+    wav = rng.normal(0.0, 1.0, size=16_000 * 5).astype(np.float32)
+    ref = extract_gammatone_subband_envelopes(wav, fs_in=16_000, fs_out=64, use_gpu=False)
+    # Test the torchaudio lfilter path directly (runs on CPU here or CUDA on GPU machine)
+    from src.preprocessing.multiband_audio import (
+        DEFAULT_F_HIGH_HZ,
+        DEFAULT_F_LOW_HZ,
+        DEFAULT_GAMMATONE_CHANNELS,
+        DEFAULT_GAMMATONE_GROUPS,
+        DEFAULT_POWER_COMPRESS,
+        _cached_gammatone_filterbank,
+        _gammatone_rectified_groups_torch,
+    )
+    from scipy.signal import sosfiltfilt
+    from src.preprocessing.eeg_preprocessing import resample_signal, zscore_channels
+
+    sos_all, groups, lp_sos = _cached_gammatone_filterbank(
+        16_000, DEFAULT_GAMMATONE_CHANNELS, DEFAULT_GAMMATONE_GROUPS, DEFAULT_F_LOW_HZ, DEFAULT_F_HIGH_HZ
+    )
+    grp_means = _gammatone_rectified_groups_torch(
+        wav.astype(np.float64), sos_all, groups, power=DEFAULT_POWER_COMPRESS, device=torch.device("cpu")
+    )
+    cand = np.stack(
+        [zscore_channels(resample_signal(sosfiltfilt(lp_sos, grp_means[gi]).astype(np.float32), 16_000, 64))
+         for gi in range(len(groups))],
+        axis=1,
+    ).astype(np.float32)
+    assert np.allclose(ref, cand, atol=1e-5)

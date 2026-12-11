@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
+import torch
 from scipy.signal import butter, sosfilt, sosfiltfilt
 
 from src.preprocessing.audio_preprocessing import (
@@ -123,6 +125,43 @@ def slaney_gammatone_sos(cf_hz: float, fs: int = AUDIO_FS_RAW) -> np.ndarray:
     return sos
 
 
+@lru_cache(maxsize=16)
+def _cached_gammatone_filterbank(
+    fs_in: int,
+    n_channels: int,
+    n_groups: int,
+    f_low: float,
+    f_high: float,
+) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
+    """Cache `(n_channels, 4, 6)` SOS filterbank, group indices, and 20 Hz LP SOS."""
+    cfs = gammatone_erb_center_frequencies(n_channels=n_channels, f_low=f_low, f_high=f_high)
+    sos_all = np.stack([slaney_gammatone_sos(float(c), fs=fs_in) for c in cfs], axis=0)
+    groups = gammatone_group_indices(n_channels=n_channels, n_groups=n_groups)
+    lp_sos = butter(4, 20.0 / (float(fs_in) / 2.0), btype="low", output="sos")
+    return sos_all, groups, lp_sos
+
+
+def _gammatone_rectified_groups_torch(
+    x: np.ndarray,
+    sos_all: np.ndarray,
+    groups: list[np.ndarray],
+    power: float,
+    device: torch.device,
+) -> np.ndarray:
+    """Run 28-channel 4-stage SOS Gammatone + HWR + power compression in parallel via torchaudio."""
+    import torchaudio
+
+    n_ch = sos_all.shape[0]
+    xt = torch.from_numpy(x).to(device=device, dtype=torch.float64).unsqueeze(0).expand(n_ch, -1).contiguous()
+    st = torch.from_numpy(sos_all).to(device=device, dtype=torch.float64)
+    y = xt
+    for s in range(4):
+        y = torchaudio.functional.lfilter(y, st[:, s, 3:6], st[:, s, 0:3], clamp=False)
+    rect = torch.clamp(y, min=0.0).pow(float(power))
+    grp_means = torch.stack([rect[idx].mean(dim=0) for idx in groups], dim=0)
+    return grp_means.detach().cpu().numpy().astype(np.float32)
+
+
 def extract_gammatone_subband_envelopes(
     audio: np.ndarray,
     fs_in: int = AUDIO_FS_RAW,
@@ -133,6 +172,7 @@ def extract_gammatone_subband_envelopes(
     f_low: float = DEFAULT_F_LOW_HZ,
     f_high: float = DEFAULT_F_HIGH_HZ,
     power: float = DEFAULT_POWER_COMPRESS,
+    use_gpu: bool | None = None,
 ) -> np.ndarray:
     """Extract `(T_out, n_groups)` float32 power-compressed Gammatone subband envelopes at 64 Hz."""
     x = np.asarray(audio, dtype=np.float64).reshape(-1)
@@ -140,16 +180,26 @@ def extract_gammatone_subband_envelopes(
         current_rms = float(np.sqrt(np.mean(x ** 2))) + 1e-8
         x = x * (target_rms / current_rms)
 
-    cfs = gammatone_erb_center_frequencies(n_channels=n_channels, f_low=f_low, f_high=f_high)
-    groups = gammatone_group_indices(n_channels=n_channels, n_groups=n_groups)
-    lp_sos = butter(4, 20.0 / (float(fs_in) / 2.0), btype="low", output="sos")
+    sos_all, groups, lp_sos = _cached_gammatone_filterbank(
+        int(fs_in), int(n_channels), int(n_groups), float(f_low), float(f_high)
+    )
+    use_cuda = torch.cuda.is_available() if use_gpu is None else bool(use_gpu)
+    if use_cuda:
+        grp_means = _gammatone_rectified_groups_torch(
+            x, sos_all, groups, power=float(power), device=torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
+        band_envs: list[np.ndarray] = []
+        for gi in range(len(groups)):
+            env_lp = sosfiltfilt(lp_sos, grp_means[gi]).astype(np.float32)
+            env_64 = resample_signal(env_lp, fs_in, fs_out)
+            band_envs.append(zscore_channels(env_64))
+        return np.stack(band_envs, axis=1).astype(np.float32)
 
-    band_envs: list[np.ndarray] = []
+    band_envs = []
     for idx in groups:
         grp_acc: np.ndarray | None = None
         for ch_i in idx:
-            gt_sos = slaney_gammatone_sos(float(cfs[ch_i]), fs=fs_in)
-            sub = sosfilt(gt_sos, x)
+            sub = sosfilt(sos_all[ch_i], x)
             rect = np.maximum(sub, 0.0) ** float(power)
             grp_acc = rect if grp_acc is None else (grp_acc + rect)
         assert grp_acc is not None

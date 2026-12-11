@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ import numpy as np
 from src.data.alignment_audit import compute_timing_fingerprint
 from src.data.audio_loader import load_trial_audio_files
 from src.data.dataset_access import fetch_json_file
-from src.data.hf_streaming import DEFAULT_REPO_ID, PINNED_REVISION, get_default_cache_dir
+from src.data.hf_streaming import DEFAULT_REPO_ID, PINNED_REVISION, download_hf_file, get_default_cache_dir
 from src.data.trial_loader import load_eeg_trial, load_metadata_bundle, load_timing_json
 from src.preprocessing.audio_preprocessing import (
     N_SPEAKERS,
@@ -171,7 +172,6 @@ def build_eeg_only_dataset(
 
     subj_list = subjects or [f"S{i:02d}" for i in range(1, 17)]
     audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
-    audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
 
     all_eeg: list[np.ndarray] = []
     all_audio: list[list[np.ndarray]] = [[] for _ in range(N_SPEAKERS)]
@@ -435,6 +435,53 @@ def _load_or_compute_multiband_audio_64hz(
     return envs_mb
 
 
+def _prefetch_subject_hf_files(
+    sid: str,
+    tids: list[str],
+    *,
+    proc_dir: Path,
+    mb_dir: Path | None,
+    audio_manifest: dict[str, dict[str, str]],
+    repo_id: str,
+    cache_dir: Path,
+    rebuild_cache: bool,
+    max_workers: int = 8,
+) -> None:
+    """Download missing EEG parquets, timing JSONs, and audio FLACs for `sid` in parallel."""
+    rel_paths: list[str] = []
+    seen: set[str] = set()
+    for tid in tids:
+        need_eeg = rebuild_cache or not (proc_dir / f"{sid}_{tid}.npz").exists()
+        need_mb = mb_dir is not None and (rebuild_cache or not (mb_dir / f"{sid}_{tid}.npz").exists())
+        if not need_eeg and not need_mb:
+            continue
+        if need_eeg:
+            p_eeg = f"data/eeg/subject={sid}/trial={tid}.parquet"
+            if p_eeg not in seen:
+                seen.add(p_eeg)
+                rel_paths.append(p_eeg)
+        p_tim = f"media/timing/subject={sid}/trial={tid}.json"
+        if p_tim not in seen:
+            seen.add(p_tim)
+            rel_paths.append(p_tim)
+        if tid in audio_manifest:
+            for fname in audio_manifest[tid].values():
+                p_aud = f"media/audio/{tid}/{fname}"
+                if p_aud not in seen:
+                    seen.add(p_aud)
+                    rel_paths.append(p_aud)
+
+    if not rel_paths:
+        return
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [
+            pool.submit(download_hf_file, rp, repo_id=repo_id, cache_dir=cache_dir)
+            for rp in rel_paths
+        ]
+        for f in futs:
+            f.result()
+
+
 def build_eeg_subset_dataset(
     montage: str | list[str],
     subjects: list[str] | None = None,
@@ -486,6 +533,18 @@ def build_eeg_subset_dataset(
     audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
     audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
 
+    is_v2 = cache_version == "v2_repaired"
+    align_tag = "" if align_mode == "legacy" else f"_{align_mode}"
+    bpol_tag = "" if bad_ch_policy == "keep" else f"_{bad_ch_policy}"
+    cache_suffix = (montage_key if ref_mode == "subset_car" else f"{montage_key}_{ref_mode}") + align_tag + bpol_tag
+    proc_dir = cdir / f"{'preprocessed_64hz_v2_' if is_v2 else 'preprocessed_64hz_'}{cache_suffix}"
+    mb_dir = (
+        cdir / f"preprocessed_64hz_mb_{audio_feature_type}{align_tag}"
+        if audio_feature_type != "broadband"
+        else None
+    )
+    tids_list = [str(t) for t in trials_df["trial_id"].tolist()]
+
     all_eeg: list[np.ndarray] = []
     all_audio: list[list[np.ndarray]] = [[] for _ in range(N_SPEAKERS)]
     all_att_idxs: list[np.ndarray] = []
@@ -497,6 +556,17 @@ def build_eeg_subset_dataset(
 
     for sid in subj_list:
         s_int = int(sid.lstrip("S"))
+        if len(tids_list) >= 10:
+            _prefetch_subject_hf_files(
+                sid,
+                tids_list,
+                proc_dir=proc_dir,
+                mb_dir=mb_dir,
+                audio_manifest=audio_manifest,
+                repo_id=repo_id,
+                cache_dir=cdir,
+                rebuild_cache=rebuild_cache,
+            )
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
