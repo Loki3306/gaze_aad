@@ -182,6 +182,32 @@ def build_eeg_only_dataset(
 
     for sid in subj_list:
         s_int = int(sid.lstrip("S"))
+        if num_workers > 1:
+            from concurrent.futures import ProcessPoolExecutor
+
+            tasks = [
+                (
+                    sid,
+                    str(row["trial_id"]),
+                    montage_key,
+                    selected_channels,
+                    ref_mode,
+                    meta["audio_layout"],
+                    audio_manifest,
+                    repo_id,
+                    cdir,
+                    align_mode,
+                    cache_version,
+                    rebuild_cache,
+                    bad_ch_policy,
+                    cache_audio_type,
+                    int(n_audio_bands),
+                )
+                for _, row in trials_df.iterrows()
+            ]
+            with ProcessPoolExecutor(max_workers=int(num_workers)) as pool:
+                for fut in [pool.submit(_prewarm_subset_trial_worker, t) for t in tasks]:
+                    fut.result()
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
@@ -482,6 +508,30 @@ def _prefetch_subject_hf_files(
             f.result()
 
 
+def _prewarm_subset_trial_worker(task: tuple[Any, ...]) -> None:
+    (
+        sid, tid, montage_key, selected_channels, ref_mode, audio_layout,
+        audio_manifest, repo_id, cdir, align_mode, cache_version, rebuild_cache,
+        bad_ch_policy, cache_audio_type, n_audio_bands,
+    ) = task
+    audio_env_mem: dict[tuple[str, str, str], list[np.ndarray]] = {}
+    audio_mb_mem: dict[tuple[str, str, str, str, int], list[np.ndarray]] = {}
+    _load_or_compute_subset_trial_64hz(
+        sid=sid, tid=tid, montage_key=montage_key, montage=selected_channels,
+        ref_mode=ref_mode, audio_layout=audio_layout, audio_manifest=audio_manifest,
+        repo_id=repo_id, cache_dir=cdir, audio_env_mem=audio_env_mem,
+        align_mode=align_mode, cache_version=cache_version,
+        rebuild_cache=rebuild_cache, bad_ch_policy=bad_ch_policy,
+    )
+    if cache_audio_type != "broadband":
+        _load_or_compute_multiband_audio_64hz(
+            sid=sid, tid=tid, audio_layout=audio_layout, audio_manifest=audio_manifest,
+            repo_id=repo_id, cache_dir=cdir, audio_mb_mem=audio_mb_mem,
+            align_mode=align_mode, audio_feature_type=cache_audio_type,
+            n_audio_bands=n_audio_bands, rebuild_cache=rebuild_cache,
+        )
+
+
 def build_eeg_subset_dataset(
     montage: str | list[str],
     subjects: list[str] | None = None,
@@ -498,6 +548,7 @@ def build_eeg_subset_dataset(
     max_bad_channels: int = 3,
     audio_feature_type: str = "broadband",
     n_audio_bands: int = 8,
+    num_workers: int = 1,
 ) -> dict[str, Any]:
     """Build leakage-free subset EEG dataset; delegates `full_32ch` to `build_eeg_only_dataset`."""
     if bad_ch_policy not in ("keep", "mask_zero", "exclude_trial"):
@@ -568,6 +619,32 @@ def build_eeg_subset_dataset(
                 cache_dir=cdir,
                 rebuild_cache=rebuild_cache,
             )
+        if num_workers > 1:
+            from concurrent.futures import ProcessPoolExecutor
+
+            tasks = [
+                (
+                    sid,
+                    str(row["trial_id"]),
+                    montage_key,
+                    selected_channels,
+                    ref_mode,
+                    meta["audio_layout"],
+                    audio_manifest,
+                    repo_id,
+                    cdir,
+                    align_mode,
+                    cache_version,
+                    rebuild_cache,
+                    bad_ch_policy,
+                    cache_audio_type,
+                    int(n_audio_bands),
+                )
+                for _, row in trials_df.iterrows()
+            ]
+            with ProcessPoolExecutor(max_workers=int(num_workers)) as pool:
+                for fut in [pool.submit(_prewarm_subset_trial_worker, t) for t in tasks]:
+                    fut.result()
         for _, row in trials_df.iterrows():
             tid = str(row["trial_id"])
             att_spk = int(row["attended_speaker"])
