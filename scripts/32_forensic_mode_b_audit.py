@@ -193,6 +193,14 @@ def run_dsp_forensic_audit() -> dict[str, Any]:
     }
 
 
+def _pad_to_len(arr: np.ndarray, target_len: int) -> np.ndarray:
+    if arr.shape[0] >= target_len:
+        return arr[:target_len]
+    pad_n = target_len - arr.shape[0]
+    pad_shape = (pad_n, *arr.shape[1:])
+    return np.concatenate([arr, np.zeros(pad_shape, dtype=arr.dtype)], axis=0)
+
+
 def _extract_mode_a_eeg(
     eeg_raw: np.ndarray,
     ch_names: list[str],
@@ -438,11 +446,11 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     good_idx = [i for i, ch in enumerate(sel_ch) if ch not in set(bads)]
                     eeg_f = eeg_f - (eeg_f[:, good_idx].mean(axis=1, keepdims=True) if len(good_idx) >= 2 else eeg_f.mean(axis=1, keepdims=True))
                     eeg_f_z = zscore_channels(eeg_f.astype(np.float32))
-                    e64 = resample_signal(eeg_f_z[-n_active_500:], EEG_FS_RAW, TARGET_FS)[-640:]
+                    e64 = _pad_to_len(resample_signal(eeg_f_z[-n_active_500:], EEG_FS_RAW, TARGET_FS), 640)[-640:]
 
                     t_sub = replace(tinfo, end_unix=t_end, overlap_sec=10.0 + 5.0 * w_pos)
                     a_envs = _extract_mode_a_audio(afiles, meta["audio_layout"], t_sub, align_mode="legacy", norm_full=True)
-                    aud_w = np.stack([a[-640:] for a in a_envs], axis=0)
+                    aud_w = np.stack([_pad_to_len(a, 640)[-640:] for a in a_envs], axis=0)
                     A_eq = equalize_modulation_4_8_hz(aud_w[None, ...], fs=float(TARGET_FS), low_hz=4.0, high_hz=8.0, taper_hz=1.0)
                     A_qm = quantile_match_multiband_candidates(A_eq)[0]
                     g_w = g_t * 5 + w_pos
@@ -463,13 +471,15 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             norm_full_a = not (not a_c and n_c)
             if e_c:
                 ep, e64_raw = _extract_causal_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo)
+                e64_raw = _pad_to_len(e64_raw, 1920)
             else:
-                e64_off = _extract_mode_a_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo, norm_full=norm_full_e)
+                e64_off = _pad_to_len(_extract_mode_a_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo, norm_full=norm_full_e), 1920)
 
             if a_c:
                 ap, a64_raw = _extract_causal_audio_legacy(afiles, meta["audio_layout"], tinfo)
+                a64_raw = [_pad_to_len(a, 1920) for a in a64_raw]
             else:
-                a64_off = _extract_mode_a_audio(afiles, meta["audio_layout"], tinfo, align_mode=al_m, norm_full=norm_full_a)
+                a64_off = [_pad_to_len(a, 1920) for a in _extract_mode_a_audio(afiles, meta["audio_layout"], tinfo, align_mode=al_m, norm_full=norm_full_a)]
 
             norm_e = CausalOnlineNormalizer(6, mode="rolling_30s")
             norm_a = [CausalOnlineNormalizer(8, mode="rolling_30s") for _ in range(4)]
