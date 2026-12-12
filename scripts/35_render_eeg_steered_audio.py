@@ -185,6 +185,7 @@ def main() -> None:
     p.add_argument("--ewma-alpha", type=float, default=0.5)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "abs_time_pad"])
     p.add_argument("--norm-mode", default="rolling_30s")
+    p.add_argument("--equalize-input-rms", action="store_true", help="RMS-equalize all 4 speakers to 0 dB before mixing.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--repo-id", default=DEFAULT_REPO_ID)
     args = p.parse_args()
@@ -269,6 +270,10 @@ def main() -> None:
                 seg = np.concatenate([seg, np.zeros(target_len - seg.shape[0], dtype=np.float64)])
             streams.append(seg[:target_len])
         streams_kn = np.stack(streams, axis=0)
+        if args.equalize_input_rms:
+            rms_k = np.sqrt(np.mean(streams_kn ** 2, axis=1, keepdims=True))
+            mean_rms = float(np.mean(rms_k))
+            streams_kn = streams_kn * (mean_rms / np.maximum(rms_k, 1e-9))
 
         raw_mix, steered_mix, gain_env = apply_smooth_option2_gain_steering(
             streams_kn, d_times, ewma_probs,
