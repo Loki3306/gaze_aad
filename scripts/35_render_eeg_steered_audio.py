@@ -58,6 +58,7 @@ def apply_smooth_option2_gain_steering(
     fs_hz: int = AUDIO_FS_RAW,
     g_min: float = 0.15,
     g_max: float = 1.80,
+    sharpen_power: float = 1.0,
     ramp_ms: float = 150.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Mix 4 candidate streams with strictly causal Option 2 smoothed probability-weighted gains.
@@ -95,6 +96,8 @@ def apply_smooth_option2_gain_steering(
         i0 = max(0, i0)
         p = np.asarray(p_vec, dtype=np.float64).reshape(N_SPEAKERS)
         p = np.clip(p, 0.0, 1.0)
+        if sharpen_power != 1.0:
+            p = np.power(np.maximum(p, 1e-12), float(sharpen_power))
         s = p.sum()
         p = p / s if s > 0 else p_init
         g_new = g_min + (g_max - g_min) * p
@@ -181,6 +184,7 @@ def main() -> None:
     p.add_argument("--n-incorrect", type=int, default=1)
     p.add_argument("--g-min", type=float, default=0.15)
     p.add_argument("--g-max", type=float, default=1.80)
+    p.add_argument("--sharpen-power", type=float, default=1.0, help="Exponent >1 sharpens soft EEG probs for stronger boost/suppression.")
     p.add_argument("--ramp-ms", type=float, default=150.0)
     p.add_argument("--ewma-alpha", type=float, default=0.5)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "abs_time_pad"])
@@ -277,7 +281,8 @@ def main() -> None:
 
         raw_mix, steered_mix, gain_env = apply_smooth_option2_gain_steering(
             streams_kn, d_times, ewma_probs,
-            fs_hz=AUDIO_FS_RAW, g_min=args.g_min, g_max=args.g_max, ramp_ms=args.ramp_ms,
+            fs_hz=AUDIO_FS_RAW, g_min=args.g_min, g_max=args.g_max,
+            sharpen_power=args.sharpen_power, ramp_ms=args.ramp_ms,
         )
         oracle = streams_kn[y_spk].astype(np.float32)
 
