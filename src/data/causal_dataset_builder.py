@@ -306,8 +306,8 @@ def _prefetch_raw_hf_for_uncached(
     for sid, tid in pairs:
         rel_paths.add(f"data/eeg/subject={sid}/trial={tid}.parquet")
         rel_paths.add(f"media/timing/subject={sid}/trial={tid}.json")
-        for rel in audio_manifest.get(tid, {}).values():
-            rel_paths.add(rel)
+        for fname in audio_manifest.get(tid, {}).values():
+            rel_paths.add(f"media/audio/{tid}/{fname}")
     if not rel_paths:
         return
     with ThreadPoolExecutor(max_workers=max_workers) as pool:

@@ -341,3 +341,27 @@ def test_audit_audio_timestamps_detects_fallback_and_offsets() -> None:
     assert res["explicit_counts_by_speaker"]["1"] == 1
     assert res["explicit_counts_by_speaker"]["3"] == 1
     assert abs(res["offset_vs_anchor_ms_by_speaker"]["3"]["median_ms"] - 84.0) < 1e-3
+
+
+def test_prefetch_raw_hf_uses_full_audio_relative_paths(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def _fake_dl(rel_path: str, repo_id: str, cache_dir: Path) -> Path:
+        seen.append(rel_path)
+        return tmp_path / rel_path
+
+    audio_manifest = {"eval_001": {"1": "spk1.flac", "2": "spk2.flac"}}
+    with patch.object(cdb, "download_hf_file", side_effect=_fake_dl):
+        cdb._prefetch_raw_hf_for_uncached(
+            [("S01", "eval_001")],
+            audio_manifest,
+            repo_id="dummy/repo",
+            cache_dir=tmp_path,
+            max_workers=2,
+        )
+    assert set(seen) == {
+        "data/eeg/subject=S01/trial=eval_001.parquet",
+        "media/timing/subject=S01/trial=eval_001.json",
+        "media/audio/eval_001/spk1.flac",
+        "media/audio/eval_001/spk2.flac",
+    }
