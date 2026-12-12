@@ -18,9 +18,9 @@
      - `8.0 Hz`: zero-lag correlation **`+0.5222`** (`+15.62 ms` lag).
      - `20.0 Hz`: zero-lag correlation **`-0.9870`**.
    - Because `RefCAADModel`'s `brain_enc` is a 5-layer dilated TCN (`RF = 63` samples ≈ 1 s) trained on zero-phase waveform morphology, scrambling the relative phase between delta (1–2 Hz), theta (4–8 Hz), and alpha/beta (10–20 Hz) directly degrades the learned temporal representation.
-2. **Uncompensated EEG-vs-Audio Differential Group Delay (`+109–125 ms` at 2 Hz, `+31–47 ms` at 4 Hz)**:
-   - Mode B matched only the **polyphase resampler** group delays (`31–32 ms` each), leaving the **EEG 1 Hz causal HPF phase lead (`-78 ms` at 2 Hz)** and the **Audio 20 Hz causal LPF + Gammatone IIR lag (`+31–47 ms`)** uncompensated.
-   - Measured through the **complete end-to-end pipeline** (including `apply_causal_car`, `CausalOnlineNormalizer`, `equalize_modulation_4_8_hz`, and `quantile_match_multiband_candidates`), audio lags EEG by **`+109.38` to `+125.00 ms` (7–8 samples at 64 Hz)** at `2.0 Hz` and **`+31.25` to `+46.88 ms` (2–3 samples)** at `4.0 Hz`, whereas Mode A has **`0.0 ms`** differential delay on bands 1–7 (`15.62 ms` on band 0).
+2. **Uncompensated EEG-vs-Audio Differential Group Delay (`+31.25–46.88 ms` on broadband 1.5–8 Hz chirp, `+618 ms` EEG group delay at 1 Hz → `+133 ms` at 2 Hz → `+37 ms` at 4 Hz)**:
+   - Mode B matched only the **polyphase resampler** group delays (`31–32 ms` each), leaving the **EEG causal IIR filter's non-linear phase & group delay** and the **Audio 20 Hz causal LPF + Gammatone IIR lag** uncompensated.
+   - Using analytical `freqz`/`sosfreqz` + unwrapped group delay and a non-periodic broadband `1.5–8.0 Hz` chirp through the **complete end-to-end pipeline**, Mode A has `0.0 ms` differential delay on bands 1–7 (`15.62 ms` on band 0), whereas Mode B has **`+31.25` to `+46.88 ms` (2–3 samples at 64 Hz)** across all 8 bands.
 3. **Queue Overflow in Earlier 950-Trial Run**:
    - In the earlier 950-trial run (`4,135` windows instead of `4,750`), `--queue-maxsize 8 --overflow-policy drop_oldest` silently dropped `615` (`12.95%`) windows under 4-worker fast replay. Passing `--queue-maxsize 64 --overflow-policy block` eliminates queue drops (verified at 250–2,000 milestones in the current run; final `queue_summary.json` must still confirm `dropped == 0` and `processed == 8000`).
 
@@ -57,22 +57,22 @@
 - Chunk-size invariance (`25`-sample chunks vs full `5000`-sample block): **`0.0`** max absolute difference.
 - Lag vs `resample_poly`: **`+15.62 ms`** (1 sample at 64 Hz), shifted Pearson correlation **`0.9967`**.
 
-### 2. EEG Filter Frequency Audit (`Mode B` vs `Mode A` at 64 Hz, steady-state `[3s..9s]`)
-| Freq (Hz) | Zero-Lag Corr (`r`) | Lag (`B - A`, ms) | Shifted Corr (`r`) | Amp Ratio (`B / A`) |
-|---:|---:|---:|---:|---:|
-| 1.0 | **`-0.9939`** | `-453.12` | `0.9001` | `1.4273` |
-| 2.0 | **`+0.5038`** | `-78.12` | `0.9923` | `1.0008` |
-| 4.0 | `+0.9998` | `0.00` | `0.9998` | `0.9926` |
-| 6.0 | `+0.8417` | `+15.62` | `0.9983` | `0.9841` |
-| 8.0 | **`+0.5222`** | `+15.62` | `0.9692` | `0.9696` |
-| 10.0 | **`+0.1415`** | `-78.12` (wrapped) | `0.9878` | `0.9501` |
-| 20.0 | **`-0.9870`** | `-125.00` | `0.9664` | `0.7580` |
+### 2. Analytical EEG Filter Frequency & Group-Delay Audit (`Mode B` Causal IIR vs `Mode A` Zero-Phase)
+| Freq (Hz) | Causal Phase (rad) | Phase Delay (ms) | Group Delay (ms) | Zero-Lag `cos(phase)` | Amp Ratio (`B / A`) |
+|---:|---:|---:|---:|---:|---:|
+| 1.0 | `-3.1227` | `496.99` | **`618.34`** | **`-0.9998`** | `1.4294` |
+| 2.0 | `-5.0221` | `399.65` | **`132.80`** | **`+0.3048`** | `1.0011` |
+| 4.0 | `-5.8803` | `233.97` | `37.37` | `+0.9199` | `1.0000` |
+| 6.0 | `-6.2332` | `165.34` | `22.42` | `+0.9988` | `1.0000` |
+| 8.0 | `-6.4810` | `128.93` | `17.22` | `+0.9805` | `1.0000` |
+| 10.0 | `-6.6796` | `106.31` | `14.98` | `+0.9225` | `1.0000` |
+| 20.0 | `-7.5202` | `59.84` | `13.08` | **`+0.3276`** | `1.0010` |
 
-### 3. Complete-Path Differential Delay (`Audio_band - EEG` after CAR + Norm + ModEq + QMatch)
-| Mod Freq | Mode A (`ms`, Bands 0..7) | Mode B (`ms`, Bands 0..7) |
-|---:|---|---|
-| **2.0 Hz** | `[15.62, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]` | **`[125.0, 125.0, 125.0, 125.0, 125.0, 109.38, 109.38, 109.38]`** |
-| **4.0 Hz** | `[15.62, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]` | **`[46.88, 46.88, 46.88, 46.88, 46.88, 31.25, 31.25, 31.25]`** |
+### 3. Non-Periodic Broadband Chirp Differential Delay (`1.5–8.0 Hz` AM Chirp, `Audio_band - EEG`)
+| Pipeline | Differential Delay (`ms`, Bands 0..7) |
+|---|---|
+| **Mode A** | `[15.62, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]` |
+| **Mode B** | **`[46.88, 31.25, 31.25, 31.25, 31.25, 31.25, 31.25, 31.25]`** |
 
 ### 4. Controlled Ablation Matrix (To Run on Kaggle via `scripts/32_forensic_mode_b_audit.py --run-ablations`)
 ```python
