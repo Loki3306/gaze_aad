@@ -228,6 +228,7 @@ class ResourceAndPowerMonitor:
         )
 
         self._proc = psutil.Process(os.getpid())
+        self._child_procs: dict[tuple[int, float], psutil.Process] = {}
         self._rapl_files = _discover_rapl_files()
         self._nvml_handles: list[Any] = []
         self._have_nvml = False
@@ -324,6 +325,28 @@ class ResourceAndPowerMonitor:
         sys_cpu = psutil.cpu_percent(interval=None)
         proc_cpu = self._proc.cpu_percent(interval=None)
         rss_mb = self._proc.memory_info().rss / (1024.0 ** 2)
+        child_cpu = 0.0
+        child_rss_mb = 0.0
+        try:
+            active_keys: set[tuple[int, float]] = set()
+            for ch in self._proc.children(recursive=True):
+                try:
+                    key = (ch.pid, ch.create_time())
+                    active_keys.add(key)
+                    cached_ch = self._child_procs.get(key)
+                    if cached_ch is None:
+                        ch.cpu_percent(interval=None)
+                        self._child_procs[key] = ch
+                    else:
+                        child_cpu += cached_ch.cpu_percent(interval=None)
+                    child_rss_mb += ch.memory_info().rss / (1024.0 ** 2)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            self._child_procs = {k: v for k, v in self._child_procs.items() if k in active_keys}
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        tree_cpu = proc_cpu + child_cpu
+        tree_rss_mb = rss_mb + child_rss_mb
         gpu_w, gpu_util, gpu_mem_mb = self._poll_gpu()
 
         rapl_j = _read_rapl_joules(self._rapl_files)
@@ -353,6 +376,8 @@ class ResourceAndPowerMonitor:
             "sys_cpu_pct": round(float(sys_cpu), 2),
             "proc_cpu_pct": round(float(proc_cpu), 2),
             "proc_rss_mb": round(float(rss_mb), 2),
+            "tree_cpu_pct": round(float(tree_cpu), 2),
+            "tree_rss_mb": round(float(tree_rss_mb), 2),
             "gpu_util_pct": round(float(gpu_util), 2) if gpu_util is not None else "",
             "gpu_mem_mb": round(float(gpu_mem_mb), 2) if gpu_mem_mb is not None else "",
             "cpu_pkg_power_w": round(float(cpu_pkg_w), 3) if cpu_pkg_w is not None else "",
@@ -375,7 +400,9 @@ class ResourceAndPowerMonitor:
             for idx in range(torch.cuda.device_count()):
                 torch.cuda.reset_peak_memory_stats(idx)
         ct = self._proc.cpu_times()
-        self._cpu_t0 = float(ct.user + ct.system)
+        children_u = getattr(ct, "children_user", 0.0) or 0.0
+        children_s = getattr(ct, "children_system", 0.0) or 0.0
+        self._cpu_t0 = float(ct.user + ct.system + children_u + children_s)
         self._t0_wall = time.perf_counter()
         self._rapl_j0 = _read_rapl_joules(self._rapl_files)
         self._stop_evt.clear()
@@ -389,7 +416,9 @@ class ResourceAndPowerMonitor:
             self._thread.join(timeout=3.0)
         self._t1_wall = time.perf_counter()
         ct = self._proc.cpu_times()
-        self._cpu_t1 = float(ct.user + ct.system)
+        children_u = getattr(ct, "children_user", 0.0) or 0.0
+        children_s = getattr(ct, "children_system", 0.0) or 0.0
+        self._cpu_t1 = float(ct.user + ct.system + children_u + children_s)
         self._rapl_j1 = _read_rapl_joules(self._rapl_files)
         if not self.samples:
             self._record_once([(self._t0_wall, self._rapl_j0)])
@@ -408,6 +437,8 @@ class ResourceAndPowerMonitor:
         sys_cpus = [float(s["sys_cpu_pct"]) for s in self.samples]
         proc_cpus = [float(s["proc_cpu_pct"]) for s in self.samples]
         rss_vals = [float(s["proc_rss_mb"]) for s in self.samples]
+        tree_cpus = [float(s.get("tree_cpu_pct", s["proc_cpu_pct"])) for s in self.samples]
+        tree_rss_vals = [float(s.get("tree_rss_mb", s["proc_rss_mb"])) for s in self.samples]
         gpu_utils = [float(s["gpu_util_pct"]) for s in self.samples if s["gpu_util_pct"] != ""]
         gpu_mems = [float(s["gpu_mem_mb"]) for s in self.samples if s["gpu_mem_mb"] != ""]
 
@@ -490,6 +521,10 @@ class ResourceAndPowerMonitor:
             "proc_cpu_pct_peak": round(float(np.max(proc_cpus)), 2) if proc_cpus else 0.0,
             "proc_ram_mb_avg": round(float(np.mean(rss_vals)), 2) if rss_vals else 0.0,
             "proc_ram_mb_peak": round(float(np.max(rss_vals)), 2) if rss_vals else 0.0,
+            "tree_cpu_pct_avg": round(float(np.mean(tree_cpus)), 2) if tree_cpus else 0.0,
+            "tree_cpu_pct_peak": round(float(np.max(tree_cpus)), 2) if tree_cpus else 0.0,
+            "tree_ram_mb_avg": round(float(np.mean(tree_rss_vals)), 2) if tree_rss_vals else 0.0,
+            "tree_ram_mb_peak": round(float(np.max(tree_rss_vals)), 2) if tree_rss_vals else 0.0,
             "gpu_util_pct_avg": round(float(np.mean(gpu_utils)), 2) if gpu_utils else None,
             "gpu_util_pct_peak": round(float(np.max(gpu_utils)), 2) if gpu_utils else None,
             "gpu_mem_mb_avg": round(float(np.mean(gpu_mems)), 2) if gpu_mems else None,
