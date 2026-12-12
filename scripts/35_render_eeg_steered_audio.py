@@ -37,7 +37,7 @@ from src.data.hf_streaming import DEFAULT_REPO_ID, get_default_cache_dir  # noqa
 from src.data.trial_loader import load_eeg_trial, load_metadata_bundle, load_timing_json  # noqa: E402
 from src.deployment.h1b_runtime import lock_and_load_h1b_checkpoints  # noqa: E402
 from src.deployment.streaming_runtime import BoundedInferenceQueue, ModeBStreamingRuntime  # noqa: E402
-from src.deployment.streaming_simulator import replay_trial_packets  # noqa: E402
+from src.deployment.streaming_simulator import build_trial_packet_schedule, replay_trial_packets  # noqa: E402
 from src.preprocessing.audio_preprocessing import AUDIO_FS_RAW, N_SPEAKERS  # noqa: E402
 from src.synchronization.clock_alignment import get_audio_device_start_unix  # noqa: E402
 from src.synchronization.timing_parser import parse_timing_json  # noqa: E402
@@ -222,20 +222,24 @@ def main() -> None:
         afiles = load_trial_audio_files(tid, audio_manifest, repo_id=args.repo_id, cache_dir=cdir)
 
         rt = ModeBStreamingRuntime(q, ch_names=eeg_d["ch_names"], norm_mode=args.norm_mode, gammatone_backend="cpu")
-        evs = replay_trial_packets(
-            rt,
-            session_id=f"{sid}_{tid}",
+        pkts = build_trial_packet_schedule(
             eeg_raw=eeg_d["eeg_raw"],
             t_sec=eeg_d["t_sec"],
             audio_files=afiles,
             audio_layout=audio_layout,
             timing=tinfo,
-            fold=fold,
-            base_global_window_index=0,
             eeg_chunk_ms=500.0,
             audio_chunk_ms=500.0,
             pre_anchor_warmup_sec=0.5,
             align_mode=args.align_mode,
+        )
+        evs = replay_trial_packets(
+            rt,
+            pkts,
+            session_id=f"{sid}_{tid}",
+            anchor_unix=tinfo.anchor_unix,
+            fold=fold,
+            base_global_window_index=0,
             pace_mode="fast",
             flush_on_complete=True,
         )
