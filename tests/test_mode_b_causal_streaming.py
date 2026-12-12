@@ -555,3 +555,78 @@ def test_18_reproducible_replay_and_script_30_end_to_end(tmp_path: Path) -> None
     pd.testing.assert_series_equal(df1["pred_speaker"], df2["pred_speaker"])
     pd.testing.assert_series_equal(df1["window_index"], df2["window_index"])
     assert res_b["mode_a_comparison"]["n_shared_windows"] == 15
+
+
+# 19. Pre-anchor warm-up initializes BOTH IIR states and polyphase FIR resampler history
+def test_19_pre_anchor_warmup_initializes_iir_and_fir_resampler_states() -> None:
+    rng = np.random.default_rng(19)
+    ep = StatefulCausalEEGPreprocessor()
+    ap = StatefulCausalGammatonePreprocessor()
+
+    pre_eeg = rng.normal(0.0, 1e-4, size=(250, 6))  # 0.5 s @ 500 Hz
+    act_eeg = rng.normal(0.0, 1e-4, size=(15_000, 6))  # 30.0 s @ 500 Hz
+    out_pre_e = ep.process_chunk(pre_eeg, emit_64hz=False)
+    assert out_pre_e.shape == (0, 6)
+    assert ep.resampler.total_in_samples == 250
+    assert np.any(ep.resampler._history != 0.0)
+    out_act_e = ep.process_chunk(act_eeg, emit_64hz=True)
+    assert out_act_e.shape == (1920, 6)
+
+    pre_aud = rng.normal(0.0, 0.05, size=(4, 8_000))  # 0.5 s @ 16 kHz
+    act_aud = rng.normal(0.0, 0.05, size=(4, 480_000))  # 30.0 s @ 16 kHz
+    out_pre_a = ap.process_synchronized_chunk(pre_aud, emit_64hz=False)
+    assert all(x.shape == (0, 8) for x in out_pre_a)
+    for k in range(4):
+        assert ap.resamplers[k].total_in_samples == 8_000
+        assert np.any(ap.resamplers[k]._history != 0.0)
+    out_act_a = ap.process_synchronized_chunk(act_aud, emit_64hz=True)
+    assert all(x.shape == (1920, 8) for x in out_act_a)
+
+
+# 20. Live checkpoint policies operate without test-fold metadata
+def test_20_live_checkpoint_policies_without_fold_metadata() -> None:
+    dev = torch.device("cpu")
+    torch.manual_seed(11)
+    m0 = build_frozen_h1b_model(dev)
+    torch.manual_seed(22)
+    m1 = build_frozen_h1b_model(dev)
+    models = {0: m0, 1: m1}
+
+    rng = np.random.default_rng(20)
+    eeg_w = rng.normal(0.0, 1.0, size=(640, 6)).astype(np.float32)
+    aud_w = rng.uniform(0.0, 1.0, size=(4, 640, 8)).astype(np.float32)
+    perm = np.array([0, 1, 2, 3], dtype=np.int64)
+
+    evs_by_policy = {}
+    for pol in ("single_fold", "ensemble_mean_logits", "ensemble_mean_probs"):
+        q = BoundedInferenceQueue(
+            models, dev, checkpoint_policy=pol, live_fold=1, start_worker=False
+        )
+        rt = ModeBStreamingRuntime(q)
+        rt.start_session("live_sess", anchor_unix=1000.0, fold=None)
+        assert rt.fold == 1
+        q.enqueue(
+            QueuedWindowWorkItem(
+                session_id="live_sess", window_seq_id=0, fold=999, session_window_pos=0, global_window_index=0,
+                window_start_sec=0.0, window_end_sec=10.0, window_start_unix=1000.0, window_end_unix=1010.0,
+                eeg_window_tc=eeg_w, audio_windows_ktm=aud_w, perm_slot_to_spk=perm,
+                eeg_info={}, window_arrival_wall_ts=0.0, window_ready_wall_ts=0.0, ingest_dsp_timings_ms={},
+            )
+        )
+        ev = q.drain_one_sync()
+        assert ev is not None and np.all(np.isfinite(ev.canonical_logits))
+        evs_by_policy[pol] = ev.canonical_logits
+
+    assert not np.allclose(evs_by_policy["single_fold"], evs_by_policy["ensemble_mean_logits"])
+
+
+# 21. Warm-up sensitivity & complete-path differential delay script validation
+def test_21_mode_b_warmup_and_differential_delay_validation() -> None:
+    m31 = _load_script("scripts/31_validate_mode_b_dsp.py", "m31_val_test")
+    w_rows = m31.measure_warmup_distortion(warmup_durations_sec=(0.0, 0.5, 1.0), active_sec=4.0)
+    assert len(w_rows) == 3
+    assert w_rows[2]["eeg_first2s_rms_diff"] <= w_rows[0]["eeg_first2s_rms_diff"] + 1e-6
+
+    d_rows = m31.measure_complete_path_differential_delay(mod_freqs_hz=(2.0, 4.0), dur_sec=8.0)
+    assert len(d_rows) == 2
+    assert len(d_rows[0]["diff_delay_audio_minus_eeg_ms_by_band"]) == 8

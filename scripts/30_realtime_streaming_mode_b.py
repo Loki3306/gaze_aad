@@ -395,6 +395,8 @@ def run_mode_b_streaming(args: argparse.Namespace) -> dict[str, Any]:
         overflow_policy=args.overflow_policy,
         deadline_budget_ms=args.deadline_ms,
         ewma_alpha=args.ewma_alpha,
+        checkpoint_policy=args.checkpoint_policy,
+        live_fold=args.live_fold,
         start_worker=True,
     )
 
@@ -920,6 +922,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--overflow-policy", default="drop_oldest", choices=["drop_oldest", "reject_newest", "block"])
     p.add_argument("--deadline-ms", type=float, default=5000.0)
     p.add_argument("--ewma-alpha", type=float, default=0.5)
+    p.add_argument(
+        "--checkpoint-policy",
+        default="fold_lookup",
+        choices=["fold_lookup", "single_fold", "ensemble_mean_logits", "ensemble_mean_probs"],
+        help="fold_lookup (CV evaluation using trial fold metadata) vs live deployment policies (single_fold / ensemble).",
+    )
+    p.add_argument("--live-fold", type=int, default=0, help="Fixed fold checkpoint for --checkpoint-policy single_fold.")
     p.add_argument("--threads", type=int, default=None)
     p.add_argument("--num-workers", type=int, default=1, help="Parallel trial workers for --pace-mode fast")
     p.add_argument("--folds", type=int, nargs="+", default=None)

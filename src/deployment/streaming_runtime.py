@@ -279,6 +279,8 @@ class BoundedInferenceQueue:
         overflow_policy: str = "drop_oldest",
         deadline_budget_ms: float = 5000.0,
         ewma_alpha: float = 0.5,
+        checkpoint_policy: str = "fold_lookup",
+        live_fold: int = 0,
         on_decision: Callable[[StreamingDecisionEvent], None] | None = None,
         start_worker: bool = True,
     ) -> None:
@@ -286,6 +288,8 @@ class BoundedInferenceQueue:
             raise ValueError(f"maxsize must be >= 1, got {maxsize}")
         if overflow_policy not in ("drop_oldest", "reject_newest", "block"):
             raise ValueError(f"Unknown overflow_policy '{overflow_policy}'")
+        if checkpoint_policy not in ("fold_lookup", "single_fold", "ensemble_mean_logits", "ensemble_mean_probs"):
+            raise ValueError(f"Unknown checkpoint_policy '{checkpoint_policy}'")
 
         self.models_by_fold = models_by_fold
         self.device = device
@@ -293,6 +297,8 @@ class BoundedInferenceQueue:
         self.overflow_policy = overflow_policy
         self.deadline_budget_ms = float(deadline_budget_ms)
         self.ewma_alpha = float(ewma_alpha)
+        self.checkpoint_policy = checkpoint_policy
+        self.live_fold = int(live_fold)
         self.on_decision = on_decision
 
         self._queue: deque[QueuedWindowWorkItem] = deque()
@@ -479,8 +485,14 @@ class BoundedInferenceQueue:
     @torch.inference_mode()
     def _execute_item(self, item: QueuedWindowWorkItem, q_depth_deq: int) -> StreamingDecisionEvent:
         proc_start = time.perf_counter()
-        model = self.models_by_fold[item.fold]
-        model.eval()
+        if self.checkpoint_policy == "fold_lookup":
+            active_models = [self.models_by_fold[item.fold]]
+        elif self.checkpoint_policy == "single_fold":
+            active_models = [self.models_by_fold[self.live_fold]]
+        else:
+            active_models = [self.models_by_fold[k] for k in sorted(self.models_by_fold.keys())]
+        for m in active_models:
+            m.eval()
         perm = np.asarray(item.perm_slot_to_spk, dtype=np.int64)
 
         # Stage 8 & 9: Window-level causal modulation equalization + per-band qmatch + slot permutation
@@ -515,19 +527,26 @@ class BoundedInferenceQueue:
         sync_accelerator(self.device)
         tensor_transfer_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Stage 11: Frozen H1b encoder forward pass
+        # Stage 11 & 12: Frozen H1b encoder forward pass + coupling & spatial head scoring
         t0 = time.perf_counter()
-        brain_enc = model.encode({"eeg": eeg_t})["eeg"]
-        encs_mb = model._encode_audio_bands(aud_t)
+        enc_pairs = [(m.encode({"eeg": eeg_t})["eeg"], m._encode_audio_bands(aud_t)) for m in active_models]
         sync_accelerator(self.device)
         model_forward_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Stage 12: Coupling & spatial head scoring
         t0 = time.perf_counter()
-        couple_logits, _ = model.couple_from_encoded_audio_bands(brain_enc, encs_mb)
-        spk_logits = model.spatial_heads["eeg"](brain_enc)
-        slot_sp = torch.gather(spk_logits, 1, perm_t)
-        logits = couple_logits + slot_sp
+        logits_list = []
+        couple_list = []
+        for m, (brain_enc, encs_mb) in zip(active_models, enc_pairs):
+            c_log, _ = m.couple_from_encoded_audio_bands(brain_enc, encs_mb)
+            s_log = m.spatial_heads["eeg"](brain_enc)
+            logits_list.append(c_log + torch.gather(s_log, 1, perm_t))
+            couple_list.append(c_log)
+        couple_logits = torch.stack(couple_list, dim=0).mean(dim=0)
+        if self.checkpoint_policy == "ensemble_mean_probs" and len(logits_list) > 1:
+            mean_probs = torch.stack([torch.softmax(lg, dim=-1) for lg in logits_list], dim=0).mean(dim=0)
+            logits = torch.log(torch.clamp(mean_probs, min=1e-12))
+        else:
+            logits = torch.stack(logits_list, dim=0).mean(dim=0)
         sync_accelerator(self.device)
         candidate_scoring_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -732,7 +751,7 @@ class ModeBStreamingRuntime:
         session_id: str = "session_0",
         *,
         anchor_unix: float | None = None,
-        fold: int = 0,
+        fold: int | None = None,
         base_global_window_index: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -744,7 +763,7 @@ class ModeBStreamingRuntime:
             r.reset()
 
         self.session_id = str(session_id)
-        self.fold = int(fold)
+        self.fold = int(self.queue.live_fold if fold is None else fold)
         self.base_global_window_index = (
             int(base_global_window_index) if base_global_window_index is not None else None
         )

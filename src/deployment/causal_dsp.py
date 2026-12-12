@@ -472,6 +472,7 @@ class StatefulCausalEEGPreprocessor:
         y_bp, self._bp_zi = sosfilt(self._bp_sos, y_notch, axis=0, zi=self._bp_zi)
 
         if not emit_64hz:
+            _ = self.resampler.process(y_bp)
             return np.zeros((0, self.n_channels), dtype=np.float32)
 
         self._bad_tracker.update(y_bp)
@@ -685,6 +686,7 @@ class StatefulCausalGammatonePreprocessor:
             self._lp_sos, grp_means, axis=-1, zi=self._lp_zi[:, k, :, :]
         )
         if not emit_64hz:
+            _ = self.resamplers[k].process(lp_out.T)
             return np.zeros((0, self.n_groups), dtype=np.float32)
 
         out_64 = self.resamplers[k].process(lp_out.T)  # (N_64, 8)
@@ -732,14 +734,13 @@ class StatefulCausalGammatonePreprocessor:
         lp_zi_flat = self._lp_zi.reshape(self._lp_sos.shape[0], self.n_streams * self.n_groups, 2)
         lp_32, lp_zi_out = sosfilt(self._lp_sos, grp_32, axis=-1, zi=lp_zi_flat)
         self._lp_zi = lp_zi_out.reshape(self._lp_sos.shape[0], self.n_streams, self.n_groups, 2)
-        if not emit_64hz:
-            return [np.zeros((0, self.n_groups), dtype=np.float32) for _ in range(self.n_streams)]
-
         lp_4_8_n = lp_32.reshape(self.n_streams, self.n_groups, n)
         outs: list[np.ndarray] = []
         for k in range(self.n_streams):
             out_k = self.resamplers[k].process(lp_4_8_n[k].T)  # (N_64, 8)
             outs.append(out_k)
+        if not emit_64hz:
+            return [np.zeros((0, self.n_groups), dtype=np.float32) for _ in range(self.n_streams)]
         return outs
 
     def finalize_candidate_windows(
