@@ -138,43 +138,52 @@ def run_causal_imu_kinematics(
     gyro: np.ndarray,
     *,
     bias_init_sec: float = 0.5,
+    quiet_init_dps: float = 6.0,
+    min_init_samples: int = 12,
     stationary_dps: float = 2.0,
     bias_alpha: float = 0.005,
 ) -> dict[str, np.ndarray]:
     """Strictly causal IMU bias estimation, inclination (pitch/roll), and relative yaw integration.
 
     Y-axis is vertical in Tobii Pro Glasses (`ay ≈ +9.81 m/s^2`), so `gy` is horizontal yaw rate.
-    Gyro bias is initialized causally using early low-motion samples (never looking past `t`),
-    and updated online only when angular-rate deviation from the current bias is small.
+    Bias initialization accepts ONLY quiet samples (`||g_raw|| <= quiet_init_dps`, 3-axis vector
+    magnitude) and uses the robust median once at least `min_init_samples` quiet samples have been
+    observed — never poisoning `bias` with an onset head turn. If no quiet interval occurs,
+    `bias_valid` stays `False` and `bias` stays `0` rather than forcing a fake calibration.
     """
     n = len(t_rel)
     dt = np.diff(t_rel, prepend=t_rel[0])
     dt = np.clip(dt, 0.0, 0.1)
 
-    # Causal gyro bias tracker (deg/s)
     bias = np.zeros(3, dtype=np.float64)
+    bias_initialized = False
+    bias_valid = np.zeros(n, dtype=bool)
+    quiet_buf: list[np.ndarray] = []
     gyro_corr = np.zeros_like(gyro, dtype=np.float64)
     yaw_deg = np.zeros(n, dtype=np.float64)
-
-    # Initialize bias from the very first sample if quiet (strictly causal)
-    init_end = t_rel[0] + max(0.0, float(bias_init_sec))
-    init_sum = np.zeros(3, dtype=np.float64)
-    init_cnt = 0
+    # Keep init window size as a max buffer cap for median calculation (~bias_init_sec @ ~120 Hz)
+    max_init_buf = max(int(min_init_samples), int(round(max(0.1, float(bias_init_sec)) * 125.0)))
 
     for i in range(n):
         g = gyro[i]
-        if t_rel[i] <= init_end:
-            init_sum += g
-            init_cnt += 1
-            bias = init_sum / float(init_cnt)
+        g_raw_mag = float(np.linalg.norm(g))
+        if not bias_initialized:
+            if g_raw_mag <= float(quiet_init_dps):
+                quiet_buf.append(g)
+                if len(quiet_buf) >= int(min_init_samples):
+                    bias = np.median(np.asarray(quiet_buf[-max_init_buf:], dtype=np.float64), axis=0)
+                    bias_initialized = True
         else:
             dev = float(np.linalg.norm(g - bias))
-            if dev <= stationary_dps:
+            # Dual-gate online update: raw rate AND deviation from current bias must both be quiet
+            if g_raw_mag <= float(quiet_init_dps) and dev <= float(stationary_dps):
                 bias = (1.0 - bias_alpha) * bias + bias_alpha * g
+
+        bias_valid[i] = bias_initialized
         gc = g - bias
         gyro_corr[i] = gc
         if i > 0:
-            # Negative sign optional; keep native Tobii gy convention consistently across all trials
+            # Keep native Tobii gy convention; Stage 2.x tests explicit sign (-psi vs +psi)
             yaw_deg[i] = yaw_deg[i - 1] + gc[1] * dt[i]
 
     # Accelerometer-derived inclination (gravity ≈ +Y axis)
@@ -188,6 +197,7 @@ def run_causal_imu_kinematics(
         "acc": acc,
         "gyro": gyro,
         "gyro_corr": gyro_corr,
+        "bias_valid": bias_valid,
         "g_mag": np.linalg.norm(gyro, axis=1),
         "g_corr_mag": np.linalg.norm(gyro_corr, axis=1),
         "acc_dyn": acc_dyn,

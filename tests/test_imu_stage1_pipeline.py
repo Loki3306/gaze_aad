@@ -75,6 +75,25 @@ def test_causal_gyro_bias_removal_and_missing_trial_fallback() -> None:
     assert not np.any(valid_m) and np.all(feats_m == 0.0)
 
 
+def test_moving_onset_does_not_poison_bias_and_no_quiet_leaves_invalid() -> None:
+    t = np.arange(0.0, 10.0, 1.0 / 120.0)
+    acc = np.column_stack([np.zeros_like(t), np.full_like(t, 9.81), np.zeros_like(t)])
+    # Case 1: 25 deg/s head turn during first 1.0 s, then quiet with constant (+0.0, -1.5, +2.0) bias
+    gyro = np.column_stack([np.zeros_like(t), np.full_like(t, -1.5), np.full_like(t, 2.0)])
+    gyro[t < 1.0, 1] += 25.0
+    kin = run_causal_imu_kinematics(t, acc, gyro)
+    # Must NOT initialize during the moving first second
+    assert not np.any(kin["bias_valid"][t < 1.0])
+    # Once quiet samples arrive, bias must recover true (-1.5, +2.0) -> corrected gy near 0
+    assert np.all(kin["bias_valid"][t > 1.5])
+    assert abs(float(np.mean(kin["gyro_corr"][t > 1.5, 1]))) < 0.05
+
+    # Case 2: Continuous 25 deg/s motion throughout -> never falsely initializes bias
+    gyro_mov = np.column_stack([np.zeros_like(t), np.full_like(t, 25.0), np.zeros_like(t)])
+    kin_mov = run_causal_imu_kinematics(t, acc, gyro_mov)
+    assert not np.any(kin_mov["bias_valid"])
+
+
 def test_stage1_residual_audit_metrics_and_eeg_fallback() -> None:
     p = ROOT / "scripts" / "37_imu_stage1_probe_and_audit.py"
     spec = importlib.util.spec_from_file_location("m37_test", str(p))
