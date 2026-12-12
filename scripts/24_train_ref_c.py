@@ -602,13 +602,23 @@ def run_ref_c_lag_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
         model.eval()
 
         eeg_emb = model.encode({"eeg": vl_gpu.eeg})["eeg"]
-        aud_embs = [model.audio_encoder(vl_gpu.eval_cands[:, k]) for k in range(vl_gpu.K)]
+        cands_list = [vl_gpu.eval_cands[:, k] for k in range(vl_gpu.K)]
+        if model.audio_n_bands > 1:
+            aud_embs = model._encode_audio_bands(cands_list)
+        else:
+            aud_embs = [model.audio_encoder(a) for a in cands_list]
         slot = torch.gather(model.spatial_heads["eeg"](eeg_emb), 1, vl_gpu.eval_perm)
 
         f_lag_c, f_lag_f = {}, {}
         n_t_c = int(eeg_emb.shape[1])
         for ms, samp in lag_samples:
-            if samp == 0:
+            if model.audio_n_bands > 1:
+                if samp == 0:
+                    lg, _ = model.couple_from_encoded_audio_bands(eeg_emb, aud_embs)
+                else:
+                    a_sh = [a[:, :, : n_t_c - samp] for a in aud_embs]
+                    lg, _ = model.couple_from_encoded_audio_bands(eeg_emb[:, samp:], a_sh)
+            elif samp == 0:
                 lg = model.head(eeg_emb, aud_embs)
             else:
                 s_scores = torch.stack(
