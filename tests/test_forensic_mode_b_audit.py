@@ -138,6 +138,24 @@ def test_ablation_suite_a0_parity_gate_dc_and_a7(tmp_path: Path) -> None:
         assert cdata["n_windows"] == 15, f"Unexpected window count for {cname}"
 
 
+    # Short-trial test: truncate one audio stream by 5 samples (1915 at 64 Hz) to verify A0 parity
+    short_audio = {k: dict(v) for k, v in raw_trial["audio_files"].items()}
+    sr = int(short_audio[3]["sample_rate"])
+    short_audio[3]["waveform"] = short_audio[3]["waveform"][: len(short_audio[3]["waveform"]) - int(round(5 * sr / 64))]
+
+    with (
+        patch.object(m32, "load_within_splits", return_value=fake_folds),
+        patch.object(m32, "load_metadata_bundle", return_value=fake_meta),
+        patch.object(m32, "fetch_json_file", return_value={"eval_001": {}, "eval_002": {}}),
+        patch.object(m32, "load_timing_json", return_value=fake_tjson),
+        patch.object(m32, "load_eeg_trial", return_value=raw_eeg_ret),
+        patch.object(m32, "load_trial_audio_files", return_value=short_audio),
+    ):
+        res_short = m32.run_ablation_suite(args)
+    assert res_short["a0_parity_gate"]["pred_agreement"] == 1.0
+    assert res_short["a0_parity_gate"]["max_logit_abs_diff"] < 1e-4
+
+
 def test_dsp_forensic_audit_chirp_and_phase() -> None:
     m32 = _load_script("scripts/32_forensic_mode_b_audit.py", "m32_fa_dsp")
     out = m32.run_dsp_forensic_audit()

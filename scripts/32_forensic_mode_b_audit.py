@@ -377,13 +377,14 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
     a0_pred_matches = 0
     a0_total = 0
 
-    for item in selected:
+    for t_i, item in enumerate(selected):
         sid, tid, att_idx, f_num, g_t = item["sid"], item["tid"], item["att_idx"], item["fold"], item["global_trial_idx"]
         tinfo = parse_timing_json(load_timing_json(sid, tid, repo_id=args.repo_id, cache_dir=cdir))
         eeg_d = load_eeg_trial(sid, tid, repo_id=args.repo_id, cache_dir=cdir)
         afiles = load_trial_audio_files(tid, audio_manifest, repo_id=args.repo_id, cache_dir=cdir)
         model = models[f_num]
         model.eval()
+        logger.info("Forensic ablation trial %d/%d (%s %s)", t_i + 1, len(selected), sid, tid)
 
         # Reference Mode A runtime for strict A0 parity gate
         ref_prep = offline_rt.preprocess_raw_trial_timed(
@@ -391,6 +392,10 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             audio_files=afiles, audio_layout=meta["audio_layout"], timing=tinfo, attended_speaker=item["att_spk"],
         )
         ref_w = ref_prep["windows"]
+
+        # Cache per-trial intermediate features so A0..A6 don't recompute identical Gammatone/EEG passes
+        trial_eeg_cache: dict[tuple[bool, bool], Any] = {}
+        trial_aud_cache: dict[tuple[bool, bool, str], Any] = {}
 
         for cname, (e_c, a_c, n_c, al_m, dc_m) in conds.items():
             if cname == "A7_mode_b":
@@ -469,17 +474,52 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             # A0..A6
             norm_full_e = not (not e_c and n_c)
             norm_full_a = not (not a_c and n_c)
+            ekey = (e_c, norm_full_e)
+            if ekey not in trial_eeg_cache:
+                if e_c:
+                    trial_eeg_cache[ekey] = _extract_causal_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo)
+                else:
+                    trial_eeg_cache[ekey] = _extract_mode_a_eeg(
+                        eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo, norm_full=norm_full_e
+                    )
+
+            akey = (a_c, norm_full_a, al_m)
+            if akey not in trial_aud_cache:
+                if a_c:
+                    trial_aud_cache[akey] = _extract_causal_audio_legacy(afiles, meta["audio_layout"], tinfo)
+                else:
+                    trial_aud_cache[akey] = _extract_mode_a_audio(
+                        afiles, meta["audio_layout"], tinfo, align_mode=al_m, norm_full=norm_full_a
+                    )
+
             if e_c:
-                ep, e64_raw = _extract_causal_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo)
-                e64_raw = _pad_to_len(e64_raw, 1920)
+                ep, e_raw_seq = trial_eeg_cache[ekey]
+                ep.normalizer.reset()
+                ep._bad_tracker.reset()
+                e_len_src = e_raw_seq
             else:
-                e64_off = _pad_to_len(_extract_mode_a_eeg(eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo, norm_full=norm_full_e), 1920)
+                e_len_src = trial_eeg_cache[ekey]
 
             if a_c:
-                ap, a64_raw = _extract_causal_audio_legacy(afiles, meta["audio_layout"], tinfo)
-                a64_raw = [_pad_to_len(a, 1920) for a in a64_raw]
+                ap, a_raw_seqs = trial_aud_cache[akey]
+                for nr in ap.normalizers:
+                    nr.reset()
+                a_len_srcs = a_raw_seqs
             else:
-                a64_off = [_pad_to_len(a, 1920) for a in _extract_mode_a_audio(afiles, meta["audio_layout"], tinfo, align_mode=al_m, norm_full=norm_full_a)]
+                a_len_srcs = trial_aud_cache[akey]
+
+            # Match window_trial_arrays: clip ALL streams to shortest length first, then pad to 1920
+            min_len = min(len(e_len_src), *(len(a) for a in a_len_srcs))
+            e_aligned = _pad_to_len(e_len_src[:min_len], 1920)
+            a_aligned = [_pad_to_len(a[:min_len], 1920) for a in a_len_srcs]
+            if e_c:
+                e64_raw = e_aligned
+            else:
+                e64_off = e_aligned
+            if a_c:
+                a64_raw = a_aligned
+            else:
+                a64_off = a_aligned
 
             norm_e = CausalOnlineNormalizer(6, mode="rolling_30s")
             norm_a = [CausalOnlineNormalizer(8, mode="rolling_30s") for _ in range(4)]
