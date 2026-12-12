@@ -35,6 +35,11 @@ from src.data.audio_loader import load_trial_audio_files  # noqa: E402
 from src.data.dataset_access import fetch_json_file  # noqa: E402
 from src.data.hf_streaming import DEFAULT_REPO_ID, get_default_cache_dir  # noqa: E402
 from src.data.trial_loader import load_eeg_trial, load_metadata_bundle, load_timing_json  # noqa: E402
+from src.deployment.confidence_gain import (  # noqa: E402
+    VALID_CONFIDENCE_MODES,
+    ConfidenceGainConfig,
+    ConfidenceGainController,
+)
 from src.deployment.h1b_runtime import lock_and_load_h1b_checkpoints  # noqa: E402
 from src.deployment.streaming_runtime import BoundedInferenceQueue, ModeBStreamingRuntime  # noqa: E402
 from src.deployment.streaming_simulator import build_trial_packet_schedule, replay_trial_packets  # noqa: E402
@@ -55,6 +60,7 @@ def apply_smooth_option2_gain_steering(
     decision_times_sec: list[float],
     ewma_probs_list: list[np.ndarray],
     *,
+    target_gains_list: list[np.ndarray] | None = None,
     fs_hz: int = AUDIO_FS_RAW,
     g_min: float = 0.15,
     g_max: float = 1.80,
@@ -89,18 +95,21 @@ def apply_smooth_option2_gain_steering(
     g_init = g_min + (g_max - g_min) * p_init
     target_g[:, :] = g_init[:, None]
 
-    for t_sec, p_vec in sorted(zip(decision_times_sec, ewma_probs_list), key=lambda x: x[0]):
+    for idx_d, (t_sec, p_vec) in enumerate(sorted(zip(decision_times_sec, ewma_probs_list), key=lambda x: x[0])):
         i0 = int(round(float(t_sec) * fs_hz))
         if i0 >= n_samp:
             continue
         i0 = max(0, i0)
-        p = np.asarray(p_vec, dtype=np.float64).reshape(N_SPEAKERS)
-        p = np.clip(p, 0.0, 1.0)
-        if sharpen_power != 1.0:
-            p = np.power(np.maximum(p, 1e-12), float(sharpen_power))
-        s = p.sum()
-        p = p / s if s > 0 else p_init
-        g_new = g_min + (g_max - g_min) * p
+        if target_gains_list is not None:
+            g_new = np.asarray(target_gains_list[idx_d], dtype=np.float64).reshape(N_SPEAKERS)
+        else:
+            p = np.asarray(p_vec, dtype=np.float64).reshape(N_SPEAKERS)
+            p = np.clip(p, 0.0, 1.0)
+            if sharpen_power != 1.0:
+                p = np.power(np.maximum(p, 1e-12), float(sharpen_power))
+            s = p.sum()
+            p = p / s if s > 0 else p_init
+            g_new = g_min + (g_max - g_min) * p
         target_g[:, i0:] = g_new[:, None]
 
     # Causal first-order exponential gain smoother (click-free, zero future lookahead)
@@ -182,9 +191,16 @@ def main() -> None:
     p.add_argument("--out-dir", default="/kaggle/working/eeg_steered_audio_demos")
     p.add_argument("--n-correct", type=int, default=3)
     p.add_argument("--n-incorrect", type=int, default=1)
-    p.add_argument("--g-min", type=float, default=0.15)
-    p.add_argument("--g-max", type=float, default=1.80)
-    p.add_argument("--sharpen-power", type=float, default=1.0, help="Exponent >1 sharpens soft EEG probs for stronger boost/suppression.")
+    p.add_argument("--confidence-mode", default="hybrid", choices=list(VALID_CONFIDENCE_MODES))
+    p.add_argument("--margin-low", type=float, default=0.12)
+    p.add_argument("--margin-high", type=float, default=0.35)
+    p.add_argument("--hyst-high", type=float, default=0.45)
+    p.add_argument("--hyst-low", type=float, default=0.30)
+    p.add_argument("--ent-low", type=float, default=0.05)
+    p.add_argument("--ent-high", type=float, default=0.30)
+    p.add_argument("--g-min", type=float, default=0.03)
+    p.add_argument("--g-max", type=float, default=3.00)
+    p.add_argument("--sharpen-power", type=float, default=4.0, help="Exponent >1 sharpens soft EEG probs for stronger boost/suppression.")
     p.add_argument("--ramp-ms", type=float, default=150.0)
     p.add_argument("--ewma-alpha", type=float, default=0.5)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "abs_time_pad"])
@@ -249,15 +265,42 @@ def main() -> None:
             flush_on_complete=True,
         )
 
-        # Compute causal EWMA probability trace directly from emitted canonical_probs
+        # Run causal confidence-controlled gain controller directly on emitted canonical_probs
+        ctrl = ConfidenceGainController(
+            ConfidenceGainConfig(
+                mode=args.confidence_mode,
+                n_speakers=N_SPEAKERS,
+                ewma_alpha=args.ewma_alpha,
+                g_min=args.g_min,
+                g_max=args.g_max,
+                sharpen_power=args.sharpen_power,
+                margin_low=args.margin_low,
+                margin_high=args.margin_high,
+                ent_low=args.ent_low,
+                ent_high=args.ent_high,
+                hyst_high=args.hyst_high,
+                hyst_low=args.hyst_low,
+            )
+        )
         d_times: list[float] = []
         ewma_probs: list[np.ndarray] = []
-        p_ewma: np.ndarray | None = None
+        target_gains_list: list[np.ndarray] = []
+        ctrl_trace: list[dict[str, Any]] = []
         for ev in evs:
-            p = np.asarray(ev.canonical_probs, dtype=np.float64)
-            p_ewma = p.copy() if p_ewma is None else (args.ewma_alpha * p + (1.0 - args.ewma_alpha) * p_ewma)
+            step_out = ctrl.step(np.asarray(ev.canonical_probs, dtype=np.float64))
             d_times.append(float(ev.window_end_sec))
-            ewma_probs.append(p_ewma.copy())
+            ewma_probs.append(step_out["p_ewma"])
+            target_gains_list.append(step_out["target_gains"])
+            ctrl_trace.append({
+                "t_sec": round(float(ev.window_end_sec), 1),
+                "probs": [round(float(x), 3) for x in step_out["p_ewma"]],
+                "pred_spk": int(np.argmax(step_out["p_ewma"])),
+                "margin": round(float(step_out["margin"]), 3),
+                "confidence": round(float(step_out["confidence"]), 3),
+                "locked_spk": None if step_out["locked_speaker"] is None else int(step_out["locked_speaker"]),
+                "abstained": bool(step_out["abstained"]),
+                "gains": [round(float(x), 3) for x in step_out["target_gains"]],
+            })
 
         # Extract aligned 30s 16 kHz candidate audio streams (legacy alignment matching Mode B)
         dur_sec = float(min(tinfo.overlap_sec, 30.0))
@@ -281,6 +324,7 @@ def main() -> None:
 
         raw_mix, steered_mix, gain_env = apply_smooth_option2_gain_steering(
             streams_kn, d_times, ewma_probs,
+            target_gains_list=target_gains_list,
             fs_hz=AUDIO_FS_RAW, g_min=args.g_min, g_max=args.g_max,
             sharpen_power=args.sharpen_power, ramp_ms=args.ramp_ms,
         )
@@ -316,10 +360,9 @@ def main() -> None:
             "sir_raw_db_10_30s": round(float(sir_raw_db), 2),
             "sir_steered_db_10_30s": round(float(sir_steered_db), 2),
             "delta_sir_db": round(float(sir_steered_db - sir_raw_db), 2),
-            "window_ewma_probs": [
-                {"t_sec": round(dt, 1), "probs": [round(float(x), 3) for x in ep], "pred_spk": int(np.argmax(ep))}
-                for dt, ep in zip(d_times, ewma_probs)
-            ],
+            "confidence_mode": args.confidence_mode,
+            "n_switches": ctrl.n_switches,
+            "window_ewma_probs": ctrl_trace,
         }
         summaries.append(rec)
         logger.info(
