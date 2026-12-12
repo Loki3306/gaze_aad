@@ -340,7 +340,13 @@ def build_causal_mode_b_dataset(
         raise ValueError(f"Unsupported causal ref_mode '{ref_mode}'")
     if align_mode not in ("abs_time_pad", "legacy"):
         raise ValueError(f"Unsupported causal align_mode '{align_mode}'")
-    if bad_ch_policy not in ("keep", "mask_zero", "exclude_trial"):
+    if bad_ch_policy == "mask_zero":
+        raise ValueError(
+            "bad_ch_policy='mask_zero' is not supported in strict causal_mode_b dataset building "
+            "because trial-union bad-channel masking is retrospective (future-window leakage). "
+            "Use bad_ch_policy='keep' (default)."
+        )
+    if bad_ch_policy not in ("keep", "exclude_trial"):
         raise ValueError(f"Unknown bad_ch_policy '{bad_ch_policy}'")
 
     cdir = get_default_cache_dir(cache_dir)
@@ -434,11 +440,6 @@ def build_causal_mode_b_dataset(
                 continue
 
             eeg_w = res["eeg_w"]
-            if bad_ch_policy == "mask_zero" and bads:
-                eeg_w = eeg_w.copy()
-                for ci, ch in enumerate(selected_channels):
-                    if ch in set(bads):
-                        eeg_w[:, :, ci] = 0.0
 
             n_win = int(res["n_windows"])
             all_eeg.append(eeg_w)

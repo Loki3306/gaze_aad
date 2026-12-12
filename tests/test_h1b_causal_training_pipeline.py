@@ -296,3 +296,48 @@ def test_train_ref_c_cli_accepts_causal_mode_b_flags(tmp_path: Path) -> None:
     torch.save(model.state_dict(), ckpt_dir / "fold_00.pt")
     loaded_models, loaded_hashes = lock_and_load_h1b_checkpoints(ckpt_dir, dev, folds=(0,))
     assert 0 in loaded_models and len(loaded_hashes["fold_00"]) == 64
+
+
+def test_mask_zero_rejected_in_causal_builder() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="retrospective"):
+        cdb.build_causal_mode_b_dataset(bad_ch_policy="mask_zero")
+
+
+def test_audit_audio_timestamps_detects_fallback_and_offsets() -> None:
+    m34 = _load_script("scripts/34_audit_audio_timestamps.py", "m34_ts_audit")
+    fake_meta = {
+        "trials": pd.DataFrame([{"trial_id": "eval_001", "kind": "main", "attended_speaker": 1}]),
+        "audio_layout": {
+            "speakers": [
+                {"speaker": 1, "device": 1, "attendable": True},
+                {"speaker": 2, "device": 2, "attendable": True},
+                {"speaker": 3, "device": 3, "attendable": True},
+                {"speaker": 4, "device": 3, "attendable": True},
+            ]
+        },
+    }
+    # Device 6->1 explicit, 5->2 MISSING (triggers fallback), 3->3 explicit with +84ms skew
+    fake_tj = {
+        "align": {"anchor_unix": 1000.5, "end_unix": 1030.5, "overlap_sec": 30.0},
+        "eeg": {"first_sample_unix": 1000.0, "t0_internal_sec": 0.0},
+        "audio": {
+            "t0_unix": 1000.5,
+            "devices": [
+                {"device_id_raw": 6, "playback_start_unix": 1000.5},
+                {"device_id_raw": 3, "playback_start_unix": 1000.584},
+            ],
+        },
+    }
+    with (
+        patch.object(m34, "load_metadata_bundle", return_value=fake_meta),
+        patch.object(m34, "load_timing_json", return_value=fake_tj),
+    ):
+        res = m34.audit_audio_timestamps(subjects=["S01"], num_workers=1)
+    assert res["n_trials_audited"] == 1
+    assert res["n_trials_with_any_fallback"] == 1
+    assert res["fallback_counts_by_speaker"]["2"] == 1
+    assert res["explicit_counts_by_speaker"]["1"] == 1
+    assert res["explicit_counts_by_speaker"]["3"] == 1
+    assert abs(res["offset_vs_anchor_ms_by_speaker"]["3"]["median_ms"] - 84.0) < 1e-3

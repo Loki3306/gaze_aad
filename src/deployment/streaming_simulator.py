@@ -11,6 +11,7 @@ completion order (never exposing future samples to the runtime), supporting:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Sequence
 
@@ -99,7 +100,15 @@ def build_trial_packet_schedule(
     for spk in attendable:
         spk_n = int(spk["speaker"])
         dev_id = spk.get("device")
-        audio_t0, _ = get_audio_device_start_unix(dev_id, timing)
+        audio_t0, used_fallback = get_audio_device_start_unix(dev_id, timing)
+        if used_fallback and align_mode == "abs_time_pad":
+            logging.getLogger("streaming_simulator").warning(
+                "Missing explicit device timestamp for speaker=%d (device=%s); "
+                "falling back to generic audio_t0_unix=%.6f in abs_time_pad mode.",
+                spk_n,
+                dev_id,
+                audio_t0,
+            )
         ainfo = audio_files[spk_n]
         wav = np.asarray(ainfo["waveform"], dtype=np.float64).reshape(-1)
         sr = int(ainfo["sample_rate"])

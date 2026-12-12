@@ -491,6 +491,19 @@ def _load_ref_c_dataset_and_bank(
             rebuild_cache=args.rebuild_cache,
             num_workers=args.num_workers,
         )
+        # Hard dataset-completeness invariants for full 16-subject MAESTRO causal training
+        assert data["eeg"].shape == (8000, 640, 6), f"Unexpected causal EEG shape: {data['eeg'].shape}"
+        assert len(data["att_idxs"]) == 8000, f"Expected 8000 att_idxs, got {len(data['att_idxs'])}"
+        assert len(data["trial_meta_ids"]) == 1600, f"Expected 1600 trials, got {len(data['trial_meta_ids'])}"
+        windows_per_trial = np.bincount(data["trial_ids"])
+        assert len(windows_per_trial) == 1600, f"Expected 1600 trial bins, got {len(windows_per_trial)}"
+        assert np.all(windows_per_trial == 5), (
+            f"Expected 5 windows per trial, got min={int(windows_per_trial.min())} max={int(windows_per_trial.max())}"
+        )
+        class_counts = np.bincount(data["trial_meta_att_idx"], minlength=4)
+        assert np.array_equal(class_counts, np.array([400, 400, 400, 400])), (
+            f"Expected balanced [400, 400, 400, 400] classes, got {class_counts.tolist()}"
+        )
     elif args.use_e7:
         h17 = _load_h17()
         data = h17.build_e7_multiband_dataset(

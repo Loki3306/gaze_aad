@@ -714,6 +714,20 @@ def run_mode_b_streaming(args: argparse.Namespace) -> dict[str, Any]:
         "gammatone_backend": args.gammatone_backend,
         "num_workers_fast_replay": int(args.num_workers) if use_par_fast else 1,
         "checkpoint_sha256": ckpt_hashes,
+        "frozen_h1b_architecture_config": {
+            k: v
+            for k, v in FROZEN_H1B_CONFIG.items()
+            if k not in ("align_mode", "ref_mode", "frozen_10s_reference_acc")
+        },
+        "mode_b_actual_preprocessing": {
+            "dsp_mode": "causal_mode_b",
+            "align_mode": args.align_mode,
+            "norm_mode": args.norm_mode,
+            "pre_anchor_warmup_sec": args.pre_anchor_warmup_sec,
+            "eeg_chunk_ms": args.eeg_chunk_ms,
+            "audio_chunk_ms": args.audio_chunk_ms,
+            "gammatone_backend": args.gammatone_backend,
+        },
         "frozen_h1b_config": FROZEN_H1B_CONFIG,
         "hardware": hw_manifest,
     }
