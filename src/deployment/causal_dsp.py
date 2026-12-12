@@ -15,7 +15,7 @@ from math import gcd
 from typing import Any, Sequence
 
 import numpy as np
-from scipy.signal import butter, firwin, iirnotch, sosfilt, tf2sos
+from scipy.signal import butter, firwin, iirnotch, sosfilt, sosfilt_zi, tf2sos
 import torch
 
 from src.deployment.h1b_runtime import FROZEN_H1B_CHANNELS
@@ -446,8 +446,12 @@ class StatefulCausalEEGPreprocessor:
         nyq = self.fs_in / 2.0
         self._bp_sos = butter(4, [1.0 / nyq, 40.0 / nyq], btype="band", output="sos")  # (4, 6)
 
+        self._notch_zi_unit = sosfilt_zi(self._notch_sos)  # (1, 2)
+        self._bp_zi_unit = sosfilt_zi(self._bp_sos)        # (4, 2)
         self._notch_zi = np.zeros((self._notch_sos.shape[0], 2, self.n_channels), dtype=np.float64)
         self._bp_zi = np.zeros((self._bp_sos.shape[0], 2, self.n_channels), dtype=np.float64)
+        self._notch_initialized = False
+        self._bp_initialized = False
         self._bad_tracker = _CausalBadChannelTracker500Hz(self.selected_channels, fs_hz=self.fs_in)
         self.resampler = StatefulPolyphaseResampler(self.fs_in, self.fs_out, self.n_channels, span_sec=0.064)
         self.normalizer = CausalOnlineNormalizer(self.n_channels, mode=norm_mode, fs_hz=self.fs_out)
@@ -455,6 +459,8 @@ class StatefulCausalEEGPreprocessor:
     def reset(self) -> None:
         self._notch_zi.fill(0.0)
         self._bp_zi.fill(0.0)
+        self._notch_initialized = False
+        self._bp_initialized = False
         self._bad_tracker.reset()
         self.resampler.reset()
         self.normalizer.reset()
@@ -468,7 +474,13 @@ class StatefulCausalEEGPreprocessor:
             return np.zeros((0, self.n_channels), dtype=np.float32)
 
         sub = x[:, self._channel_indices]
+        if not self._notch_initialized:
+            self._notch_zi = self._notch_zi_unit[:, :, np.newaxis] * sub[0][np.newaxis, np.newaxis, :]
+            self._notch_initialized = True
         y_notch, self._notch_zi = sosfilt(self._notch_sos, sub, axis=0, zi=self._notch_zi)
+        if not self._bp_initialized:
+            self._bp_zi = self._bp_zi_unit[:, :, np.newaxis] * y_notch[0][np.newaxis, np.newaxis, :]
+            self._bp_initialized = True
         y_bp, self._bp_zi = sosfilt(self._bp_sos, y_notch, axis=0, zi=self._bp_zi)
 
         if not emit_64hz:

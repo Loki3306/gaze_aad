@@ -365,3 +365,48 @@ def test_prefetch_raw_hf_uses_full_audio_relative_paths(tmp_path: Path) -> None:
         "media/audio/eval_001/spk1.flac",
         "media/audio/eval_001/spk2.flac",
     }
+
+
+def test_causal_eeg_sosfilt_zi_eliminates_dc_step_spike() -> None:
+    """Large per-channel DC offsets must not create a t=0..1s spike or collapse pos 1-4 std."""
+    rng = np.random.default_rng(123)
+    n_samples = 15_250  # 0.5s warmup + 30s active @ 500 Hz
+    dc_offsets = np.array([5e-3, -4e-3, 3e-3, -6e-3, 2e-3, 4.5e-3], dtype=np.float64)
+    # 5 Hz + 12 Hz bandpassed-like AC signal (~2e-5 V) riding on ~250x larger DC offset
+    t = np.arange(n_samples, dtype=np.float64) / 500.0
+    ac = 2e-5 * rng.normal(size=(n_samples, 6)) + 1.5e-5 * np.sin(2 * np.pi * 6.0 * t[:, None])
+    eeg_raw = dc_offsets[None, :] + ac
+    aud_raw = rng.normal(0.0, 0.04, size=(4, 488_000))  # 30.5s @ 16 kHz
+
+    dev = torch.device("cpu")
+    model = build_frozen_h1b_model(dev)
+
+    def _run_with_chunk_ms(chunk_ms: float) -> list[np.ndarray]:
+        eeg_step = int(round(chunk_ms * 0.5))
+        aud_step = int(round(chunk_ms * 16.0))
+        q = BoundedInferenceQueue({0: model}, dev, maxsize=16, overflow_policy="block", start_worker=False)
+        rt = ModeBStreamingRuntime(q, norm_mode="rolling_30s", gammatone_backend="cpu")
+        rt.start_session("dc_test", anchor_unix=1000.5, fold=0, base_global_window_index=0)
+        for idx in range(0, n_samples, eeg_step):
+            ts = 1000.0 + idx / 500.0
+            rt.push_eeg_chunk(eeg_raw[idx : idx + eeg_step], ts)
+            a_idx = idx * 32
+            if a_idx < aud_raw.shape[1]:
+                rt.push_synchronized_audio_chunks(aud_raw[:, a_idx : a_idx + aud_step], ts)
+            while q.drain_one_sync() is not None:
+                pass
+        evs = q.get_emitted_decisions()
+        assert len(evs) == 5
+        return [e.eeg_window_tc for e in evs]
+
+    w_500 = _run_with_chunk_ms(500.0)
+    w_50 = _run_with_chunk_ms(50.0)
+
+    # No startup spike in pos 0 t=0..1s, and no std collapse in pos 1..4
+    assert float(np.std(w_500[0][:64])) < 1.8
+    for wi in range(1, 5):
+        s = float(np.std(w_500[wi]))
+        assert 0.7 <= s <= 1.3, f"pos {wi} EEG std out of range: {s:.3f}"
+    # Chunk-size invariance preserved
+    for wi in range(5):
+        np.testing.assert_allclose(w_500[wi], w_50[wi], rtol=1e-5, atol=1e-5)

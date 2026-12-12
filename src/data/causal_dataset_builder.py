@@ -9,7 +9,6 @@ features have zero distribution or phase-response skew.
 from __future__ import annotations
 
 import json
-import logging
 import os
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -27,10 +26,11 @@ from src.deployment.h1b_runtime import FROZEN_H1B_CHANNELS
 from src.deployment.streaming_runtime import ModeBStreamingRuntime, QueuedWindowWorkItem
 from src.deployment.streaming_simulator import build_trial_packet_schedule
 from src.synchronization.timing_parser import parse_timing_json
+from src.utils.logging import get_logger
 
-logger = logging.getLogger("causal_dataset_builder")
+logger = get_logger("causal_dataset_builder")
 
-CAUSAL_CACHE_VERSION = "causal_mode_b_v1"
+CAUSAL_CACHE_VERSION = "causal_mode_b_v2"
 N_SPEAKERS = 4
 
 
@@ -63,7 +63,7 @@ def _causal_cache_dir_name(
 ) -> str:
     w_tag = f"{float(warmup_sec):.2f}".rstrip("0").rstrip(".")
     c_tag = f"{float(chunk_ms):.0f}ms"
-    return f"preprocessed_64hz_causal_b1_{montage_key}_{ref_mode}_{align_mode}_{causal_norm_mode}_w{w_tag}_{c_tag}"
+    return f"preprocessed_64hz_causal_b2_{montage_key}_{ref_mode}_{align_mode}_{causal_norm_mode}_w{w_tag}_{c_tag}"
 
 
 def _validate_causal_npz(

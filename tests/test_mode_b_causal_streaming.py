@@ -155,10 +155,16 @@ def test_07_08_filter_state_continuity_and_chunk_size_invariance() -> None:
     eeg_full = rng.normal(0.0, 3e-5, size=(7500, 6))       # 15.0s @ 500 Hz
     aud_full = rng.normal(0.0, 0.05, size=(4, 240_000))    # 15.0s @ 16 kHz
 
-    # Direct single-shot scipy sosfilt reference for EEG IIR filters
+    # Direct single-shot scipy sosfilt reference with causal sosfilt_zi steady-state init
+    from scipy.signal import sosfilt_zi
+
     b_n, a_n = iirnotch(60.0 / (EEG_FS_RAW / 2.0), Q=30.0)
+    n_sos = tf2sos(b_n, a_n)
     bp_sos = butter(4, [1.0 / 250.0, 40.0 / 250.0], btype="band", output="sos")
-    ref_iir = sosfilt(bp_sos, sosfilt(tf2sos(b_n, a_n), eeg_full, axis=0), axis=0)
+    n_zi = sosfilt_zi(n_sos)[:, :, None] * eeg_full[0][None, None, :]
+    ref_notch, _ = sosfilt(n_sos, eeg_full, axis=0, zi=n_zi)
+    bp_zi = sosfilt_zi(bp_sos)[:, :, None] * ref_notch[0][None, None, :]
+    ref_iir, _ = sosfilt(bp_sos, ref_notch, axis=0, zi=bp_zi)
     ref_resamp = StatefulPolyphaseResampler(EEG_FS_RAW, TARGET_FS, 6, span_sec=0.064).process(ref_iir)
 
     # Irregular prime-sized chunks for EEG
