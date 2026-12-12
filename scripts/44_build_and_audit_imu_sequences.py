@@ -100,7 +100,7 @@ def main() -> None:
     cdir = Path(args.cache_dir)
 
     meta = load_metadata_bundle(repo_id=args.repo_id, cache_dir=cdir)
-    trials_df = meta["trials_df"]
+    trials_df = meta["trials"]
     trials_df = trials_df[trials_df["kind"] == "main"].reset_index(drop=True)
     subjects = [f"S{s:02d}" for s in range(1, 17)]
 
