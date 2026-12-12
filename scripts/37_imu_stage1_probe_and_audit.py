@@ -124,6 +124,7 @@ def _eval_logreg_cv(
 
 def _build_neg_control_features(
     X: np.ndarray,
+    y: np.ndarray,
     subjects: np.ndarray,
     trial_ids: np.ndarray,
     win_pos: np.ndarray,
@@ -137,7 +138,7 @@ def _build_neg_control_features(
         perm = rng.permutation(len(X))
         return X[perm].copy()
     if mode == "time_shift_imu":
-        # Cyclically shift window position within each trial
+        # Cyclically shift window position within each trial (breaks temporal alignment; preserves static trial posture)
         out = X.copy()
         for tid in np.unique(trial_ids):
             idx = np.where(trial_ids == tid)[0]
@@ -146,19 +147,70 @@ def _build_neg_control_features(
                 out[order] = X[np.roll(order, shift=2)]
         return out
     if mode == "same_subj_diff_trial_imu":
+        # Donor trial from same subject with a DIFFERENT attended-speaker label (breaks trial-specific label link)
         out = X.copy()
         for s in np.unique(subjects):
             s_tids = np.unique(trial_ids[subjects == s])
-            if len(s_tids) < 2:
-                continue
-            shifted = np.roll(s_tids, shift=1)
-            for src_t, dst_t in zip(s_tids, shifted):
+            t_labels = {int(t): int(y[trial_ids == t][0]) for t in s_tids}
+            for dst_t in s_tids:
+                dst_y = t_labels[int(dst_t)]
+                donors = [int(t) for t in s_tids if t_labels[int(t)] != dst_y]
+                if not donors:
+                    continue
+                src_t = int(donors[int(rng.integers(0, len(donors)))])
                 src_i = np.where(trial_ids == src_t)[0]
                 dst_i = np.where(trial_ids == dst_t)[0]
                 if len(src_i) == len(dst_i):
                     out[dst_i] = X[src_i]
         return out
     raise ValueError(f"Unknown negative control mode: {mode}")
+
+
+def _eval_logreg_frozen_neg_controls(
+    X: np.ndarray,
+    y: np.ndarray,
+    valid: np.ndarray,
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    win_pos: np.ndarray,
+    folds_masks: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    C: float = 0.1,
+    seed: int = 42,
+    n_seeds_donor: int = 5,
+) -> dict[str, Any]:
+    """Train fold classifiers on REAL uncorrupted data, freeze them, and evaluate on corrupted TEST IMU."""
+    # Fit one frozen (scaler, clf) per fold on real training data
+    fold_models: list[tuple[StandardScaler, LogisticRegression, np.ndarray]] = []
+    for tr_m, te_m in folds_masks:
+        tr = tr_m & valid
+        te = te_m & valid
+        sc = StandardScaler().fit(X[tr])
+        clf = LogisticRegression(C=C, max_iter=2000, random_state=seed).fit(sc.transform(X[tr]), y[tr])
+        fold_models.append((sc, clf, te))
+
+    def _score_corrupted(X_corr: np.ndarray) -> float:
+        preds = np.zeros(len(y), dtype=np.int64)
+        for sc, clf, te in fold_models:
+            if np.any(te):
+                preds[te] = clf.predict(sc.transform(X_corr[te]))
+        return float(np.mean(preds[valid] == y[valid]))
+
+    out: dict[str, Any] = {}
+    for nc in ("zero_imu", "shuffled_imu", "time_shift_imu"):
+        X_nc = _build_neg_control_features(X, y, subjects, trial_ids, win_pos, nc, seed=seed)
+        out[nc] = round(_score_corrupted(X_nc), 4)
+
+    # Multi-seed donor replacement for same_subj_diff_trial_imu
+    ssdt_accs = [
+        _score_corrupted(
+            _build_neg_control_features(X, y, subjects, trial_ids, win_pos, "same_subj_diff_trial_imu", seed=seed + k)
+        )
+        for k in range(n_seeds_donor)
+    ]
+    out["same_subj_diff_trial_imu"] = round(float(np.mean(ssdt_accs)), 4)
+    out["same_subj_diff_trial_imu_seeds"] = [round(a, 4) for a in ssdt_accs]
+    return out
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
@@ -385,15 +437,14 @@ def main() -> None:
             vals_str.append(f"p{wp}={acc_wp:.4f}")
         print(f"  {grp:18s}: " + "  ".join(vals_str))
 
-    # 3. Negative controls for `all_causal_imu`
-    neg_controls: dict[str, float] = {}
-    print("\n=== NEGATIVE CONTROLS (all_causal_imu, Within 5-Fold) ===")
+    # 3. Frozen-model negative controls for `all_causal_imu` (train on real, corrupt TEST only)
+    print("\n=== FROZEN-MODEL NEGATIVE CONTROLS (all_causal_imu, Within 5-Fold) ===")
+    neg_controls = _eval_logreg_frozen_neg_controls(
+        X_all, y_all, valid_all, subj_all, trial_id_num, win_pos_all, within_masks, C=args.C, seed=args.seed
+    )
     for nc in ("zero_imu", "shuffled_imu", "time_shift_imu", "same_subj_diff_trial_imu"):
-        X_nc = _build_neg_control_features(X_all, subj_all, trial_id_num, win_pos_all, nc, seed=args.seed)
-        _, pr_nc, _ = _eval_logreg_cv(X_nc, y_all, valid_all, within_masks, C=args.C, seed=args.seed)
-        acc_nc = float(np.mean(pr_nc[valid_all] == y_all[valid_all]))
-        neg_controls[nc] = round(acc_nc, 4)
-        print(f"  {nc:26s}: {acc_nc:.4f}")
+        extra = f" (seeds={neg_controls['same_subj_diff_trial_imu_seeds']})" if nc == "same_subj_diff_trial_imu" else ""
+        print(f"  {nc:26s}: {neg_controls[nc]:.4f}{extra}")
 
     # 4. Optional residual-value audit against frozen EEG logits
     residual_audit = None
