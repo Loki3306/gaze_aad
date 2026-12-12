@@ -655,6 +655,7 @@ class ModeBStreamingRuntime:
         audio_fs_hz: float = float(AUDIO_FS_RAW),
         n_audio_streams: int = N_SPEAKERS,
         norm_mode: str = "rolling_30s",
+        ref_mode: str = "good_subset_car",
         gammatone_backend: str = "cpu",
         ring_capacity_sec: float = 35.0,
         max_gap_sec: float = 0.025,
@@ -690,7 +691,7 @@ class ModeBStreamingRuntime:
         self.initial_skew_policy = initial_skew_policy
 
         self.eeg_preproc = StatefulCausalEEGPreprocessor(
-            ch_names=self.ch_names, fs_in=EEG_FS_RAW, fs_out=TARGET_FS, norm_mode=norm_mode
+            ch_names=self.ch_names, fs_in=EEG_FS_RAW, fs_out=TARGET_FS, norm_mode=norm_mode, ref_mode=ref_mode
         )
         self.aud_preproc = StatefulCausalGammatonePreprocessor(
             n_streams=N_SPEAKERS,
@@ -754,20 +755,34 @@ class ModeBStreamingRuntime:
         fold: int | None = None,
         base_global_window_index: int | None = None,
         metadata: dict[str, Any] | None = None,
+        reset_dsp_state: bool = True,
     ) -> None:
-        """Initialize or reset streaming DSP, ring buffers, and session aggregator."""
-        self.eeg_preproc.reset()
-        self.aud_preproc.reset()
-        self.eeg_ring.reset()
-        for r in self.aud_rings:
-            r.reset()
+        """Initialize or reset session aggregator, optionally preserving continuous DSP/normalizer state.
 
+        When `reset_dsp_state=True` (default, e.g. cold hardware boot or non-contiguous trial recordings),
+        filter states, resamplers, normalizers, and ring buffers are reset.
+        When `reset_dsp_state=False` (continuous physical stream across trial/segment boundaries),
+        filter, resampler, ring-buffer, and rolling-normalizer states are preserved intact while
+        only the trial/segment prediction aggregator and window counter reset.
+        """
         self.session_id = str(session_id)
         self.fold = int(self.queue.live_fold if fold is None else fold)
         self.base_global_window_index = (
             int(base_global_window_index) if base_global_window_index is not None else None
         )
         self.session_metadata = dict(metadata or {})
+        self._session_window_pos = 0
+        self.queue.reset_session_aggregator(self.session_id)
+
+        if not reset_dsp_state and self.anchor_unix is not None:
+            return
+
+        self.eeg_preproc.reset()
+        self.aud_preproc.reset()
+        self.eeg_ring.reset()
+        for r in self.aud_rings:
+            r.reset()
+
         self.anchor_unix = float(anchor_unix) if anchor_unix is not None else None
         self._halted_on_gap = False
 
@@ -779,11 +794,26 @@ class ModeBStreamingRuntime:
 
         self._next_window_end_64 = WINDOW_SAMPLES_64HZ
         self._last_norm_end_64 = 0
-        self._session_window_pos = 0
         self._hop_timers_ms = self._zero_hop_timers()
         self.gap_events.clear()
         self.out_of_order_events.clear()
-        self.queue.reset_session_aggregator(self.session_id)
+
+    def start_continuous_segment(
+        self,
+        session_id: str,
+        *,
+        fold: int | None = None,
+        base_global_window_index: int | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Reset only the segment/trial prediction aggregator while keeping continuous DSP & normalizer history."""
+        self.start_session(
+            session_id=session_id,
+            fold=fold,
+            base_global_window_index=base_global_window_index,
+            metadata=metadata,
+            reset_dsp_state=False,
+        )
 
     def reset(self) -> None:
         self.start_session(session_id=self.session_id, anchor_unix=None, fold=self.fold)

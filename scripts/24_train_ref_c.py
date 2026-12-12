@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.data.hf_streaming import PINNED_REVISION, get_default_cache_dir
+from src.data.causal_dataset_builder import build_causal_mode_b_dataset
 from src.data.maestro_builder import build_eeg_subset_dataset
 from src.evaluation.boundary_free_coupling import compute_file_sha256, verify_pooled_fold_consistency
 from src.evaluation.confidence_forensics import compute_pathway_metrics
@@ -471,7 +472,26 @@ def _load_ref_c_dataset_and_bank(
     seed: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Build Ref-C dataset (with optional E7 multiband) and candidate bank (with optional A1a onset)."""
-    if args.use_e7:
+    if getattr(args, "dsp_mode", "offline") == "causal_mode_b":
+        if args.use_e7:
+            raise ValueError("Cannot combine --use-e7 with --dsp-mode causal_mode_b")
+        if args.audio_feature_type not in ("gammatone8", "gammatone8_modeq4_8_qmatch"):
+            raise ValueError("--dsp-mode causal_mode_b requires --audio-feature-type gammatone8 or gammatone8_modeq4_8_qmatch")
+        if abs(float(args.window_sec) - 10.0) > 1e-6 or abs(float(args.hop_sec) - 5.0) > 1e-6:
+            raise ValueError("--dsp-mode causal_mode_b requires 10.0s windows and 5.0s hop")
+        data = build_causal_mode_b_dataset(
+            montage=args.montage,
+            ref_mode=args.ref_mode,
+            align_mode=args.align_mode,
+            causal_norm_mode=args.causal_norm_mode,
+            warmup_sec=args.causal_warmup_sec,
+            chunk_ms=args.causal_chunk_ms,
+            bad_ch_policy=args.bad_ch_policy,
+            cache_dir=cdir,
+            rebuild_cache=args.rebuild_cache,
+            num_workers=args.num_workers,
+        )
+    elif args.use_e7:
         h17 = _load_h17()
         data = h17.build_e7_multiband_dataset(
             montage=args.montage,
@@ -1015,7 +1035,9 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         feat_tags.append(args.audio_feature_type)
     if args.align_mode != "legacy":
         feat_tags.append(args.align_mode)
-    if args.cache_version != "v1_legacy":
+    if getattr(args, "dsp_mode", "offline") == "causal_mode_b":
+        feat_tags.append(f"causal_b_{args.causal_norm_mode}_w{args.causal_warmup_sec:g}")
+    elif args.cache_version != "v1_legacy":
         feat_tags.append(args.cache_version)
     if args.bad_ch_policy != "keep":
         feat_tags.append(f"bad_{args.bad_ch_policy}")
@@ -1444,10 +1466,24 @@ def run_ref_c_training(args: argparse.Namespace) -> dict[str, Any]:
         "pre_cropped_in_encoder": arch_meta.get("pre_cropped_in_encoder"),
         "cropped_seq_len": cropped_len_val,
         "preprocessing": {
+            "dsp_mode": getattr(args, "dsp_mode", "offline"),
             "notch_hz": 60.0,
             "bandpass_hz": [1.0, 40.0],
             "target_fs_hz": 64,
-            "eeg_zscore_scope": "full_unmasked_trial",
+            "eeg_zscore_scope": (
+                args.causal_norm_mode
+                if getattr(args, "dsp_mode", "offline") == "causal_mode_b"
+                else "full_unmasked_trial"
+            ),
+            "causal_norm_mode": (
+                args.causal_norm_mode if getattr(args, "dsp_mode", "offline") == "causal_mode_b" else None
+            ),
+            "causal_warmup_sec": (
+                float(args.causal_warmup_sec) if getattr(args, "dsp_mode", "offline") == "causal_mode_b" else None
+            ),
+            "causal_chunk_ms": (
+                float(args.causal_chunk_ms) if getattr(args, "dsp_mode", "offline") == "causal_mode_b" else None
+            ),
             "audio_candidate_bank": bank.get("construction", "qmatch"),
             "ref_mode": args.ref_mode,
             "montage": args.montage,
@@ -1776,6 +1812,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--audio-n-bands", type=int, default=8)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "anchor_pad", "abs_time_pad"])
+    p.add_argument("--dsp-mode", default="offline", choices=["offline", "causal_mode_b"])
+    p.add_argument("--causal-norm-mode", default="rolling_30s", choices=["rolling_30s", "window_10s", "expanding", "ewma"])
+    p.add_argument("--causal-warmup-sec", type=float, default=0.5)
+    p.add_argument("--causal-chunk-ms", type=float, default=500.0)
     p.add_argument("--cache-version", default="v1_legacy", choices=["v1_legacy", "v2_repaired"])
     p.add_argument("--rebuild-cache", action="store_true")
     p.add_argument("--bad-ch-policy", default="keep", choices=["keep", "mask_zero", "exclude_trial"])

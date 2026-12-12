@@ -221,6 +221,7 @@ def replay_trial_packets(
     pace_mode: str = "fast",
     pace_speedup: float = 1.0,
     reset_session: bool = True,
+    reset_dsp_state: bool = True,
     flush_on_complete: bool = True,
 ) -> list[StreamingDecisionEvent]:
     """Feed a chronological packet schedule into `ModeBStreamingRuntime` and collect emitted decisions.
@@ -241,6 +242,7 @@ def replay_trial_packets(
             fold=fold,
             base_global_window_index=base_global_window_index,
             metadata=metadata,
+            reset_dsp_state=reset_dsp_state,
         )
 
     wall_origin = time.perf_counter()
