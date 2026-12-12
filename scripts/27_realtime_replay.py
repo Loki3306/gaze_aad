@@ -227,7 +227,7 @@ def _prefetch_raw_hf_assets(
     if not todo:
         return
     logger.info("Pre-fetching %d raw HF files to local disk before timed benchmark...", len(todo))
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=16) as ex:
         list(ex.map(lambda rel: download_hf_file(rel, repo_id=repo_id, cache_dir=cdir), todo))
 
 

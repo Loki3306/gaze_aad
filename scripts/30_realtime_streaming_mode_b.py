@@ -121,6 +121,9 @@ class _CollectorQueueAdapter:
         return True
 
 
+_MODE_B_WORKER_CACHE: dict[tuple[tuple[str, ...], str], tuple[ModeBStreamingRuntime, _CollectorQueueAdapter]] = {}
+
+
 def _parallel_mode_b_trial_dsp_worker(task: tuple[Any, ...]) -> list[QueuedWindowWorkItem]:
     """Run exact packet-by-packet Mode B causal ingestion & DSP for one trial in a fast-replay worker."""
     torch.set_num_threads(1)
@@ -144,13 +147,20 @@ def _parallel_mode_b_trial_dsp_worker(task: tuple[Any, ...]) -> list[QueuedWindo
     eeg_d = load_eeg_trial(sid, tid, repo_id=repo_id, cache_dir=cdir)
     afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cdir)
 
-    collector = _CollectorQueueAdapter()
-    rt = ModeBStreamingRuntime(
-        collector,  # type: ignore[arg-type]
-        ch_names=eeg_d["ch_names"],
-        norm_mode=norm_mode,
-        gammatone_backend="cpu",
-    )
+    cache_key = (tuple(str(c) for c in eeg_d["ch_names"]), str(norm_mode))
+    cached = _MODE_B_WORKER_CACHE.get(cache_key)
+    if cached is None:
+        collector = _CollectorQueueAdapter()
+        rt = ModeBStreamingRuntime(
+            collector,  # type: ignore[arg-type]
+            ch_names=eeg_d["ch_names"],
+            norm_mode=norm_mode,
+            gammatone_backend="cpu",
+        )
+        _MODE_B_WORKER_CACHE[cache_key] = (rt, collector)
+    else:
+        rt, collector = cached
+        collector.items.clear()
     pkts = build_trial_packet_schedule(
         eeg_raw=eeg_d["eeg_raw"],
         t_sec=eeg_d["t_sec"],
