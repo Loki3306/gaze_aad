@@ -133,9 +133,15 @@ def test_ablation_suite_a0_parity_gate_dc_and_a7(tmp_path: Path) -> None:
 
     assert res["a0_parity_gate"]["pred_agreement"] == 1.0
     assert res["a0_parity_gate"]["max_logit_abs_diff"] < 1e-4
-    assert len(res["conditions"]) == 9
+    assert len(res["conditions"]) == 11
+    assert "A7_legacy" in res["conditions"] and "A7_abs_time_pad" in res["conditions"]
+    assert "A2_causal_audio_rms_eq" in res["conditions"] and "A2_causal_audio_no_rms" in res["conditions"]
+    assert "A7_legacy_minus_A7_abs_time_pad" in res["paired_trial_bootstrap_comparisons"]
+    assert len(res["alignment_audit_sample"]) > 0
     for cname, cdata in res["conditions"].items():
         assert cdata["n_windows"] == 15, f"Unexpected window count for {cname}"
+        assert len(cdata["win_records"]) == 15
+        assert "detected_bads" in cdata["win_records"][0]
 
 
     # Short-trial test: truncate one audio stream by 5 samples (1915 at 64 Hz) to verify A0 parity

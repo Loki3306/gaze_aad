@@ -302,11 +302,26 @@ def _extract_causal_eeg(eeg_raw, ch_names, t_sec, timing, warmup_sec=0.5, norm_m
     act_mask = (eeg_unix >= timing.anchor_unix) & (eeg_unix <= timing.anchor_unix + timing.overlap_sec)
     if np.any(pre_mask):
         ep.process_chunk(eeg_raw[pre_mask], emit_64hz=False)
-    eeg_64_raw = ep.process_chunk(eeg_raw[act_mask], emit_64hz=True)
-    return ep, eeg_64_raw
+    eeg_act = eeg_raw[act_mask]
+    # Process in decision horizons [0..10s], [10..15s], [15..20s], [20..25s], [25..30s] and snapshot bads at each endpoint
+    milestones_500 = [5000, 7500, 10000, 12500, 15000]
+    bads_by_pos: list[list[str]] = []
+    chunks_64: list[np.ndarray] = []
+    prev = 0
+    for m_end in milestones_500:
+        if prev < len(eeg_act):
+            seg = eeg_act[prev : min(len(eeg_act), m_end)]
+            if len(seg) > 0:
+                chunks_64.append(ep.process_chunk(seg, emit_64hz=True))
+            prev = min(len(eeg_act), m_end)
+        bads_by_pos.append(ep._bad_tracker.detect_bads(at_sample_500=prev))
+    if prev < len(eeg_act):
+        chunks_64.append(ep.process_chunk(eeg_act[prev:], emit_64hz=True))
+    eeg_64_raw = np.concatenate(chunks_64, axis=0) if chunks_64 else np.zeros((0, 6), dtype=np.float32)
+    return ep, eeg_64_raw, bads_by_pos
 
 
-def _extract_causal_audio_legacy(afiles, audio_layout, timing, norm_mode="rolling_30s"):
+def _extract_causal_audio_legacy(afiles, audio_layout, timing, norm_mode="rolling_30s", *, equalize_rms: bool = False):
     ap = StatefulCausalGammatonePreprocessor(norm_mode=norm_mode)
     attendable = sorted([s for s in audio_layout["speakers"] if s.get("attendable", True)], key=lambda x: int(x["speaker"]))
     streams_act = []
@@ -318,9 +333,37 @@ def _extract_causal_audio_legacy(afiles, audio_layout, timing, norm_mode="rollin
         raw_i1 = raw_i0 + int(round(timing.overlap_sec * sr))
         i0 = max(0, raw_i0)
         streams_act.append(wav[i0 : max(i0, raw_i1)])
+    if equalize_rms:
+        valid_rms = [float(np.sqrt(np.mean(w ** 2))) for w in streams_act if len(w) > 0]
+        target_rms = float(np.mean(valid_rms)) if valid_rms else 1.0
+        streams_act = [w * (target_rms / (float(np.sqrt(np.mean(w ** 2))) + 1e-8)) if len(w) > 0 else w for w in streams_act]
     min_act = min(len(a) for a in streams_act)
     aud_64_raw = ap.process_synchronized_chunk(np.stack([a[:min_act] for a in streams_act], axis=0), emit_64hz=True)
     return ap, aud_64_raw
+
+
+def _paired_cluster_bootstrap(
+    corr_a: np.ndarray,
+    corr_b: np.ndarray,
+    group_ids: np.ndarray,
+    *,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Paired trial/content-cluster bootstrap CI for `(corr_a - corr_b)`."""
+    uniq = np.unique(group_ids)
+    n_g = len(uniq)
+    g_deltas = np.array([float(np.mean(corr_a[group_ids == u] - corr_b[group_ids == u])) for u in uniq], dtype=np.float64)
+    obs = float(np.mean(g_deltas))
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, n_g, size=(n_boot, n_g))
+    boot = g_deltas[picks].mean(axis=1)
+    return {
+        "delta": round(obs, 4),
+        "ci_low": round(float(np.percentile(boot, 2.5)), 4),
+        "ci_high": round(float(np.percentile(boot, 97.5)), 4),
+        "n_groups": int(n_g),
+    }
 
 
 @torch.inference_mode()
@@ -362,17 +405,26 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
 
     offline_rt = H1bOfflineRuntime(device=device, use_gpu_gammatone=False)
     conds = {
-        "A0_mode_a": (False, False, False, "legacy", False),
-        "A1_causal_eeg": (True, False, False, "legacy", False),
-        "A2_causal_audio": (False, True, False, "legacy", False),
-        "A3_causal_norm": (False, False, True, "legacy", False),
-        "A4_abs_time_pad": (False, False, False, "abs_time_pad", False),
-        "A5_causal_eeg_aud": (True, True, False, "legacy", False),
-        "A6_causal_all_legacy": (True, True, True, "legacy", False),
-        "A7_mode_b": (True, True, True, "abs_time_pad", False),
-        "DC_decision_causal": (False, False, False, "legacy", True),
+        "A0_mode_a": (False, False, False, "legacy", False, True),
+        "A1_causal_eeg": (True, False, False, "legacy", False, True),
+        "A2_causal_audio_rms_eq": (False, True, False, "legacy", False, True),
+        "A2_causal_audio_no_rms": (False, True, False, "legacy", False, False),
+        "A3_causal_norm": (False, False, True, "legacy", False, True),
+        "A4_abs_time_pad": (False, False, False, "abs_time_pad", False, True),
+        "A5_causal_eeg_aud": (True, True, False, "legacy", False, True),
+        "A6_causal_all_legacy": (True, True, True, "legacy", False, False),
+        "A7_legacy": (True, True, True, "legacy", False, False),
+        "A7_abs_time_pad": (True, True, True, "abs_time_pad", False, False),
+        "DC_decision_causal": (False, False, False, "legacy", True, True),
     }
-    stats = {k: {"correct": 0, "total": 0, "by_pos": [0] * 5, "tot_pos": [0] * 5} for k in conds}
+    stats = {
+        k: {
+            "correct": 0, "total": 0, "by_pos": [0] * 5, "tot_pos": [0] * 5,
+            "win_records": [], "corr_vec": [], "trial_vec": [],
+        }
+        for k in conds
+    }
+    alignment_audit_rows: list[dict[str, Any]] = []
     a0_max_logit_diff = 0.0
     a0_pred_matches = 0
     a0_total = 0
@@ -386,6 +438,22 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
         model.eval()
         logger.info("Forensic ablation trial %d/%d (%s %s)", t_i + 1, len(selected), sid, tid)
 
+        # Record per-stream audio_t0 - anchor offset and abs_time_pad zero-padding counts
+        attendable = sorted([s for s in meta["audio_layout"]["speakers"] if s.get("attendable", True)], key=lambda x: int(x["speaker"]))
+        stream_offsets = []
+        for spk in attendable:
+            audio_t0, _ = get_audio_device_start_unix(spk.get("device"), tinfo)
+            sr = int(afiles[int(spk["speaker"])]["sample_rate"])
+            raw_i0 = int(round((tinfo.anchor_unix - audio_t0) * sr))
+            pad_left_16k = max(0, -raw_i0)
+            stream_offsets.append({
+                "speaker": int(spk["speaker"]),
+                "audio_t0_minus_anchor_ms": round((audio_t0 - tinfo.anchor_unix) * 1000.0, 2),
+                "pad_left_samples_16k": pad_left_16k,
+                "pad_left_samples_64hz": round(pad_left_16k * 64.0 / float(sr), 2),
+            })
+        alignment_audit_rows.append({"sid": sid, "tid": tid, "streams": stream_offsets})
+
         # Reference Mode A runtime for strict A0 parity gate
         ref_prep = offline_rt.preprocess_raw_trial_timed(
             eeg_raw=eeg_d["eeg_raw"], ch_names=eeg_d["ch_names"], t_sec=eeg_d["t_sec"],
@@ -395,10 +463,10 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
 
         # Cache per-trial intermediate features so A0..A6 don't recompute identical Gammatone/EEG passes
         trial_eeg_cache: dict[tuple[bool, bool], Any] = {}
-        trial_aud_cache: dict[tuple[bool, bool, str], Any] = {}
+        trial_aud_cache: dict[tuple[bool, bool, str, bool], Any] = {}
 
-        for cname, (e_c, a_c, n_c, al_m, dc_m) in conds.items():
-            if cname == "A7_mode_b":
+        for cname, (e_c, a_c, n_c, al_m, dc_m, rms_eq) in conds.items():
+            if cname in ("A7_legacy", "A7_abs_time_pad"):
                 # Faithful production Mode B execution via ModeBStreamingRuntime + build_trial_packet_schedule
                 q = BoundedInferenceQueue(models, device, maxsize=64, overflow_policy="block", start_worker=False)
                 rt_b = ModeBStreamingRuntime(q, ch_names=eeg_d["ch_names"], norm_mode="rolling_30s", gammatone_backend="cpu")
@@ -406,7 +474,7 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     eeg_raw=eeg_d["eeg_raw"], t_sec=eeg_d["t_sec"], audio_files=afiles,
                     audio_layout=meta["audio_layout"], timing=tinfo, eeg_chunk_ms=100.0, audio_chunk_ms=100.0,
                     pre_anchor_warmup_sec=0.5, asynchronous_audio_streams=False, arrival_jitter_ms=0.0,
-                    align_mode="abs_time_pad", seed=42 + g_t,
+                    align_mode=al_m, seed=42 + g_t,
                 )
                 rt_b.start_session(
                     session_id=f"{sid}_{tid}", anchor_unix=tinfo.anchor_unix, fold=f_num,
@@ -430,6 +498,14 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     stats[cname]["total"] += 1
                     stats[cname]["by_pos"][w_pos] += is_ok
                     stats[cname]["tot_pos"][w_pos] += 1
+                    stats[cname]["corr_vec"].append(is_ok)
+                    stats[cname]["trial_vec"].append(g_t)
+                    stats[cname]["win_records"].append({
+                        "g_win": int(ev.global_window_index), "w_pos": int(w_pos),
+                        "pred_slot": int(ev.pred_slot), "true_slot": true_slot, "correct": is_ok,
+                        "logits": [round(float(v), 5) for v in ev.slot_logits],
+                        "detected_bads": list(getattr(ev, "detected_bads", [])),
+                    })
                 continue
 
             if dc_m:
@@ -440,7 +516,6 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     m_prefix = eeg_unix <= t_end
                     m_active = (eeg_unix >= tinfo.anchor_unix) & (eeg_unix <= t_end)
                     n_active_500 = int(np.sum(m_active))
-                    # Filter full prefix <= t_end, then crop active [anchor, t_end] and resample
                     eeg_sub, sel_ch = select_eeg_channels(eeg_d["eeg_raw"][m_prefix], eeg_d["ch_names"], FROZEN_H1B_CHANNELS)
                     eeg_f = eeg_sub.astype(np.float64)
                     b_n, a_n = iirnotch(60.0 / (EEG_FS_RAW / 2.0), Q=30)
@@ -464,11 +539,19 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     eeg_t = torch.from_numpy(e64[None, ...].astype(np.float32)).to(device)
                     aud_t = [torch.from_numpy(A_qm[perm[k]][None, ...].astype(np.float32)).to(device) for k in range(4)]
                     perm_t = torch.from_numpy(perm[None, :]).to(device)
-                    pred = int(torch.argmax(model(eeg=eeg_t, audio=aud_t, spk_of_slot=perm_t)["logits"], dim=-1).item())
-                    stats[cname]["correct"] += int(pred == true_slot)
+                    logits_np = model(eeg=eeg_t, audio=aud_t, spk_of_slot=perm_t)["logits"].squeeze(0).detach().cpu().numpy()
+                    pred = int(np.argmax(logits_np))
+                    is_ok = int(pred == true_slot)
+                    stats[cname]["correct"] += is_ok
                     stats[cname]["total"] += 1
-                    stats[cname]["by_pos"][w_pos] += int(pred == true_slot)
+                    stats[cname]["by_pos"][w_pos] += is_ok
                     stats[cname]["tot_pos"][w_pos] += 1
+                    stats[cname]["corr_vec"].append(is_ok)
+                    stats[cname]["trial_vec"].append(g_t)
+                    stats[cname]["win_records"].append({
+                        "g_win": g_w, "w_pos": w_pos, "pred_slot": pred, "true_slot": true_slot,
+                        "correct": is_ok, "logits": [round(float(v), 5) for v in logits_np], "detected_bads": list(bads),
+                    })
                 continue
 
             # A0..A6
@@ -483,22 +566,24 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                         eeg_d["eeg_raw"], eeg_d["ch_names"], eeg_d["t_sec"], tinfo, norm_full=norm_full_e
                     )
 
-            akey = (a_c, norm_full_a, al_m)
+            akey = (a_c, norm_full_a, al_m, rms_eq)
             if akey not in trial_aud_cache:
                 if a_c:
-                    trial_aud_cache[akey] = _extract_causal_audio_legacy(afiles, meta["audio_layout"], tinfo)
+                    trial_aud_cache[akey] = _extract_causal_audio_legacy(
+                        afiles, meta["audio_layout"], tinfo, equalize_rms=rms_eq
+                    )
                 else:
                     trial_aud_cache[akey] = _extract_mode_a_audio(
                         afiles, meta["audio_layout"], tinfo, align_mode=al_m, norm_full=norm_full_a
                     )
 
             if e_c:
-                ep, e_raw_seq = trial_eeg_cache[ekey]
+                ep, e_raw_seq, bads_by_pos = trial_eeg_cache[ekey]
                 ep.normalizer.reset()
-                ep._bad_tracker.reset()
                 e_len_src = e_raw_seq
             else:
                 e_len_src = trial_eeg_cache[ekey]
+                bads_by_pos = [[] for _ in range(5)]
 
             if a_c:
                 ap, a_raw_seqs = trial_aud_cache[akey]
@@ -508,7 +593,6 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             else:
                 a_len_srcs = trial_aud_cache[akey]
 
-            # Match window_trial_arrays: clip ALL streams to shortest length first, then pad to 1920
             min_len = min(len(e_len_src), *(len(a) for a in a_len_srcs))
             e_aligned = _pad_to_len(e_len_src[:min_len], 1920)
             a_aligned = [_pad_to_len(a[:min_len], 1920) for a in a_len_srcs]
@@ -526,13 +610,19 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             for w_pos in range(5):
                 s0, s1 = w_pos * 320, w_pos * 320 + 640
                 h0 = 0 if w_pos == 0 else (s1 - 320)
+                w_bads = bads_by_pos[w_pos]
                 if e_c:
                     raw_ew = e64_raw[s0:s1]
+                    good_idx = [i for i, ch in enumerate(ep.selected_channels) if ch not in set(w_bads)]
+                    def _car_fn(arr_tc):
+                        if len(good_idx) >= 2:
+                            return (arr_tc - arr_tc[:, good_idx].mean(axis=1, keepdims=True)).astype(np.float32)
+                        return (arr_tc - arr_tc.mean(axis=1, keepdims=True)).astype(np.float32)
                     if n_c:
-                        eeg_w, _ = ep.finalize_window(raw_ew, new_hop_64hz_tc=e64_raw[h0:s1], end_sample_64=s1)
+                        ep.normalizer.update(_car_fn(e64_raw[h0:s1]))
+                        eeg_w = ep.normalizer.normalize_window(_car_fn(raw_ew))
                     else:
-                        car_all, _, _ = ep.apply_causal_car(e64_raw[:1920], at_sample_500=(1920 * 500) // 64)
-                        eeg_w = zscore_channels(car_all)[s0:s1]
+                        eeg_w = zscore_channels(_car_fn(e64_raw[:1920]))[s0:s1]
                 else:
                     if n_c:
                         norm_e.update(e64_off[h0:s1])
@@ -573,15 +663,35 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
                     a0_pred_matches += int(pred == ref_inf["pred_slot"])
                     a0_total += 1
 
-                stats[cname]["correct"] += int(pred == true_slot)
+                is_ok = int(pred == true_slot)
+                stats[cname]["correct"] += is_ok
                 stats[cname]["total"] += 1
-                stats[cname]["by_pos"][w_pos] += int(pred == true_slot)
+                stats[cname]["by_pos"][w_pos] += is_ok
                 stats[cname]["tot_pos"][w_pos] += 1
+                stats[cname]["corr_vec"].append(is_ok)
+                stats[cname]["trial_vec"].append(g_t)
+                stats[cname]["win_records"].append({
+                    "g_win": g_w, "w_pos": w_pos, "pred_slot": pred, "true_slot": true_slot,
+                    "correct": is_ok, "logits": [round(float(v), 5) for v in logits_np], "detected_bads": list(w_bads),
+                })
 
     if a0_total > 0 and (a0_max_logit_diff > 1e-4 or a0_pred_matches != a0_total):
         raise RuntimeError(
             f"A0 parity gate failed: max_logit_diff={a0_max_logit_diff:.3e}, pred_matches={a0_pred_matches}/{a0_total}"
         )
+
+    def _cvec(name: str) -> np.ndarray:
+        return np.asarray(stats[name]["corr_vec"], dtype=np.float64)
+
+    def _tvec(name: str) -> np.ndarray:
+        return np.asarray(stats[name]["trial_vec"], dtype=np.int64)
+
+    paired_comparisons = {
+        "A7_legacy_minus_A7_abs_time_pad": _paired_cluster_bootstrap(_cvec("A7_legacy"), _cvec("A7_abs_time_pad"), _tvec("A7_legacy")),
+        "A0_minus_A7_abs_time_pad": _paired_cluster_bootstrap(_cvec("A0_mode_a"), _cvec("A7_abs_time_pad"), _tvec("A0_mode_a")),
+        "A0_minus_A7_legacy": _paired_cluster_bootstrap(_cvec("A0_mode_a"), _cvec("A7_legacy"), _tvec("A0_mode_a")),
+        "A2_rms_eq_minus_A2_no_rms": _paired_cluster_bootstrap(_cvec("A2_causal_audio_rms_eq"), _cvec("A2_causal_audio_no_rms"), _tvec("A2_causal_audio_rms_eq")),
+    }
 
     summary = {
         "a0_parity_gate": {
@@ -589,11 +699,14 @@ def run_ablation_suite(args: argparse.Namespace) -> dict[str, Any]:
             "pred_agreement": a0_pred_matches / max(1, a0_total),
             "max_logit_abs_diff": a0_max_logit_diff,
         },
+        "paired_trial_bootstrap_comparisons": paired_comparisons,
+        "alignment_audit_sample": alignment_audit_rows[:10],
         "conditions": {
             cname: {
                 "acc_10s": round(st["correct"] / max(1, st["total"]), 4),
                 "n_windows": st["total"],
                 "acc_by_pos": [round(st["by_pos"][i] / max(1, st["tot_pos"][i]), 4) for i in range(5)],
+                "win_records": st["win_records"],
             }
             for cname, st in stats.items()
         },
