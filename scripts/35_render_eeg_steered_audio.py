@@ -202,7 +202,8 @@ def main() -> None:
     p.add_argument("--g-max", type=float, default=3.00)
     p.add_argument("--sharpen-power", type=float, default=4.0, help="Exponent >1 sharpens soft EEG probs for stronger boost/suppression.")
     p.add_argument("--ramp-ms", type=float, default=150.0)
-    p.add_argument("--ewma-alpha", type=float, default=0.5)
+    p.add_argument("--hop-sec", type=float, default=1.0, help="Sliding-window confidence update interval in seconds (e.g. 1.0 or 0.5).")
+    p.add_argument("--ewma-alpha", type=float, default=0.25)
     p.add_argument("--align-mode", default="legacy", choices=["legacy", "abs_time_pad"])
     p.add_argument("--norm-mode", default="rolling_30s")
     p.add_argument("--equalize-input-rms", action="store_true", help="RMS-equalize all 4 speakers to 0 dB before mixing.")
@@ -242,7 +243,9 @@ def main() -> None:
         eeg_d = load_eeg_trial(sid, tid, repo_id=args.repo_id, cache_dir=cdir)
         afiles = load_trial_audio_files(tid, audio_manifest, repo_id=args.repo_id, cache_dir=cdir)
 
-        rt = ModeBStreamingRuntime(q, ch_names=eeg_d["ch_names"], norm_mode=args.norm_mode, gammatone_backend="cpu")
+        rt = ModeBStreamingRuntime(
+            q, ch_names=eeg_d["ch_names"], norm_mode=args.norm_mode, gammatone_backend="cpu", hop_sec=args.hop_sec
+        )
         pkts = build_trial_packet_schedule(
             eeg_raw=eeg_d["eeg_raw"],
             t_sec=eeg_d["t_sec"],

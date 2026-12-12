@@ -664,7 +664,10 @@ class ModeBStreamingRuntime:
         gap_policy: str = "raise",
         out_of_order_policy: str = "raise",
         initial_skew_policy: str = "pad_initial_skew",
+        hop_sec: float = 5.0,
     ) -> None:
+        if float(hop_sec) <= 0.0:
+            raise ValueError(f"hop_sec must be > 0, got {hop_sec}")
         if gap_policy not in ("raise", "reset_session", "record_and_halt"):
             raise ValueError(f"Unknown gap_policy '{gap_policy}'")
         if out_of_order_policy not in ("raise", "drop_late"):
@@ -689,6 +692,8 @@ class ModeBStreamingRuntime:
         self.gap_policy = gap_policy
         self.out_of_order_policy = out_of_order_policy
         self.initial_skew_policy = initial_skew_policy
+        self.hop_sec = float(hop_sec)
+        self.hop_samples_64 = max(1, int(round(self.hop_sec * TARGET_FS)))
 
         self.eeg_preproc = StatefulCausalEEGPreprocessor(
             ch_names=self.ch_names, fs_in=EEG_FS_RAW, fs_out=TARGET_FS, norm_mode=norm_mode, ref_mode=ref_mode
@@ -1176,7 +1181,7 @@ class ModeBStreamingRuntime:
             self.queue.enqueue(work_item)
 
             self._hop_timers_ms = self._zero_hop_timers()
-            self._next_window_end_64 += HOP_SAMPLES_64HZ
+            self._next_window_end_64 += self.hop_samples_64
             self._session_window_pos += 1
             self._global_window_seq += 1
             emitted_now += 1
