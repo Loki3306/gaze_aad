@@ -59,7 +59,7 @@ def _process_one_trial(args_tuple: tuple[Any, ...]) -> dict[str, Any]:
     timing = None
     if cleaned.get("has_imu", False):
         raw_t = load_timing_json(sid, tid, repo_id=repo_id, cache_dir=cache_dir)
-        timing = parse_timing_json(raw_t, sid, tid)
+        timing = parse_timing_json(raw_t)
     res = build_trial_causal_imu_sequences(cleaned, timing)
     return {
         "trial_idx": trial_idx,

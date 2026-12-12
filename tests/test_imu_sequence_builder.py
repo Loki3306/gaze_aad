@@ -92,3 +92,33 @@ def test_missing_imu_exact_zero_fallback():
     assert float(np.max(np.abs(out["fast_w"]))) == 0.0
     assert float(np.max(np.abs(out["bias_valid_frac"]))) == 0.0
     assert float(np.max(np.abs(out["sample_valid_frac"]))) == 0.0
+
+
+def test_script44_process_one_trial_signature_smoke(monkeypatch):
+    """End-to-end signature smoke test for `scripts/44_build_and_audit_imu_sequences.py`."""
+    import importlib.util
+
+    script_p = REPO_ROOT / "scripts" / "44_build_and_audit_imu_sequences.py"
+    spec = importlib.util.spec_from_file_location("script44", script_p)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cleaned, t_rel = _make_synthetic_imu()
+    cleaned["t"] = t_rel + 0.5  # simulate Tobii local time starting at 0
+    fake_timing = {
+        "align": {"anchor_unix": 100.5, "end_unix": 130.5, "overlap_sec": 30.0},
+        "eeg": {"first_sample_unix": 100.0, "t0_internal_sec": 0.0},
+        "audio": {"t0_unix": 100.5, "devices": []},
+        "tobii": {"recording_start_unix": 100.0, "gaze_t_first": 0.0, "imu_t_first": 0.0},
+    }
+    monkeypatch.setattr(mod, "load_and_clean_imu_trial", lambda *a, **kw: cleaned)
+    monkeypatch.setattr(mod, "load_timing_json", lambda *a, **kw: fake_timing)
+
+    res = mod._process_one_trial((1, "S01", "eval_001", 2, 0, "dummy/repo", Path(".")))
+    assert res["has_any"] is True
+    assert res["slow_w"].shape == (N_WINDOWS, WINDOW_SAMPLES_64HZ, len(SLOW_CHANNELS))
+    assert res["fast_w"].shape == (N_WINDOWS, WINDOW_SAMPLES_64HZ, len(FAST_CHANNELS))
+    assert np.all(np.isfinite(res["slow_w"]))
+    assert np.all(np.isfinite(res["fast_w"]))
+
