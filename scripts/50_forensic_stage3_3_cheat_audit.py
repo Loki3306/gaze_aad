@@ -252,7 +252,7 @@ def main() -> None:
     z_i = np.load(Path(args.imu_stage1_dir) / "imu_stage1_features.npz", allow_pickle=True)
     subjects = z_i["subject"].astype(np.int64)
     trial_ids = z_i["trial_id_num"].astype(np.int64)
-    trial_names = z_i["trial_name"].astype(str)
+    trial_names = z_i["trial_name"].astype(str) if "trial_name" in z_i else z_i["content_tid"].astype(str)
     win_pos = z_i["win_pos"].astype(np.int64)
     stat_frac = z_i["X"][:, IMU_FEATURE_NAMES.index("stationary_frac")].astype(np.float64)
     valid_imu = z_i["valid"].astype(bool)
@@ -265,7 +265,7 @@ def main() -> None:
     g_vf = np.zeros(n, dtype=np.float64)
     if has_gaze:
         zg = np.load(gaze_p, allow_pickle=True)
-        g_az = zg["gaze_az_mean_deg"].astype(np.float64)
+        g_az = zg["gaze_az_head_mean_deg"].astype(np.float64)
         g_vf = zg["gaze_valid_frac"].astype(np.float64)
 
     # Load frozen H1b-Causal v2 outer logits
