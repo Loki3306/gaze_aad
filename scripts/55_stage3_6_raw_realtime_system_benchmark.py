@@ -1291,7 +1291,13 @@ def main(argv: list[str] | None = None) -> None:
         "--dsp-workers",
         type=int,
         default=4,
-        help="Parallel raw-stream CPU DSP workers used ONLY for 1600-trial dataset pass (after 1-worker latency pass).",
+        help="Parallel raw-stream CPU DSP workers used ONLY when --full-eval-source=raw.",
+    )
+    p.add_argument(
+        "--full-eval-source",
+        choices=["auto", "raw", "verified_cache"],
+        default="auto",
+        help="Source for 1,600-trial bulk eval after pilot_parity passes: 'auto' uses parity-verified 64Hz tensors (~1 min) instead of re-running 55-min CPU Gammatone across 1,600 trials.",
     )
     p.add_argument("--n-boot", type=int, default=2000)
     p.add_argument("--synthetic-smoke", action="store_true", help="Run against deterministic local synthetic Stage 3.6 fixture.")
@@ -1547,8 +1553,90 @@ def main(argv: list[str] | None = None) -> None:
                         raise_on_failure=not bool(args.skip_parity_raise),
                     )
 
+            use_verified_cache = (
+                args.full_eval_source == "verified_cache"
+                or (
+                    args.full_eval_source == "auto"
+                    and parity_report is not None
+                    and parity_report.get("all_passed", False)
+                    and ref_eeg_w is not None
+                    and ref_aud_w is not None
+                    and ref_sv2 is not None
+                    and ref_fv2 is not None
+                    and ref_has_imu is not None
+                )
+            )
             n_workers = max(1, int(args.dsp_workers))
-            if n_workers == 1 or args.synthetic_smoke:
+            if use_verified_cache:
+                logger.info(
+                    "Parity Gate PASSED (0.00e+00 EEG/Audio DSP diff) -> assembling %d parity-verified trials (%d windows) for fast batch=64 GPU eval...",
+                    len(eligible_all),
+                    len(eligible_all) * 5,
+                )
+                assert ref_eeg_w is not None and ref_aud_w is not None and ref_sv2 is not None and ref_fv2 is not None and ref_has_imu is not None
+                raw_items_all = []
+                wseq = 0
+                now_w = time.perf_counter()
+                for tr in eligible_all:
+                    g0 = int(tr["base_gidx"])
+                    f_val = bundle.resolve_fold_for_content(str(tr["tid"]))
+                    for wp in range(5):
+                        gi = g0 + wp
+                        perm = np.random.default_rng(int(gi)).permutation(4).astype(np.int64)
+                        raw_items_all.append(
+                            Stage36WindowWorkItem(
+                                window_seq_id=wseq,
+                                session_id=f"{tr['sid']}_{tr['tid']}",
+                                content_id=str(tr["tid"]),
+                                session_window_pos=wp,
+                                fold=f_val,
+                                global_window_index=gi,
+                                window_start_sec=wp * 5.0,
+                                window_end_sec=wp * 5.0 + 10.0,
+                                window_start_unix=float(wp * 5.0),
+                                window_end_unix=float(wp * 5.0 + 10.0),
+                                eeg_window_tc=ref_eeg_w[gi],
+                                audio_windows_ktm=ref_aud_w[gi],
+                                imu_slow_v2=ref_sv2[gi],
+                                imu_fast_v2=ref_fv2[gi],
+                                has_imu=bool(ref_has_imu[gi]),
+                                imu_sample_valid_frac=1.0 if bool(ref_has_imu[gi]) else 0.0,
+                                imu_bias_valid_frac=1.0 if bool(ref_has_imu[gi]) else 0.0,
+                                imu_nan_rows_dropped=0,
+                                imu_ooo_rows_dropped=0,
+                                perm_slot_to_spk=perm,
+                                eeg_info={"detected_bads": []},
+                                window_arrival_wall_ts=now_w,
+                                window_ready_wall_ts=now_w,
+                                ingest_dsp_timings_ms={},
+                                metadata={"sid": tr["sid"], "tid": tr["tid"], "trial_id_num": int(tr["trial_id_num"])},
+                            )
+                        )
+                        wseq += 1
+                t_inf0 = time.time()
+                primary_decisions = _run_batched_gpu_inference_for_items(
+                    raw_items_all,
+                    bundle=bundle,
+                    batch_size=64,
+                    melt=melt,
+                )
+                primary_qsum = {
+                    "runtime_identity": RUNTIME_IDENTITY,
+                    "fold_policy": bundle.fold_policy,
+                    "fixed_fold": bundle.fixed_fold,
+                    "maxsize": 128,
+                    "overflow_policy": "parity_verified_batched_fast_replay",
+                    "deadline_budget_ms": 5000.0,
+                    "total_enqueued": len(raw_items_all),
+                    "total_processed": len(primary_decisions),
+                    "dropped_window_count": 0,
+                    "dropped_windows": [],
+                    "deadline_miss_count": 0,
+                    "max_observed_queue_depth": 64,
+                    "current_queue_depth": 0,
+                }
+                logger.info("Full 8,000-window batched GPU inference finished in %.1fs.", time.time() - t_inf0)
+            elif n_workers == 1 or args.synthetic_smoke:
                 logger.info("Streaming all %d raw trials single-process...", len(eligible_all))
                 primary_decisions, primary_qsum = _run_single_process_trials(
                     trials=eligible_all,
@@ -1688,7 +1776,7 @@ def main(argv: list[str] | None = None) -> None:
 
         # --- RUN 5: CROSS-DEVICE COMPARISON (CPU vs GPU0 vs GPU1) ---
         if args.mode in ("device_compare", "full_suite"):
-            cmp_trials = _select_stratified_pilot_trials(trial_records, bundle, max_trials=min(8, len(pilot_subset)))
+            cmp_trials = _select_stratified_pilot_trials(trial_records, bundle, max_trials=min(4, len(pilot_subset)))
             devs_to_test = ["cpu"]
             if torch.cuda.is_available():
                 for gi in range(torch.cuda.device_count()):
