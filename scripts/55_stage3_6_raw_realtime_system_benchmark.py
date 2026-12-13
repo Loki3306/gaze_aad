@@ -1124,7 +1124,7 @@ def main(argv: list[str] | None = None) -> None:
         freeze_dir = _resolve_freeze_dir(args.freeze_dir, out_dir)
         _ensure_raw_maestro_streams_cached(cache_dir, repo_id=DEFAULT_REPO_ID)
         meta_bundle = load_metadata_bundle(repo_id=DEFAULT_REPO_ID, cache_dir=cache_dir)
-        audio_manifest = fetch_json_file("metadata/audio_files.json", repo_id=DEFAULT_REPO_ID, cache_dir=cache_dir)
+        audio_manifest = fetch_json_file("metadata/audio_manifest.json", repo_id=DEFAULT_REPO_ID, cache_dir=cache_dir)
 
         # Load reference `causal_b2` & `imu_seq_64hz_v1.npz` ONLY for (a) `train_52` non-neural reconstruction
         # if not yet persisted, and (b) post-hoc parity validation against raw-stream outputs!
