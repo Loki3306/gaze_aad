@@ -254,12 +254,12 @@ class ResourceAndPowerMonitor:
         self._rapl_j0: float | None = None
         self._rapl_j1: float | None = None
 
-    def _poll_gpu(self) -> tuple[float | None, float | None, float | None]:
-        """Return `(total_gpu_power_w, mean_gpu_util_pct, total_gpu_mem_mb)`."""
+    def _poll_gpu(self) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None, float | None]:
+        """Return `(gpu_power_w, gpu_util_pct, gpu_mem_mb, gpu_mem_util_pct, gpu_temp_c, gpu_sm_clock_mhz, gpu_mem_clock_mhz)`."""
         if self._have_nvml:
             import pynvml  # type: ignore
 
-            tot_w, utils, mems = 0.0, [], 0.0
+            tot_w, utils, mems, m_utils, temps, sm_clks, mem_clks = 0.0, [], 0.0, [], [], [], []
             has_w = False
             for h in self._nvml_handles:
                 try:
@@ -268,17 +268,32 @@ class ResourceAndPowerMonitor:
                 except Exception:
                     pass
                 try:
-                    utils.append(float(pynvml.nvmlDeviceGetUtilizationRates(h).gpu))
+                    ur = pynvml.nvmlDeviceGetUtilizationRates(h)
+                    utils.append(float(ur.gpu))
+                    m_utils.append(float(ur.memory))
                 except Exception:
                     pass
                 try:
                     mems += pynvml.nvmlDeviceGetMemoryInfo(h).used / (1024.0 ** 2)
                 except Exception:
                     pass
+                try:
+                    temps.append(float(pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU)))
+                except Exception:
+                    pass
+                try:
+                    sm_clks.append(float(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM)))
+                    mem_clks.append(float(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_MEM)))
+                except Exception:
+                    pass
             return (
                 tot_w if has_w else None,
                 float(np.mean(utils)) if utils else None,
                 mems if mems > 0 else None,
+                float(np.mean(m_utils)) if m_utils else None,
+                float(np.max(temps)) if temps else None,
+                float(np.mean(sm_clks)) if sm_clks else None,
+                float(np.mean(mem_clks)) if mem_clks else None,
             )
 
         if self._smi_path:
@@ -286,7 +301,7 @@ class ResourceAndPowerMonitor:
                 out = subprocess.check_output(
                     [
                         self._smi_path,
-                        "--query-gpu=power.draw,utilization.gpu,memory.used",
+                        "--query-gpu=power.draw,utilization.gpu,memory.used,utilization.memory,temperature.gpu,clocks.current.sm,clocks.current.memory",
                         "--format=csv,noheader,nounits",
                     ],
                     stderr=subprocess.DEVNULL,
@@ -294,7 +309,7 @@ class ResourceAndPowerMonitor:
                     timeout=2.0,
                 ).strip()
                 if out:
-                    tot_w, utils, mems = 0.0, [], 0.0
+                    tot_w, utils, mems, m_utils, temps, sm_clks, mem_clks = 0.0, [], 0.0, [], [], [], []
                     has_w = False
                     for line in out.splitlines():
                         parts = [p.strip() for p in line.split(",")]
@@ -306,18 +321,31 @@ class ResourceAndPowerMonitor:
                                 utils.append(float(parts[1]))
                             if parts[2] not in ("N/A", "[N/A]", ""):
                                 mems += float(parts[2])
+                        if len(parts) >= 7:
+                            if parts[3] not in ("N/A", "[N/A]", ""):
+                                m_utils.append(float(parts[3]))
+                            if parts[4] not in ("N/A", "[N/A]", ""):
+                                temps.append(float(parts[4]))
+                            if parts[5] not in ("N/A", "[N/A]", ""):
+                                sm_clks.append(float(parts[5]))
+                            if parts[6] not in ("N/A", "[N/A]", ""):
+                                mem_clks.append(float(parts[6]))
                     return (
                         tot_w if has_w else None,
                         float(np.mean(utils)) if utils else None,
                         mems if mems > 0 else None,
+                        float(np.mean(m_utils)) if m_utils else None,
+                        float(np.max(temps)) if temps else None,
+                        float(np.mean(sm_clks)) if sm_clks else None,
+                        float(np.mean(mem_clks)) if mem_clks else None,
                     )
             except Exception:
                 pass
 
         if torch.cuda.is_available():
             mem_mb = sum(torch.cuda.memory_allocated(i) for i in range(torch.cuda.device_count())) / (1024.0 ** 2)
-            return None, None, float(mem_mb)
-        return None, None, None
+            return None, None, float(mem_mb), None, None, None, None
+        return None, None, None, None, None, None, None
 
     def _record_once(self, last_rapl: list[tuple[float, float | None]]) -> None:
         now = time.perf_counter()
@@ -347,7 +375,21 @@ class ResourceAndPowerMonitor:
             pass
         tree_cpu = proc_cpu + child_cpu
         tree_rss_mb = rss_mb + child_rss_mb
-        gpu_w, gpu_util, gpu_mem_mb = self._poll_gpu()
+        per_core = psutil.cpu_percent(interval=None, percpu=True)
+        max_core_cpu = float(max(per_core)) if per_core else float(sys_cpu)
+        try:
+            n_threads = int(self._proc.num_threads())
+        except Exception:
+            n_threads = 1
+        uss_mb: float | None = None
+        try:
+            uss_val = getattr(self._proc.memory_full_info(), "uss", None)
+            if uss_val is not None:
+                uss_mb = float(uss_val) / (1024.0 ** 2)
+        except Exception:
+            uss_mb = None
+
+        gpu_w, gpu_util, gpu_mem_mb, gpu_mutil, gpu_temp, gpu_sm_clk, gpu_mem_clk = self._poll_gpu()
 
         rapl_j = _read_rapl_joules(self._rapl_files)
         cpu_pkg_w: float | None = None
@@ -374,17 +416,28 @@ class ResourceAndPowerMonitor:
         self.samples.append({
             "elapsed_sec": round(rel_t, 4),
             "sys_cpu_pct": round(float(sys_cpu), 2),
+            "max_core_cpu_pct": round(max_core_cpu, 2),
             "proc_cpu_pct": round(float(proc_cpu), 2),
+            "proc_threads": n_threads,
             "proc_rss_mb": round(float(rss_mb), 2),
+            "proc_uss_mb": round(float(uss_mb), 2) if uss_mb is not None else "",
             "tree_cpu_pct": round(float(tree_cpu), 2),
             "tree_rss_mb": round(float(tree_rss_mb), 2),
             "gpu_util_pct": round(float(gpu_util), 2) if gpu_util is not None else "",
+            "gpu_mem_util_pct": round(float(gpu_mutil), 2) if gpu_mutil is not None else "",
             "gpu_mem_mb": round(float(gpu_mem_mb), 2) if gpu_mem_mb is not None else "",
+            "gpu_temp_c": round(float(gpu_temp), 1) if gpu_temp is not None else "",
+            "gpu_sm_clock_mhz": round(float(gpu_sm_clk), 1) if gpu_sm_clk is not None else "",
+            "gpu_mem_clock_mhz": round(float(gpu_mem_clk), 1) if gpu_mem_clk is not None else "",
             "cpu_pkg_power_w": round(float(cpu_pkg_w), 3) if cpu_pkg_w is not None else "",
             "gpu_power_w": round(float(gpu_w), 3) if gpu_w is not None else "",
             "external_wall_power_w": round(float(ext_w), 3) if ext_w is not None else "",
             "total_measured_power_w": round(float(total_w), 3) if total_w is not None else "",
         })
+
+    def latest_sample(self) -> dict[str, Any] | None:
+        """Return most recent telemetry sample snapshot if available."""
+        return dict(self.samples[-1]) if self.samples else None
 
     def _loop(self) -> None:
         last_rapl: list[tuple[float, float | None]] = [(self._t0_wall, self._rapl_j0)]
@@ -447,6 +500,18 @@ class ResourceAndPowerMonitor:
             if torch.cuda.is_available()
             else 0.0
         )
+        torch_peak_reserved_mb = (
+            sum(torch.cuda.max_memory_reserved(i) for i in range(torch.cuda.device_count())) / (1024.0 ** 2)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        uss_vals = [float(s["proc_uss_mb"]) for s in self.samples if s.get("proc_uss_mb", "") != ""]
+        max_core_cpus = [float(s.get("max_core_cpu_pct", s["sys_cpu_pct"])) for s in self.samples]
+        thread_vals = [int(s.get("proc_threads", 1)) for s in self.samples]
+        gpu_mutils = [float(s["gpu_mem_util_pct"]) for s in self.samples if s.get("gpu_mem_util_pct", "") != ""]
+        gpu_temps = [float(s["gpu_temp_c"]) for s in self.samples if s.get("gpu_temp_c", "") != ""]
+        gpu_sm_clks = [float(s["gpu_sm_clock_mhz"]) for s in self.samples if s.get("gpu_sm_clock_mhz", "") != ""]
+        gpu_mem_clks = [float(s["gpu_mem_clock_mhz"]) for s in self.samples if s.get("gpu_mem_clock_mhz", "") != ""]
 
         backends: list[str] = []
         if self.external_active_watts is not None:
@@ -529,7 +594,17 @@ class ResourceAndPowerMonitor:
             "gpu_util_pct_peak": round(float(np.max(gpu_utils)), 2) if gpu_utils else None,
             "gpu_mem_mb_avg": round(float(np.mean(gpu_mems)), 2) if gpu_mems else None,
             "gpu_mem_mb_peak": round(float(np.max(gpu_mems)), 2) if gpu_mems else None,
+            "gpu_mem_util_pct_avg": round(float(np.mean(gpu_mutils)), 2) if gpu_mutils else None,
+            "gpu_mem_util_pct_peak": round(float(np.max(gpu_mutils)), 2) if gpu_mutils else None,
+            "gpu_temp_c_peak": round(float(np.max(gpu_temps)), 1) if gpu_temps else None,
+            "gpu_sm_clock_mhz_avg": round(float(np.mean(gpu_sm_clks)), 1) if gpu_sm_clks else None,
+            "gpu_mem_clock_mhz_avg": round(float(np.mean(gpu_mem_clks)), 1) if gpu_mem_clks else None,
+            "max_core_cpu_pct_peak": round(float(np.max(max_core_cpus)), 2) if max_core_cpus else 0.0,
+            "proc_threads_peak": int(max(thread_vals)) if thread_vals else 1,
+            "proc_uss_mb_avg": round(float(np.mean(uss_vals)), 2) if uss_vals else None,
+            "proc_uss_mb_peak": round(float(np.max(uss_vals)), 2) if uss_vals else None,
             "torch_cuda_peak_allocated_mb": round(float(torch_peak_vram_mb), 2),
+            "torch_cuda_peak_reserved_mb": round(float(torch_peak_reserved_mb), 2),
             "power_backends_used": backends,
             "power_scope": power_scope,
             "idle_power_watts": self.idle_power_watts,

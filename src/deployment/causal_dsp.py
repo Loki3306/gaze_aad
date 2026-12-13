@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import deque
 from math import gcd
+import time
 from typing import Any, Sequence
 
 import numpy as np
@@ -465,7 +466,13 @@ class StatefulCausalEEGPreprocessor:
         self.resampler.reset()
         self.normalizer.reset()
 
-    def process_chunk(self, raw_chunk_tc: np.ndarray, *, emit_64hz: bool = True) -> np.ndarray:
+    def process_chunk(
+        self,
+        raw_chunk_tc: np.ndarray,
+        *,
+        emit_64hz: bool = True,
+        timings_ms: dict[str, float] | None = None,
+    ) -> np.ndarray:
         """Filter raw 500 Hz EEG chunk `(N, C_in)` causally; return `(N_64, 6)` unreferenced 64 Hz EEG."""
         x = np.asarray(raw_chunk_tc, dtype=np.float64)
         if x.ndim != 2 or x.shape[1] != self.input_n_channels:
@@ -473,6 +480,7 @@ class StatefulCausalEEGPreprocessor:
         if x.shape[0] == 0:
             return np.zeros((0, self.n_channels), dtype=np.float32)
 
+        t_f0 = time.perf_counter()
         sub = x[:, self._channel_indices]
         if not self._notch_initialized:
             self._notch_zi = self._notch_zi_unit[:, :, np.newaxis] * sub[0][np.newaxis, np.newaxis, :]
@@ -482,13 +490,19 @@ class StatefulCausalEEGPreprocessor:
             self._bp_zi = self._bp_zi_unit[:, :, np.newaxis] * y_notch[0][np.newaxis, np.newaxis, :]
             self._bp_initialized = True
         y_bp, self._bp_zi = sosfilt(self._bp_sos, y_notch, axis=0, zi=self._bp_zi)
+        if emit_64hz:
+            self._bad_tracker.update(y_bp)
+        if timings_ms is not None:
+            timings_ms["eeg_filter_ms"] = timings_ms.get("eeg_filter_ms", 0.0) + (time.perf_counter() - t_f0) * 1000.0
+
+        t_r0 = time.perf_counter()
+        out_64 = self.resampler.process(y_bp)
+        if timings_ms is not None:
+            timings_ms["eeg_resample_ms"] = timings_ms.get("eeg_resample_ms", 0.0) + (time.perf_counter() - t_r0) * 1000.0
 
         if not emit_64hz:
-            _ = self.resampler.process(y_bp)
             return np.zeros((0, self.n_channels), dtype=np.float32)
-
-        self._bad_tracker.update(y_bp)
-        return self.resampler.process(y_bp)
+        return out_64
 
     def apply_causal_car(
         self,
@@ -669,6 +683,7 @@ class StatefulCausalGammatonePreprocessor:
         chunk_1d: np.ndarray,
         *,
         emit_64hz: bool = True,
+        timings_ms: dict[str, float] | None = None,
     ) -> np.ndarray:
         """Process an asynchronous 16 kHz chunk `(N,)` for a single candidate speaker `0..3`."""
         k = int(stream_idx)
@@ -679,6 +694,7 @@ class StatefulCausalGammatonePreprocessor:
         if n == 0:
             return np.zeros((0, self.n_groups), dtype=np.float32)
 
+        t_g0 = time.perf_counter()
         grp_means = np.empty((self.n_groups, n), dtype=np.float64)
         p = self.power
         for gi, idx in enumerate(self._groups):
@@ -697,11 +713,15 @@ class StatefulCausalGammatonePreprocessor:
         lp_out, self._lp_zi[:, k, :, :] = sosfilt(
             self._lp_sos, grp_means, axis=-1, zi=self._lp_zi[:, k, :, :]
         )
-        if not emit_64hz:
-            _ = self.resamplers[k].process(lp_out.T)
-            return np.zeros((0, self.n_groups), dtype=np.float32)
+        if timings_ms is not None:
+            timings_ms["audio_gammatone_ms"] = timings_ms.get("audio_gammatone_ms", 0.0) + (time.perf_counter() - t_g0) * 1000.0
 
+        t_r0 = time.perf_counter()
         out_64 = self.resamplers[k].process(lp_out.T)  # (N_64, 8)
+        if timings_ms is not None:
+            timings_ms["audio_resample_ms"] = timings_ms.get("audio_resample_ms", 0.0) + (time.perf_counter() - t_r0) * 1000.0
+        if not emit_64hz:
+            return np.zeros((0, self.n_groups), dtype=np.float32)
         return out_64
 
     def process_synchronized_chunk(
@@ -709,6 +729,7 @@ class StatefulCausalGammatonePreprocessor:
         chunks_kn: np.ndarray,
         *,
         emit_64hz: bool = True,
+        timings_ms: dict[str, float] | None = None,
     ) -> list[np.ndarray]:
         """Vectorized fast-path processing all 4 synchronized 16 kHz streams `(4, N)` simultaneously."""
         x4 = np.asarray(chunks_kn, dtype=np.float64)
@@ -718,6 +739,7 @@ class StatefulCausalGammatonePreprocessor:
         if n == 0:
             return [np.zeros((0, self.n_groups), dtype=np.float32) for _ in range(self.n_streams)]
 
+        t_g0 = time.perf_counter()
         if self.backend == "cuda" and self._sos_cuda is not None and self._zi_cuda is not None:
             xt = torch.from_numpy(x4.astype(np.float32)).to(self.device)
             y_kfn, self._zi_cuda = _stateful_biquad_cascade_cuda(xt, self._sos_cuda, self._zi_cuda)
@@ -747,10 +769,16 @@ class StatefulCausalGammatonePreprocessor:
         lp_32, lp_zi_out = sosfilt(self._lp_sos, grp_32, axis=-1, zi=lp_zi_flat)
         self._lp_zi = lp_zi_out.reshape(self._lp_sos.shape[0], self.n_streams, self.n_groups, 2)
         lp_4_8_n = lp_32.reshape(self.n_streams, self.n_groups, n)
+        if timings_ms is not None:
+            timings_ms["audio_gammatone_ms"] = timings_ms.get("audio_gammatone_ms", 0.0) + (time.perf_counter() - t_g0) * 1000.0
+
+        t_r0 = time.perf_counter()
         outs: list[np.ndarray] = []
         for k in range(self.n_streams):
             out_k = self.resamplers[k].process(lp_4_8_n[k].T)  # (N_64, 8)
             outs.append(out_k)
+        if timings_ms is not None:
+            timings_ms["audio_resample_ms"] = timings_ms.get("audio_resample_ms", 0.0) + (time.perf_counter() - t_r0) * 1000.0
         if not emit_64hz:
             return [np.zeros((0, self.n_groups), dtype=np.float32) for _ in range(self.n_streams)]
         return outs
