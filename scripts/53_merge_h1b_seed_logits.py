@@ -92,6 +92,32 @@ def merge_seed_dirs(seed_dirs: list[Path], out_dir: Path, prefix: str = "h1b_3se
                 # Sort by global window index to guarantee exact alignment across seeds
                 or_r = np.argsort(ref_gi)
                 or_s = np.argsort(cur_gi)
+
+                if split_name == "calibration" and not np.array_equal(ref_gi[or_r], cur_gi[or_s]):
+                    # Different seeds may carve different inner_vl/calibration splits from the 80 train items.
+                    # Keep the primary seed's exact calibration split/logits so zero outer_test leakage occurs.
+                    if si == 0:
+                        ref_perm = ref_data["spk_of_slot"][mr][or_r].astype(np.int64)
+                        ref_ts = ref_data["true_slot"][mr][or_r].astype(np.int64)
+                        y_ref = ref_perm[np.arange(len(ref_ts)), ref_ts]
+                        canon = _slots_to_canon(zs["logits"][ms][or_s].astype(np.float64), ref_perm)
+                        slot_on_ref = _canon_to_slots(canon, ref_perm)
+                        inv_r = np.empty_like(or_r); inv_r[or_r] = np.arange(len(or_r))
+                        merged_slot_logits[mr] = slot_on_ref[inv_r]
+                        cal_canon_sum = canon
+                        cal_y = y_ref
+                    else:
+                        if fnum == 0:
+                            logger.info("Note: %s uses a different inner calibration split; keeping primary seed cal logits & averaging all %d seeds on outer_test.", sdir.name, n_seeds)
+                        # On fold fnum, overwrite primary seed cal only once (si == 0 sets it cleanly above)
+                        if si == 1:
+                            merged_slot_logits[mr] = ref_data["logits"][mr].astype(np.float64)
+                            ref_perm = ref_data["spk_of_slot"][mr][or_r].astype(np.int64)
+                            ref_ts = ref_data["true_slot"][mr][or_r].astype(np.int64)
+                            cal_y = ref_perm[np.arange(len(ref_ts)), ref_ts]
+                            cal_canon_sum = _slots_to_canon(ref_data["logits"][mr][or_r].astype(np.float64), ref_perm)
+                    continue
+
                 assert np.array_equal(ref_gi[or_r], cur_gi[or_s]), f"Fold {fnum} {split_name} window_index mismatch in {sdir}"
 
                 ref_perm = ref_data["spk_of_slot"][mr][or_r].astype(np.int64)
