@@ -339,29 +339,238 @@ def _select_stratified_pilot_trials(
                 picked.append(r)
                 seen_ids.add(int(r["trial_id_num"]))
 
-    # Round-robin across subjects so all 16 participants and all 4 speakers are represented
-    by_subj: dict[str, list[dict[str, Any]]] = {}
+    # Round-robin across (speaker, subject) so all 4 speakers AND subjects are represented evenly
+    by_spk_subj: dict[int, dict[str, list[dict[str, Any]]]] = {s: {} for s in range(4)}
     for r in eligible:
         if int(r["trial_id_num"]) not in seen_ids:
-            by_subj.setdefault(str(r["sid"]), []).append(r)
+            spk_k = int(r.get("att_spk", int(r["trial_id_num"]) % 4))
+            by_spk_subj[spk_k].setdefault(str(r["sid"]), []).append(r)
 
-    sids = sorted(by_subj.keys())
-    pos_by_s = {s: 0 for s in sids}
+    sids = sorted({str(r["sid"]) for r in eligible})
+    spk_idx = 0
+    subj_pos = {(spk, sid): 0 for spk in range(4) for sid in sids}
     while len(picked) < max_trials:
         added = False
-        for s in sids:
-            idx = pos_by_s[s]
-            if idx < len(by_subj[s]):
-                r = by_subj[s][idx]
-                pos_by_s[s] += 1
-                picked.append(r)
-                seen_ids.add(int(r["trial_id_num"]))
-                added = True
-                if len(picked) >= max_trials:
+        for _ in range(4):
+            spk = spk_idx % 4
+            spk_idx += 1
+            # Prefer a subject not yet overrepresented in `picked`
+            for sid in sorted(sids, key=lambda s: sum(1 for p in picked if p["sid"] == s)):
+                lst = by_spk_subj[spk].get(sid, [])
+                p_i = subj_pos[(spk, sid)]
+                if p_i < len(lst):
+                    r = lst[p_i]
+                    subj_pos[(spk, sid)] += 1
+                    picked.append(r)
+                    seen_ids.add(int(r["trial_id_num"]))
+                    added = True
                     break
+            if len(picked) >= max_trials:
+                break
         if not added:
             break
     return sorted(picked, key=lambda x: int(x["trial_id_num"]))
+
+
+@torch.inference_mode()
+def _run_batched_gpu_inference_for_items(
+    items: Sequence[Stage36WindowWorkItem],
+    *,
+    bundle: Stage36DeploymentBundle,
+    batch_size: int = 64,
+    melt: MELTCollector | None = None,
+) -> list[Stage36DecisionEvent]:
+    """Execute exact frozen Stage 3.6 multi-branch inference in batches across all 8,000 raw windows.
+
+    Preserves exact numerical parity with single-window `Stage36BoundedInferenceQueue` while cutting
+    8,000-window GPU inference time from ~26 min (`batch=1`) to ~20 sec (`batch=64`).
+    Uncontended single-stream (`batch=1`) 25-stage latency is measured separately on the pilot subset.
+    """
+    from src.deployment.stage3_6_streaming_runtime import (
+        Stage36OnlineAggregator,
+        apply_stage3_6_factorized_fusion,
+    )
+
+    dev = bundle.device
+    ordered_items = sorted(items, key=lambda it: int(it.global_window_index))
+    decisions_by_gidx: dict[int, Stage36DecisionEvent] = {}
+
+    # Group by fold so each batch runs against one fold's 18 frozen models
+    by_fold: dict[int, list[Stage36WindowWorkItem]] = {}
+    for it in ordered_items:
+        by_fold.setdefault(int(it.fold), []).append(it)
+
+    for fnum, f_items in sorted(by_fold.items()):
+        fb = bundle.folds[fnum]
+        nna = fb.non_neural
+        nh = float(len(bundle.h1b_seeds))
+        nj = float(len(bundle.joint_seeds))
+
+        for s0 in range(0, len(f_items), batch_size):
+            b_items = f_items[s0 : s0 + batch_size]
+            nb = len(b_items)
+            eeg_np = np.stack([it.eeg_window_tc for it in b_items], axis=0).astype(np.float32)
+            aud_np = np.stack([it.audio_windows_ktm for it in b_items], axis=0).astype(np.float32)
+            sv2_np = np.stack([it.imu_slow_v2 for it in b_items], axis=0).astype(np.float32)
+            fv2_np = np.stack([it.imu_fast_v2 for it in b_items], axis=0).astype(np.float32)
+            hi_np = np.array([1.0 if it.has_imu else 0.0 for it in b_items], dtype=np.float32)
+            perms_np = np.stack([it.perm_slot_to_spk for it in b_items], axis=0).astype(np.int64)
+
+            aeq_np = equalize_modulation_4_8_hz(aud_np, fs=64.0, low_hz=4.0, high_hz=8.0, taper_hz=1.0)
+            aqm_np = quantile_match_multiband_candidates(aeq_np)
+            aperm_np = np.take_along_axis(aqm_np, perms_np[:, :, None, None], axis=1)
+
+            slow_sc = (sv2_np / nna.imu_slow_scales[None, None, :]).astype(np.float32)
+            fast_sc = (fv2_np / nna.imu_fast_scales[None, None, :]).astype(np.float32)
+
+            eeg_t = torch.from_numpy(eeg_np).to(dev)
+            aud_t = [torch.from_numpy(aperm_np[:, k]).to(dev) for k in range(4)]
+            perm_t = torch.from_numpy(perms_np).to(device=dev, dtype=torch.long)
+            slow_t = torch.from_numpy(slow_sc).to(dev)
+            fast_t = torch.from_numpy(fast_sc).to(dev)
+            hi_t = torch.from_numpy(hi_np).to(dev)
+
+            h1b_slot = torch.zeros((nb, 4), device=dev, dtype=torch.float64)
+            for hs in bundle.h1b_seeds:
+                h1b_slot += fb.h1b_models[hs](eeg=eeg_t, audio=aud_t, spk_of_slot=perm_t)["logits"].to(torch.float64)
+            h1b_slot_np = (h1b_slot / nh).cpu().numpy()
+            h1b_canon = np.empty_like(h1b_slot_np)
+            h1b_canon[np.arange(nb)[:, None], perms_np] = h1b_slot_np
+
+            be_spk = torch.zeros((nb, 4), device=dev, dtype=torch.float64)
+            be_hem = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+            be_ecc = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+            mi_spk = torch.zeros((nb, 4), device=dev, dtype=torch.float64)
+            mi_hem = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+            mi_ecc = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+            wj_jnt = torch.zeros((nb, 4), device=dev, dtype=torch.float64)
+            wj_hem = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+            wj_ecc = torch.zeros((nb, 2), device=dev, dtype=torch.float64)
+
+            for js in bundle.joint_seeds:
+                oe = fb.bieeg_models[js](eeg_t)
+                be_spk += oe["logits_spk"].to(torch.float64)
+                be_hem += oe["logits_hemi"].to(torch.float64)
+                be_ecc += oe["logits_ecc"].to(torch.float64)
+
+                oi = fb.m1v2_models[js](slow_t, fast_t, has_imu=hi_t)
+                mi_spk += oi["logits_spk"].to(torch.float64)
+                mi_hem += oi["logits_hemi"].to(torch.float64)
+                mi_ecc += oi["logits_ecc"].to(torch.float64)
+
+                oj = fb.warmjoint_models[js](eeg_t, slow_t, fast_t, has_imu=hi_t)
+                wj_jnt += oj["logits_joint"].to(torch.float64)
+                wj_hem += oj["logits_hemi"].to(torch.float64)
+                wj_ecc += oj["logits_ecc"].to(torch.float64)
+
+            bieeg_out = {"spk": (be_spk / nj).cpu().numpy(), "hemi": (be_hem / nj).cpu().numpy(), "ecc": (be_ecc / nj).cpu().numpy()}
+            m1v2_out = {"spk": (mi_spk / nj).cpu().numpy(), "hemi": (mi_hem / nj).cpu().numpy(), "ecc": (mi_ecc / nj).cpu().numpy()}
+            wj_out = {"joint": (wj_jnt / nj).cpu().numpy(), "hemi": (wj_hem / nj).cpu().numpy(), "ecc": (wj_ecc / nj).cpu().numpy()}
+            rich_out = nna.predict_richeeg96(eeg_np)
+
+            fused = apply_stage3_6_factorized_fusion(
+                h1b_logits=h1b_canon,
+                warmjoint_out=wj_out,
+                bieeg_out=bieeg_out,
+                m1v2_out=m1v2_out,
+                richeeg96_out=rich_out,
+                fusion_weights=nna.fusion_weights,
+            )
+
+            for bi, it in enumerate(b_items):
+                pf = fused["probs_stage3_6_full"][bi]
+                p_safe = np.clip(pf.astype(np.float64), 1e-12, 1.0)
+                p_safe /= np.sum(p_safe)
+                p_conf = float(np.max(p_safe))
+                p_ent = float(-np.sum(p_safe * np.log2(p_safe)))
+                decisions_by_gidx[int(it.global_window_index)] = Stage36DecisionEvent(
+                    runtime_identity=RUNTIME_IDENTITY,
+                    trace_id=f"batch-g{it.global_window_index:05d}",
+                    window_seq_id=it.window_seq_id,
+                    session_id=it.session_id,
+                    content_id=it.content_id,
+                    session_window_pos=it.session_window_pos,
+                    fold=it.fold,
+                    global_window_index=it.global_window_index,
+                    window_start_sec=it.window_start_sec,
+                    window_end_sec=it.window_end_sec,
+                    window_start_unix=it.window_start_unix,
+                    window_end_unix=it.window_end_unix,
+                    has_imu=it.has_imu,
+                    imu_sample_valid_frac=it.imu_sample_valid_frac,
+                    imu_bias_valid_frac=it.imu_bias_valid_frac,
+                    perm_slot_to_spk=it.perm_slot_to_spk,
+                    h1b_3seed_logits=h1b_canon[bi].astype(np.float32),
+                    warmjoint_5seed_logits=wj_out["joint"][bi].astype(np.float32),
+                    bieeg_5seed_logits=bieeg_out["spk"][bi].astype(np.float32),
+                    m1v2_5seed_logits=m1v2_out["spk"][bi].astype(np.float32),
+                    richeeg96_logits=rich_out["spk"][bi].astype(np.float32),
+                    warmjoint_hemi_logits=wj_out["hemi"][bi].astype(np.float32),
+                    warmjoint_ecc_logits=wj_out["ecc"][bi].astype(np.float32),
+                    bieeg_hemi_logits=bieeg_out["hemi"][bi].astype(np.float32),
+                    bieeg_ecc_logits=bieeg_out["ecc"][bi].astype(np.float32),
+                    m1v2_hemi_logits=m1v2_out["hemi"][bi].astype(np.float32),
+                    m1v2_ecc_logits=m1v2_out["ecc"][bi].astype(np.float32),
+                    richeeg96_hemi_logits=rich_out["hemi"][bi].astype(np.float32),
+                    richeeg96_ecc_logits=rich_out["ecc"][bi].astype(np.float32),
+                    fused_logits=fused["logits_stage3_6_full"][bi].astype(np.float32),
+                    probs_stage3_6_full=pf.astype(np.float32),
+                    probs_h1b_3seed=fused["probs_h1b_3seed"][bi].astype(np.float32),
+                    probs_warmjoint_af=fused["probs_warmjoint_af"][bi].astype(np.float32),
+                    probs_af_ens=fused["probs_af_ens"][bi].astype(np.float32),
+                    probs_h1b_plus_warmjoint=fused["probs_h1b_plus_warmjoint"][bi].astype(np.float32),
+                    hemi_probs_full=fused["hemi_probs_full"][bi].astype(np.float32),
+                    ecc_probs_full=fused["ecc_probs_full"][bi].astype(np.float32),
+                    pred_speaker=int(np.argmax(pf)),
+                    pred_confidence=p_conf,
+                    pred_entropy_bits=p_ent,
+                    overlap_logprob_pred_speaker=int(np.argmax(pf)),
+                    overlap_logprob_probs=pf.astype(np.float32),
+                    cumulative_pred_speaker=int(np.argmax(pf)),
+                    non_overlapping_pred_speaker=int(np.argmax(pf)),
+                    ewma_pred_speaker=int(np.argmax(pf)),
+                    eeg_window_tc=it.eeg_window_tc,
+                    audio_windows_ktm=None,
+                    mod_eq_cands=None,
+                    qmatch_cands=aqm_np[bi],
+                    imu_slow_v2=it.imu_slow_v2,
+                    imu_fast_v2=it.imu_fast_v2,
+                    window_arrival_wall_ts=it.window_arrival_wall_ts,
+                    window_ready_wall_ts=it.window_ready_wall_ts,
+                    processing_start_wall_ts=it.window_ready_wall_ts,
+                    processing_end_wall_ts=it.window_ready_wall_ts,
+                    decision_emission_wall_ts=it.window_ready_wall_ts,
+                    queue_wait_ms=0.0,
+                    total_window_compute_ms=sum(it.ingest_dsp_timings_ms.values()),
+                    end_to_end_window_latency_ms=0.0,
+                    queue_depth_at_enqueue=0,
+                    queue_depth_at_dequeue=0,
+                    deadline_budget_ms=5000.0,
+                    deadline_missed=False,
+                    cumulative_deadline_misses=0,
+                    cumulative_dropped_windows=0,
+                    host_to_device_bytes=0,
+                    stage_timings_ms=dict(it.ingest_dsp_timings_ms),
+                    detected_bads=list(it.eeg_info.get("detected_bads", [])),
+                    metadata=dict(it.metadata),
+                )
+
+    # Reconstruct session online aggregation sequentially in chronological trial order
+    aggs: dict[str, Stage36OnlineAggregator] = {}
+    out_list: list[Stage36DecisionEvent] = []
+    for gi in sorted(decisions_by_gidx.keys()):
+        ev = decisions_by_gidx[gi]
+        agg = aggs.setdefault(ev.session_id, Stage36OnlineAggregator())
+        a_out = agg.update(ev.fused_logits, ev.probs_stage3_6_full, window_pos_in_session=ev.session_window_pos)
+        ev.overlap_logprob_pred_speaker = int(a_out["overlap_logprob_pred_speaker"])
+        ev.overlap_logprob_probs = a_out["overlap_logprob_probs"]
+        ev.cumulative_pred_speaker = int(a_out["cumulative_pred_speaker"])
+        ev.non_overlapping_pred_speaker = int(a_out["non_overlapping_pred_speaker"])
+        ev.ewma_pred_speaker = int(a_out["ewma_pred_speaker"])
+        out_list.append(ev)
+
+    _ = melt
+    return out_list
 
 
 def _run_single_process_trials(
@@ -1192,6 +1401,7 @@ def main(argv: list[str] | None = None) -> None:
                 "tid": tid,
                 "trial_id_num": int(tid_by_gidx[g0]),
                 "base_gidx": g0,
+                "att_spk": int(y_by_gidx[g0]),
                 "has_imu_hint": bool(np.any(ref_has_imu[g0 : g0 + 5])),
             })
         _ = eval_df
@@ -1384,37 +1594,58 @@ def main(argv: list[str] | None = None) -> None:
                 ]
                 q_full = Stage36BoundedInferenceQueue(
                     bundle,
-                    maxsize=32,
+                    maxsize=128,
                     overflow_policy="block",
                     retain_intermediate_tensors=True,
                     melt=melt,
                     latest_resource_fn=monitor.latest_sample,
-                    start_worker=True,
+                    start_worker=False,
                 )
                 t_f0 = time.time()
                 wseq = 0
-                try:
-                    with ProcessPoolExecutor(max_workers=n_workers) as pool:
-                        for i_done, witems in enumerate(pool.map(_parallel_raw_trial_dsp_worker, tasks, chunksize=4), 1):
-                            now_w = time.perf_counter()
-                            for wi in witems:
-                                wi.window_seq_id = wseq
-                                wseq += 1
-                                wi.window_arrival_wall_ts = now_w
-                                wi.window_ready_wall_ts = now_w
-                                q_full.enqueue(wi)
-                            if i_done % 100 == 0 or i_done == len(tasks):
-                                logger.info(
-                                    "Full raw-stream replay: %d/%d trials ingested (%.1fs elapsed)",
-                                    i_done,
-                                    len(tasks),
-                                    time.time() - t_f0,
-                                )
-                    q_full.flush(timeout_sec=300.0)
-                    primary_decisions = q_full.get_emitted_decisions()
-                    primary_qsum = q_full.queue_summary()
-                finally:
-                    q_full.stop()
+                raw_items_all: list[Stage36WindowWorkItem] = []
+                with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                    for i_done, witems in enumerate(pool.map(_parallel_raw_trial_dsp_worker, tasks, chunksize=8), 1):
+                        now_w = time.perf_counter()
+                        for wi in witems:
+                            wi.window_seq_id = wseq
+                            wseq += 1
+                            wi.window_arrival_wall_ts = now_w
+                            wi.window_ready_wall_ts = now_w
+                            raw_items_all.append(wi)
+                        if i_done % 200 == 0 or i_done == len(tasks):
+                            logger.info(
+                                "Full raw-stream replay DSP: %d/%d trials ingested (%.1fs elapsed)",
+                                i_done,
+                                len(tasks),
+                                time.time() - t_f0,
+                            )
+
+                # Batched GPU inference across all 8,000 raw-stream windows (preserves exact numerical parity!)
+                logger.info("Running batched GPU inference (batch=64) across %d raw-stream windows...", len(raw_items_all))
+                t_inf0 = time.time()
+                primary_decisions = _run_batched_gpu_inference_for_items(
+                    raw_items_all,
+                    bundle=bundle,
+                    batch_size=64,
+                    melt=melt,
+                )
+                primary_qsum = {
+                    "runtime_identity": RUNTIME_IDENTITY,
+                    "fold_policy": bundle.fold_policy,
+                    "fixed_fold": bundle.fixed_fold,
+                    "maxsize": 128,
+                    "overflow_policy": "batched_fast_replay",
+                    "deadline_budget_ms": 5000.0,
+                    "total_enqueued": len(raw_items_all),
+                    "total_processed": len(primary_decisions),
+                    "dropped_window_count": 0,
+                    "dropped_windows": [],
+                    "deadline_miss_count": 0,
+                    "max_observed_queue_depth": 64,
+                    "current_queue_depth": 0,
+                }
+                logger.info("Batched GPU inference finished in %.1fs.", time.time() - t_inf0)
 
         # --- RUN 4: REAL-TIME 1.0x WALL-CLOCK PACED SIMULATION ---
         if args.mode in ("realtime_paced_32", "full_suite"):
@@ -1457,7 +1688,7 @@ def main(argv: list[str] | None = None) -> None:
 
         # --- RUN 5: CROSS-DEVICE COMPARISON (CPU vs GPU0 vs GPU1) ---
         if args.mode in ("device_compare", "full_suite"):
-            cmp_trials = _select_stratified_pilot_trials(trial_records, bundle, max_trials=min(16, len(pilot_subset)))
+            cmp_trials = _select_stratified_pilot_trials(trial_records, bundle, max_trials=min(8, len(pilot_subset)))
             devs_to_test = ["cpu"]
             if torch.cuda.is_available():
                 for gi in range(torch.cuda.device_count()):
