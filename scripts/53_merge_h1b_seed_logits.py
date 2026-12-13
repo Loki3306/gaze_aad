@@ -52,7 +52,12 @@ def _fit_temp(lg: np.ndarray, y: np.ndarray) -> float:
     return float(np.exp(np.clip(res.x[0], -5.0, 5.0)))
 
 
-def merge_seed_dirs(seed_dirs: list[Path], out_dir: Path, prefix: str = "h1b_3seed") -> dict[str, float]:
+def merge_seed_dirs(
+    seed_dirs: list[Path],
+    out_dir: Path,
+    prefix: str = "h1b_3seed",
+    allow_mismatched_cal: bool = False,
+) -> dict[str, float]:
     if len(seed_dirs) < 2:
         raise ValueError("Provide at least 2 seed directories to merge.")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -94,8 +99,13 @@ def merge_seed_dirs(seed_dirs: list[Path], out_dir: Path, prefix: str = "h1b_3se
                 or_s = np.argsort(cur_gi)
 
                 if split_name == "calibration" and not np.array_equal(ref_gi[or_r], cur_gi[or_s]):
-                    # Different seeds may carve different inner_vl/calibration splits from the 80 train items.
-                    # Keep the primary seed's exact calibration split/logits so zero outer_test leakage occurs.
+                    if not allow_mismatched_cal:
+                        raise ValueError(
+                            f"Fold {fnum} calibration window_index mismatch between {seed_dirs[0]} and {sdir}. "
+                            "Strict confirmatory protocol requires identical untouched calibration contents across all seeds "
+                            "(use scripts/54_stage3_6_confirmatory_audit_and_run.py, or pass --allow-mismatched-cal for exploratory runs only)."
+                        )
+                    # Exploratory fallback: keep primary seed's calibration split/logits so zero outer_test leakage occurs.
                     if si == 0:
                         ref_perm = ref_data["spk_of_slot"][mr][or_r].astype(np.int64)
                         ref_ts = ref_data["true_slot"][mr][or_r].astype(np.int64)
@@ -182,8 +192,14 @@ def main() -> None:
     p.add_argument("--seed-dirs", nargs="+", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--prefix", default="h1b_3seed")
+    p.add_argument("--allow-mismatched-cal", action="store_true", help="Exploratory fallback when seeds used different inner_val splits")
     args = p.parse_args()
-    merge_seed_dirs([Path(d) for d in args.seed_dirs], Path(args.out_dir), prefix=args.prefix)
+    merge_seed_dirs(
+        [Path(d) for d in args.seed_dirs],
+        Path(args.out_dir),
+        prefix=args.prefix,
+        allow_mismatched_cal=bool(args.allow_mismatched_cal),
+    )
 
 
 if __name__ == "__main__":

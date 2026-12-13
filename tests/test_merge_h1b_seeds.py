@@ -47,3 +47,35 @@ def test_merge_seed_dirs_handles_permuted_slots(tmp_path: Path):
     # Average of 2.0 and 4.0 on true speaker slot must equal exact 3.0
     true_vals = z["logits"][np.arange(len(z["true_slot"])), z["true_slot"]]
     assert np.allclose(true_vals, 3.0, atol=1e-5)
+
+
+def test_merge_seed_dirs_rejects_mismatched_calibration_by_default(tmp_path: Path):
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("script53_mis", REPO_ROOT / "scripts" / "53_merge_h1b_seed_logits.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    d1, d2, dout = tmp_path / "s1", tmp_path / "s2", tmp_path / "out"
+    d1.mkdir()
+    d2.mkdir()
+    for f in range(5):
+        n_cal, n_te = 20, 25
+        n = n_cal + n_te
+        gi1 = np.arange(n, dtype=np.int64) + f * 200
+        gi2 = gi1.copy()
+        gi2[:n_cal] += 50  # Different inner calibration window indices
+        sp = np.array(["calibration"] * n_cal + ["outer_test"] * n_te)
+        p = np.tile(np.array([0, 1, 2, 3], dtype=np.int64), (n, 1))
+        ts = np.arange(n, dtype=np.int64) % 4
+        lg = np.zeros((n, 4), dtype=np.float32)
+        lg[np.arange(n), ts] = 2.0
+        np.savez(d1 / f"h1b_fold_{f:02d}_logits.npz", logits=lg, true_slot=ts, spk_of_slot=p, window_index=gi1, split=sp)
+        np.savez(d2 / f"h1b_fold_{f:02d}_logits.npz", logits=lg, true_slot=ts, spk_of_slot=p, window_index=gi2, split=sp)
+
+    with pytest.raises(ValueError, match="calibration window_index mismatch"):
+        mod.merge_seed_dirs([d1, d2], dout, prefix="h1b_ens", allow_mismatched_cal=False)
+
+    res_exp = mod.merge_seed_dirs([d1, d2], dout, prefix="h1b_ens", allow_mismatched_cal=True)
+    assert res_exp["ens_10s"] == 1.0
