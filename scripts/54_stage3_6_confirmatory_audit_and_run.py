@@ -1617,7 +1617,7 @@ def _load_causal_b2_and_imu(cache_dir: Path, imu_seq_npz: Path, imu_stage1_npz: 
         bad_ch_policy="keep",
         cache_dir=cache_dir,
         rebuild_cache=False,
-        num_workers=1,
+        num_workers=max(1, min(8, os.cpu_count() or 4)),
     )
     win_content = content_per_window(data).astype(str)
     win_subjects = subject_per_window(data).astype(np.int64)
