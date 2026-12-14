@@ -27,11 +27,18 @@ Before implementing any Stage 3.8 model, we audited `references/aad_research/off
 | LOSO (16-fold) | `eeg_gaze` | `0.5214 ± 0.1016` | `0.2699` | `+0.2515` | `0.2887` | `0.0476` |
 | LOSO (16-fold) | `eeg_gaze_imu` | `0.5478 ± 0.1184` | `0.2793` | `+0.2685` | `0.3007` | `0.0476` |
 
-### 1.2 Why Official MAESTRO Results Are Not Directly Comparable to Stage 3.6
-1. **Non-causal gaze preprocessing**: Official `dataloader.py` slices `[t_start - 0.1, t_end + 0.1]`, performs linear interpolation across NaNs, applies zero-phase `sosfiltfilt` (10 Hz), and applies full-trial z-scoring.
-2. **Pupil merging**: Official code computes `R_pupil.fillna(L_pupil)`, discarding left/right pupil asymmetry.
-3. **Architecture**: Official `SpatialHead` treats gaze purely as a static/spatial 4-class speaker classifier without audio input, explicitly assuming gaze has no temporal relationship to speech envelopes (`model_classification.py` lines 48–53).
-4. **Split protocol**: Stage 3.6 uses a locked 5-fold content-disjoint 52/12/16/20 split (Train/Inner-Val/Calibration/Outer-Test) with 6-channel temporal EEG + causal IMU, achieving **49.60%** (8,000 windows) / **49.57%** (7,990 valid-IMU windows) and **57.19%** 30s trial accuracy.
+### 1.2 Methodological Comparison vs. Official MAESTRO & Non-Novelty Guardrails
+
+> **Statistical note on Section 1.1:** All official MAESTRO standard deviations above are population standard deviations (`ddof=0`) computed across the `5` within-subject folds or `16` LOSO folds in the `mean` summary of `results_*_{within,loso}.json`. In the 20-permutation null test, `perm_p = 0.0476` (`1 / 21`) is the minimum achievable p-value floor.  
+> **Non-novelty disclaimer:** All numbers in Section 1.1 and the `SpatialHead` / `CouplingHead` architectures belong solely to the official MAESTRO prior-art benchmark and are cited strictly as reference context without any novelty claim.
+
+| Dimension | Official MAESTRO (`res_*_w10_h5_qmatch`) | Stage 3.6 / 3.8 Confirmatory Protocol |
+|---|---|---|
+| **Splits** | `within` uses 5-fold content split carved into `inner_tr` / `inner_vl` (`inner_val_frac=0.2`, ~64/16/20, no separate calibration split); `loso` layers a 20% global content holdout atop 16 held-out subjects. | Locked 5-fold content-disjoint `52 / 12 / 16 / 20` (`Train / Inner-Val / Calibration / Outer-Test`) across all 8,000 windows; `calibration_gidx` is untouched by all base model weights and early stopping. |
+| **Gaze Preprocessing** | Non-causal `dataloader.py`: slices `[t_start - 0.1, t_end + 0.1]`, linearly interpolates across NaNs, applies zero-phase `sosfiltfilt` (10 Hz), and applies full-trial z-scoring. | Strictly separates `preprocess_gaze_offline_compat` (parity baseline only) from strictly causal `preprocess_gaze_causal` (past-only ZOH, gap-aware causal IIR `sosfilt`, no future interpolation or trial-level z-score). |
+| **Pupil Handling** | Merges `R_pupil.fillna(L_pupil)` into 1 combined channel (`N_GAZE_CH=6`). | Preserves `L_pupil` and `R_pupil` strictly separate (`12` causal channels including explicit validity masks and `gap_sec`). |
+| **Missing Trials** | Skips entire missing trials (`return None`), evaluating fewer windows (e.g., `zeros_accuracy = 0.2497` vs `0.25` exact due to missing `S02` trials). | Retains all `8,000` aligned global indices, flags missing windows with `has_gaze=False`, evaluates both `valid` (`7,990`) and `all` (`8,000` with `M0` / uniform fallback), and never silently drops rows. |
+| **Architecture & Fusion** | `SpatialHead` (centred `DilatedEncoder` + `[mean_t, std_t]` pooling -> 4 loudspeaker logits with zero audio input); `late_fusion.py` learns softmax weights on `inner_tr`/`inner_vl`. | Adds causal tabular feature ablations (`G1..G6`), causal `1D-TCN`, Phase E spatial shortcut controls, Phase D multi-speaker Ridge TRF, and fold-specific `calibration_gidx` fusion against frozen Stage 3.6 `M0` (**49.60%** all / **49.57%** 7,990 valid IMU / **57.19%** 30s in `STAGE_3_6_CONFIRMATORY_REPORT.md`, using 6-ch causal EEG + causal IMU + 8-band Gammatone envelopes). |
 
 ---
 
@@ -40,20 +47,20 @@ Before implementing any Stage 3.8 model, we audited `references/aad_research/off
 Verified against `aspire-osu/maestro-eeg-dataset` at pinned revision `534710be3a1132a83774bb6a80b7bf3f69a6d511`:
 - **EEG & Timing**: 1,680 files (16 subjects × 105 trials: 1,600 `eval` + 80 `training`).
 - **Gaze & IMU**: 1,678 files each. The exact 2 missing files are `subject=S02/trial=eval_077.parquet` and `subject=S02/trial=eval_078.parquet` (matching the 10 missing windows at indices `880..889` in `stage3_6_oof_predictions.npz`, leaving **7,990 / 8,000** valid windows).
-- **Synchronization**: Reuses `src/synchronization/timing_parser.py` (`parse_timing_json`, `TrialTimingInfo.gaze_trim_sec = (anchor_unix - tobii_recording_start_unix) + gaze_t_first`).
+- **Synchronization**: Reuses `src/synchronization/timing_parser.py` (`parse_timing_json`, `TrialTimingInfo.gaze_trim_sec = (anchor_unix - tobii_recording_start_unix) + gaze_t_first`); `load_gaze_trial` canonicalizes non-finite/non-monotonic/duplicate Tobii timestamps defensively.
 
 ---
 
-## 3. Implemented Stage 3.8 Pipelines & Modules
+## 3. Implemented Stage 3.8 Pipelines & Causal Audit Safeguards
 
-- **Phase A (`scripts/57_stage3_8_gaze_data_audit.py`)**: Audits schema, coverage, timestamp monotonicity, `gaze_trim_sec` formula consistency, NaN rates, and L/R pupil correlation.
+- **Phase A (`scripts/57_stage3_8_gaze_data_audit.py`)**: Audits schema, coverage, timestamp monotonicity, `t_raw_first` vs `gaze_t_first` alignment, NaN rates, and L/R pupil correlation with multi-threaded HF prefetch (`--num-workers`).
 - **Phase B (`src/data/gaze_loader.py`, `src/preprocessing/gaze_preprocessing.py`, `src/preprocessing/gaze_features.py`)**:
   - `preprocess_gaze_offline_compat`: Exact non-causal official MAESTRO reproduction.
-  - `preprocess_gaze_causal`: Strictly causal past-only ZOH with `max_hold_sec`, steady-state `sosfilt` (10 Hz), explicit `*_valid` and `gap_sec` provenance, and separate `L_pupil` / `R_pupil`.
-  - Feature groups `G1_spatial`, `G2_dynamics`, `G3_fixation` (causal I-VT), `G4_saccade`, `G5_pupillometry` (L/R separate + blink heuristics), `G6_quality`.
-- **Phase C & E (`scripts/58_stage3_8_ocular_baselines.py`)**: Baselines `O0`–`O9` on locked 52/12/16/20 split, plus spatial shortcut controls (trial-demeaned gaze, `G6` quality-only confound, no-spatial `G2–G5`, window-shuffle control), 5s/10s/15s/30s sweep, and optional 16-fold LOSO.
-- **Phase D (`scripts/59_stage3_8_ocular_speech_tracking.py`)**: Multi-speaker Ridge TRF (4 candidate streams: broadband envelope + acoustic onset) predicting 7 separate ocular signals over a nuisance-only baseline, comparing strictly causal (`[0, +0.75] s`) vs symmetric (`[-0.5, +0.75] s`) lags, with 1,000-permutation significance and negative controls.
-- **Phase F (`scripts/60_stage3_8_ocular_fusion.py`)**: Evaluates `M0` (Frozen Stage 3.6 EEG+IMU), `M1` (Ocular), `M2` (EEG+Ocular), `M3` (IMU+Ocular), and `M4` (EEG+IMU+Ocular) with fold-specific calibration-only fusion weights, cluster-bootstrap 95% CIs, McNemar p-values, and disagreement analysis.
+  - `preprocess_gaze_causal`: Strictly causal past-only ZOH (`max_hold_sec=0.5`) with **gap-aware segment-wise IIR re-initialization** (`sosfilt` with `sosfilt_zi` per contiguous valid segment so post-dropout `0.0` steps never bleed into valid samples), `gap_sec = clip(max(gx_gap, gy_gap), 0, 5.0)` independent of pupil-only NaNs, and separate `L_pupil` / `R_pupil`.
+  - Feature groups `G1_spatial`, `G2_dynamics`, `G3_fixation` (causal I-VT requiring `gap <= 0.06` so held dropouts are never counted as fixations), `G4_saccade`, `G5_pupillometry` (L/R separate + blink-hold detection via `any_invalid | (gap > 0.06)`), and `G6_quality`.
+- **Phase C & E (`scripts/58_stage3_8_ocular_baselines.py`)**: Evaluates `O0`–`O9` on the locked `52/12/16/20` split with train-fold `SimpleImputer(strategy="median")` for missing-eye/3D features, valid-sample-masked `CausalGazeTCN` normalization, **per-window causal spatial demeaning** (recentered to `0.5`/`0.0`, zero future lookahead), `G6` quality-only & window-shuffle controls, 5s/10s/15s/30s sweep, optional 16-fold LOSO, fold-specific `cal_logits_*_f{k}` calibration exports, and `stage3_8_gaze_v2` cache provenance.
+- **Phase D (`scripts/59_stage3_8_ocular_speech_tracking.py`)**: Multi-speaker Ridge TRF (4 candidate streams: broadband envelope + acoustic onset) predicting 7 separate ocular signals over a nuisance-only baseline, applying **sample-level post-lag valid masking** (and valid-eye-only `pupil_deriv`), strictly causal (`[0, +0.75] s`) vs symmetric (`[-0.5, +0.75] s`) vs `noncausal_only` (`[-0.5, -0.0625] s`) lags, **trial-level** speaker permutations (`n_perm >= 1000`), BH-FDR `perm_p_value_fdr` across the 7 targets, and fail-fast verification of all 1,600 audio trials.
+- **Phase F (`scripts/60_stage3_8_ocular_fusion.py`)**: Evaluates `M0` (Frozen Stage 3.6 EEG+IMU), `M1` (Ocular), `M2` (EEG `H1b` + Ocular), `M3` (pure IMU `M1v2` + Ocular and `M3b` WarmJoint + Ocular), and `M4` (EEG+IMU+Ocular) using **strictly fold-specific `calibration_gidx` logits** (frozen Stage 3.6 worker `cal` + RichEEG96 exact 5-stream `M0` `cal` parity when `--b2-cache-dir` is supplied + Stage 3.8 `cal_logits_*_f{k}`), paired cluster-bootstrap 95% CIs (window & valid-gaze), and 10s/30s trial-level McNemar p-values.
 
 ---
 

@@ -18,6 +18,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import json
 import logging
@@ -35,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.data.gaze_loader import STANDARD_GAZE_COLS, load_gaze_trial
-from src.data.hf_streaming import DEFAULT_REPO_ID, PINNED_REVISION
+from src.data.hf_streaming import DEFAULT_REPO_ID, PINNED_REVISION, download_hf_file
 from src.data.trial_loader import load_metadata_bundle
 from src.synchronization.timing_parser import parse_timing_json
 
@@ -102,6 +103,47 @@ def _make_synthetic_audit_root(root: Path, n_subjects: int = 3, n_trials: int = 
     return subjects, [(t, "main") for t in trial_ids]
 
 
+def _prefetch_hf_gaze_and_timing(
+    subj_list: list[str],
+    trials: list[tuple[str, str]],
+    *,
+    repo_id: str,
+    cache_dir: str | Path | None,
+    token: str | None,
+    num_workers: int,
+) -> None:
+    """Concurrently prefetch HF timing JSONs and gaze Parquets into `cache_dir`."""
+    rel_paths: list[str] = []
+    for sid in subj_list:
+        for tid, _ in trials:
+            rel_paths.append(f"media/timing/subject={sid}/trial={tid}.json")
+            rel_paths.append(f"data/gaze/subject={sid}/trial={tid}.parquet")
+
+    workers = max(1, int(num_workers))
+    logger.info("Prefetching %d HF timing/gaze files with num_workers=%d...", len(rel_paths), workers)
+
+    def _fetch_one(rel_path: str) -> bool:
+        try:
+            download_hf_file(
+                rel_path,
+                repo_id=repo_id,
+                cache_dir=cache_dir,
+                token=token,
+                revision=PINNED_REVISION,
+            )
+            return True
+        except Exception:
+            return False
+
+    ok_cnt = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_fetch_one, rp) for rp in rel_paths]
+        for fut in as_completed(futures):
+            if fut.result():
+                ok_cnt += 1
+    logger.info("HF prefetch complete: %d/%d files available in cache.", ok_cnt, len(rel_paths))
+
+
 def run_gaze_audit(
     out_dir: Path,
     *,
@@ -111,6 +153,7 @@ def run_gaze_audit(
     repo_id: str = DEFAULT_REPO_ID,
     cache_dir: str | Path | None = None,
     token: str | None = None,
+    num_workers: int = 8,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     subj_list = subjects or list(SUBJECTS_16)
@@ -126,6 +169,16 @@ def run_gaze_audit(
                 trials = _default_trial_list()
         else:
             trials = _default_trial_list()
+
+    if local_root is None and int(num_workers) > 1:
+        _prefetch_hf_gaze_and_timing(
+            subj_list,
+            trials,
+            repo_id=repo_id,
+            cache_dir=cache_dir,
+            token=token,
+            num_workers=num_workers,
+        )
 
     trial_rows: list[dict[str, Any]] = []
     missing_rows: list[dict[str, Any]] = []
@@ -145,6 +198,11 @@ def run_gaze_audit(
             )
             tinfo = g.get("timing")
             trim_err = np.nan
+            gaze_t_first = (
+                float(tinfo.gaze_t_first)
+                if tinfo is not None and tinfo.gaze_t_first is not None
+                else np.nan
+            )
             if (
                 tinfo is not None
                 and tinfo.tobii_recording_start_unix is not None
@@ -152,6 +210,10 @@ def run_gaze_audit(
             ):
                 expected_trim = (tinfo.anchor_unix - tinfo.tobii_recording_start_unix) + float(tinfo.gaze_t_first or 0.0)
                 trim_err = abs(float(tinfo.gaze_trim_sec) - expected_trim)
+
+            n_non_finite_t = int(g.get("n_non_finite_t", 0))
+            n_duplicate_t = int(g.get("n_duplicate_t", 0))
+            was_non_monotonic = bool(g.get("was_non_monotonic", False))
 
             if not g["has_gaze"]:
                 missing_rows.append({
@@ -167,10 +229,18 @@ def run_gaze_audit(
                     "has_gaze": False,
                     "n_samples": 0,
                     "monotonic_t": False,
+                    "n_non_finite_t": n_non_finite_t,
+                    "n_duplicate_t": n_duplicate_t,
+                    "was_non_monotonic": was_non_monotonic,
                     "native_fs_est": np.nan,
                     "dt_median_ms": np.nan,
                     "dt_p99_ms": np.nan,
                     "max_gap_sec": np.nan,
+                    "t_raw_first": np.nan,
+                    "gaze_t_first": gaze_t_first,
+                    "t_raw_first_minus_gaze_t_first": np.nan,
+                    "t_rel_first": np.nan,
+                    "t_rel_unix_first": np.nan,
                     "t_rel_min": np.nan,
                     "t_rel_max": np.nan,
                     "covers_30s": False,
@@ -190,6 +260,16 @@ def run_gaze_audit(
 
             t_raw = g["t"]
             t_rel = g["t_rel"]
+            t_rel_unix = g.get("t_rel_unix", t_rel)
+            t_raw_first = float(t_raw[0]) if len(t_raw) > 0 else np.nan
+            t_rel_first = float(t_rel[0]) if len(t_rel) > 0 else np.nan
+            t_rel_unix_first = float(t_rel_unix[0]) if len(t_rel_unix) > 0 else np.nan
+            t_raw_minus_gtf = (
+                float(t_raw_first - gaze_t_first)
+                if np.isfinite(t_raw_first) and np.isfinite(gaze_t_first)
+                else np.nan
+            )
+
             dt = np.diff(t_raw)
             pos_dt = dt[np.isfinite(dt) & (dt > 0)]
             monotonic = bool(len(dt) == 0 or np.all(dt >= 0))
@@ -219,10 +299,18 @@ def run_gaze_audit(
                 "has_gaze": True,
                 "n_samples": len(t_raw),
                 "monotonic_t": monotonic,
+                "n_non_finite_t": n_non_finite_t,
+                "n_duplicate_t": n_duplicate_t,
+                "was_non_monotonic": was_non_monotonic,
                 "native_fs_est": fs_est,
                 "dt_median_ms": dt_med * 1000.0 if np.isfinite(dt_med) else np.nan,
                 "dt_p99_ms": dt_p99 * 1000.0 if np.isfinite(dt_p99) else np.nan,
                 "max_gap_sec": max_gap,
+                "t_raw_first": t_raw_first,
+                "gaze_t_first": gaze_t_first,
+                "t_raw_first_minus_gaze_t_first": t_raw_minus_gtf,
+                "t_rel_first": t_rel_first,
+                "t_rel_unix_first": t_rel_unix_first,
                 "t_rel_min": t_min,
                 "t_rel_max": t_max,
                 "covers_30s": covers_30,
@@ -285,6 +373,13 @@ def run_gaze_audit(
 
     pres_rows = [r for r in trial_rows if r["has_gaze"]]
     main_pres = [r for r in pres_rows if r["kind"] == "main"]
+    gtf_diffs = np.asarray([r["t_raw_first_minus_gaze_t_first"] for r in pres_rows], dtype=np.float64)
+    gtf_diffs = gtf_diffs[np.isfinite(gtf_diffs)]
+    t_rel_firsts = np.asarray([r["t_rel_first"] for r in pres_rows], dtype=np.float64)
+    t_rel_firsts = t_rel_firsts[np.isfinite(t_rel_firsts)]
+    t_rel_unix_firsts = np.asarray([r["t_rel_unix_first"] for r in pres_rows], dtype=np.float64)
+    t_rel_unix_firsts = t_rel_unix_firsts[np.isfinite(t_rel_unix_firsts)]
+
     audit_summary = {
         "pinned_revision": PINNED_REVISION,
         "n_subjects": len(subj_list),
@@ -295,6 +390,16 @@ def run_gaze_audit(
         "n_missing": len(missing_rows),
         "missing_trials": missing_rows,
         "all_monotonic_t": all(bool(r["monotonic_t"]) for r in pres_rows),
+        "n_trials_with_non_finite_t": sum(1 for r in pres_rows if int(r["n_non_finite_t"]) > 0),
+        "total_non_finite_t_rows": int(sum(int(r["n_non_finite_t"]) for r in trial_rows)),
+        "n_trials_with_duplicate_t": sum(1 for r in pres_rows if int(r["n_duplicate_t"]) > 0),
+        "total_duplicate_t_rows": int(sum(int(r["n_duplicate_t"]) for r in trial_rows)),
+        "n_trials_was_non_monotonic": sum(1 for r in pres_rows if bool(r["was_non_monotonic"])),
+        "t_raw_first_minus_gaze_t_first_min": float(np.min(gtf_diffs)) if len(gtf_diffs) > 0 else np.nan,
+        "t_raw_first_minus_gaze_t_first_median": float(np.median(gtf_diffs)) if len(gtf_diffs) > 0 else np.nan,
+        "t_raw_first_minus_gaze_t_first_max": float(np.max(gtf_diffs)) if len(gtf_diffs) > 0 else np.nan,
+        "t_rel_first_median": float(np.median(t_rel_firsts)) if len(t_rel_firsts) > 0 else np.nan,
+        "t_rel_unix_first_median": float(np.median(t_rel_unix_firsts)) if len(t_rel_unix_firsts) > 0 else np.nan,
         "max_trim_formula_err_sec": float(np.nanmax([r["trim_formula_err_sec"] for r in pres_rows])) if pres_rows else np.nan,
         "native_fs_median": float(np.nanmedian([r["native_fs_est"] for r in pres_rows])) if pres_rows else np.nan,
         "gaze2d_nan_mean": float(np.nanmean([r["gaze2d_x_nan_frac"] for r in pres_rows])) if pres_rows else np.nan,
@@ -348,6 +453,7 @@ def main() -> None:
     parser.add_argument("--local-root", type=Path, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
     parser.add_argument("--repo-id", type=str, default=DEFAULT_REPO_ID)
+    parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--synthetic-smoke", action="store_true")
     args = parser.parse_args()
 
@@ -357,7 +463,7 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             subjs, trials = _make_synthetic_audit_root(root)
-            run_gaze_audit(args.out_dir, subjects=subjs, trials=trials, local_root=root)
+            run_gaze_audit(args.out_dir, subjects=subjs, trials=trials, local_root=root, num_workers=1)
         return
 
     run_gaze_audit(
@@ -365,6 +471,7 @@ def main() -> None:
         local_root=args.local_root,
         repo_id=args.repo_id,
         cache_dir=args.cache_dir,
+        num_workers=args.num_workers,
     )
 
 

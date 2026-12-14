@@ -70,3 +70,93 @@ def test_causal_gap_handling_and_missing_trial() -> None:
     assert empty["seq_w"].shape == (5, 640, len(CAUSAL_GAZE_CHANNELS))
     assert not np.any(empty["has_gaze_w"])
     assert np.all(empty["seq_w"] == 0.0)
+
+
+def test_b1_post_dropout_iir_recovery_and_gap_tracking() -> None:
+    # Start t_rel at +0.5s so [0.0, 0.5) has !has_past
+    t = np.arange(0.5, 30.1, 0.02)
+    n = len(t)
+    g = {
+        "has_gaze": True,
+        "t": t,
+        "t_rel": t,
+        "gaze2d": np.column_stack([np.full(n, 0.4), np.full(n, 0.6)]),
+        "gaze3d": np.column_stack([np.zeros(n), np.zeros(n), np.ones(n)]),
+        "L_pupil": np.full(n, 3.5),
+        "R_pupil": np.full(n, 3.6),
+    }
+
+    # 1.2s (> 0.5s) dropout in gaze2d and L_pupil over [10.0, 11.2)
+    drop_both = (t >= 10.0) & (t < 11.2)
+    g["gaze2d"][drop_both] = np.nan
+    g["L_pupil"][drop_both] = np.nan
+
+    # Pupil-only NaN dropout over [18.0, 19.5) while gaze2d remains valid at 50 Hz
+    drop_pupil_only = (t >= 18.0) & (t < 19.5)
+    g["L_pupil"][drop_pupil_only] = np.nan
+    g["R_pupil"][drop_pupil_only] = np.nan
+
+    out = preprocess_gaze_causal(g, max_hold_sec=0.5)
+    seq = out["seq_64hz"]
+    ch = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
+
+    # 1) !has_past initializes gap_sec == 5.0 and signals == 0.0
+    pre_first = slice(0, int(0.45 * 64))
+    assert np.all(seq[pre_first, ch["gap_sec"]] == 5.0)
+    assert np.all(seq[pre_first, ch["gaze2d_valid"]] == 0.0)
+    assert np.all(seq[pre_first, ch["L_pupil"]] == 0.0)
+
+    # 2) Inside >0.5s dropout (e.g. [10.6, 11.15]), invalid samples must be exact 0.0
+    mid_drop = slice(int(10.6 * 64), int(11.15 * 64))
+    assert np.all(seq[mid_drop, ch["gaze2d_valid"]] == 0.0)
+    assert np.all(seq[mid_drop, ch["L_pupil_valid"]] == 0.0)
+    assert np.all(seq[mid_drop, ch["L_pupil"]] == 0.0)
+    assert np.all(seq[mid_drop, ch["gaze2d_x"]] == 0.0)
+    assert np.all(seq[mid_drop, ch["gaze2d_y"]] == 0.0)
+
+    # 3) Post-dropout recovery [11.2, 15.0]: zero 0.0 ringing transient on valid samples
+    post_slice = slice(int(np.ceil(11.2 * 64)), int(15.0 * 64))
+    lp_post = seq[post_slice, ch["L_pupil"]]
+    lp_post_v = seq[post_slice, ch["L_pupil_valid"]] > 0.5
+    g2x_post = seq[post_slice, ch["gaze2d_x"]]
+    g2y_post = seq[post_slice, ch["gaze2d_y"]]
+    g2_post_v = seq[post_slice, ch["gaze2d_valid"]] > 0.5
+    assert np.all(lp_post_v)
+    assert np.all(g2_post_v)
+    assert np.max(np.abs(lp_post[lp_post_v] - 3.5)) < 1e-4
+    assert np.max(np.abs(g2x_post[g2_post_v] - 0.4)) < 1e-4
+    assert np.max(np.abs(g2y_post[g2_post_v] - 0.6)) < 1e-4
+
+    # 4) Pupil-only NaNs must NOT inflate gap_sec beyond 0.025s when gaze2d is valid
+    pupil_only_slice = slice(int(18.6 * 64), int(19.4 * 64))
+    assert np.all(seq[pupil_only_slice, ch["L_pupil_valid"]] == 0.0)
+    assert np.all(seq[pupil_only_slice, ch["R_pupil_valid"]] == 0.0)
+    assert np.all(seq[pupil_only_slice, ch["gaze2d_valid"]] == 1.0)
+    assert np.max(seq[pupil_only_slice, ch["gap_sec"]]) <= 0.025
+
+    # 5) Strict prefix causality across a dropout boundary (atol=0.0, rtol=0.0)
+    g_fut = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in g.items()}
+    fut_mask = g_fut["t_rel"] > 11.15
+    g_fut["L_pupil"][fut_mask] += 1.8
+    g_fut["gaze2d"][fut_mask] += 0.35
+    out_fut = preprocess_gaze_causal(g_fut, max_hold_sec=0.5)
+    cutoff = int(11.15 * 64)
+    np.testing.assert_allclose(seq[:cutoff], out_fut["seq_64hz"][:cutoff], atol=0.0, rtol=0.0)
+
+
+def test_causal_max_hold_sec_sensitivity() -> None:
+    g = _make_gaze_trial(seed=42)
+    # 0.35s dropout over [10.0, 10.35)
+    drop = (g["t_rel"] >= 10.0) & (g["t_rel"] < 10.35)
+    g["gaze2d"][drop] = np.nan
+
+    out_short = preprocess_gaze_causal(g, max_hold_sec=0.2)
+    out_long = preprocess_gaze_causal(g, max_hold_sec=0.5)
+    ch = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
+
+    # At t=10.30s (0.30s into dropout): invalid at max_hold_sec=0.2, held valid at 0.5
+    idx = int(round(10.30 * 64))
+    assert out_short["seq_64hz"][idx, ch["gaze2d_valid"]] == 0.0
+    assert out_short["seq_64hz"][idx, ch["gaze2d_x"]] == 0.0
+    assert out_long["seq_64hz"][idx, ch["gaze2d_valid"]] == 1.0
+    assert out_long["seq_64hz"][idx, ch["gap_sec"]] > 0.25

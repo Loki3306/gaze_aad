@@ -68,8 +68,33 @@ def _window_slices(
     return [(s, s + win_n) for s in range(0, total_samples - win_n + 1, hop_n)]
 
 
-def _causal_sosfilt_init(x: np.ndarray, cutoff_hz: float, fs_hz: float, order: int = 2) -> np.ndarray:
-    """Strictly causal Butterworth low-pass along axis 0 using steady-state `sosfilt_zi`."""
+def _contiguous_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Return `(start, end)` half-open slices for contiguous True runs in a 1D bool array."""
+    if len(mask) == 0 or not np.any(mask):
+        return []
+    m = mask.astype(np.int8)
+    padded = np.concatenate(([0], m, [0]))
+    diffs = np.diff(padded)
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def _causal_sosfilt_init(
+    x: np.ndarray,
+    cutoff_hz: float,
+    fs_hz: float,
+    order: int = 2,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Strictly causal Butterworth low-pass along axis 0 using steady-state `sosfilt_zi`.
+
+    When `valid_mask` is provided, filters segment-by-segment only on contiguous
+    valid (`within_hold`) runs per channel, re-initializing `zi = sosfilt_zi(sos) * x_seg[0]`
+    at the start of every valid segment after a gap/dropout and forcing
+    `y[~valid_mask] = 0.0` afterward so dropout `0.0` values never bleed into
+    valid samples and post-dropout recovery has zero step/ringing transient.
+    """
     nyq = 0.5 * float(fs_hz)
     wn = float(np.clip(cutoff_hz / max(nyq, 1e-6), 1e-4, 0.99))
     sos = butter(int(order), wn, btype="low", output="sos")
@@ -77,12 +102,31 @@ def _causal_sosfilt_init(x: np.ndarray, cutoff_hz: float, fs_hz: float, order: i
     x64 = np.asarray(x, dtype=np.float64)
     if len(x64) == 0:
         return x64
-    if x64.ndim == 1:
-        zi = zi_1d * float(x64[0])
-        y, _ = sosfilt(sos, x64, zi=zi)
+
+    if valid_mask is None:
+        if x64.ndim == 1:
+            zi = zi_1d * float(x64[0])
+            y, _ = sosfilt(sos, x64, zi=zi)
+            return y
+        zi = zi_1d[:, :, None] * x64[0:1, :]
+        y, _ = sosfilt(sos, x64, axis=0, zi=zi)
         return y
-    zi = zi_1d[:, :, None] * x64[0:1, :]
-    y, _ = sosfilt(sos, x64, axis=0, zi=zi)
+
+    mask = np.asarray(valid_mask, dtype=bool)
+    y = np.zeros_like(x64, dtype=np.float64)
+    if x64.ndim == 1:
+        for s, e in _contiguous_true_runs(mask):
+            seg = x64[s:e]
+            y[s:e], _ = sosfilt(sos, seg, zi=zi_1d * float(seg[0]))
+        y[~mask] = 0.0
+        return y
+
+    for c in range(x64.shape[1]):
+        col_mask = mask[:, c] if mask.ndim == 2 else mask
+        for s, e in _contiguous_true_runs(col_mask):
+            seg = x64[s:e, c]
+            y[s:e, c], _ = sosfilt(sos, seg, zi=zi_1d * float(seg[0]))
+        y[~col_mask, c] = 0.0
     return y
 
 
@@ -95,12 +139,14 @@ def _causal_zoh_channel(
     """Strictly causal zero-order hold for a single channel with NaN/gap tracking.
 
     Only finite samples at `t_src <= t_grid[i]` are ever used.
+    Before the first valid past sample (`!has_past`), `gap_sec` is set to `5.0`
+    (clipped to `[0.0, 5.0]`) rather than `max_hold_sec`.
     Returns `(held_values, valid_mask, gap_sec)`.
     """
     n_grid = len(t_grid)
     out = np.zeros(n_grid, dtype=np.float64)
     valid_out = np.zeros(n_grid, dtype=np.float64)
-    gap_sec = np.full(n_grid, float(max_hold_sec), dtype=np.float64)
+    gap_sec = np.full(n_grid, 5.0, dtype=np.float64)
 
     fin = np.isfinite(t_src) & np.isfinite(vals)
     if not np.any(fin):
@@ -121,12 +167,12 @@ def _causal_zoh_channel(
         return out, valid_out, gap_sec
 
     safe_idx = np.clip(idx, 0, len(t_fin) - 1)
-    dt_since = np.where(has_past, t_grid - t_fin[safe_idx], float(max_hold_sec) + 1.0)
+    dt_since = np.where(has_past, t_grid - t_fin[safe_idx], 5.0)
     within_hold = has_past & (dt_since <= float(max_hold_sec))
 
     out[within_hold] = v_fin[safe_idx[within_hold]]
     valid_out[within_hold] = 1.0
-    gap_sec[has_past] = np.maximum(0.0, dt_since[has_past])
+    gap_sec[has_past] = np.clip(dt_since[has_past], 0.0, 5.0)
     return out, valid_out, gap_sec
 
 
@@ -228,6 +274,26 @@ def preprocess_gaze_causal(
     Operates continuously from `t_rel >= -warmup_sec` to `trial_sec` without
     resetting filter states at window boundaries, never reads future samples,
     and keeps `L_pupil` and `R_pupil` strictly separate.
+
+    Design notes (Section 1.5(1), 1.5(2), 1.5(3)):
+    - `max_hold_sec=0.5` rationale: bridges brief Tobii packet drops and typical
+      human blinks (<= 500 ms) without future interpolation, while capping stale
+      ZOH holds below cortical/ocular attention timescales. Short held dropouts
+      (> 60 ms at native 50 Hz `dt = 0.02s`) remain explicitly visible via
+      `gap_sec = clip(max(gx_gap, gy_gap), 0.0, 5.0)` for downstream blink/fixation
+      filtering while keeping `L_pupil_valid`/`R_pupil_valid` independent so
+      pupil-only NaNs never inflate `gap_sec`.
+    - 50 Hz -> 64 Hz ZOH staircase velocity effect: causal zero-order hold from
+      native ~50 Hz (`dt = 20 ms`) to the 64 Hz (`dt = 15.625 ms`) grid repeats
+      ~1 in 4 samples, creating staircase steps smoothed by the 2nd-order 10 Hz
+      causal Butterworth low-pass filter (`_causal_sosfilt_init`). Mild residual
+      staircase velocity ripple remains well below the `ivt_speed_thresh = 0.35`
+      saccade threshold.
+    - Gap-aware segment-by-segment IIR filtering: `sosfilt` runs strictly on
+      contiguous `within_hold` segments per channel (re-initializing
+      `zi = sosfilt_zi(sos) * x_seg[0]` after any gap/dropout), and invalid
+      samples (`~within_hold`) are forced to `0.0` afterward so dropout zeros
+      never bleed into valid samples or induce post-dropout step ringing.
     """
     n_out = int(round(trial_sec * target_fs))
     slices = _window_slices(n_out, fs=target_fs, window_sec=window_sec, hop_sec=hop_sec)
@@ -285,17 +351,26 @@ def preprocess_gaze_causal(
     rp_h, rp_v, rp_gap = _causal_zoh_channel(ts, rp, t_grid_full, max_hold_sec=max_hold_sec)
 
     sigs = np.column_stack([gx, gy, x3, y3, z3, lp_h, rp_h])
+    within_hold_mask = np.column_stack([gx_v, gy_v, x3_v, y3_v, z3_v, lp_v, rp_v]) > 0.5
     if lp_hz > 0.0 and lp_hz < 0.5 * target_fs:
-        sigs = _causal_sosfilt_init(sigs, cutoff_hz=lp_hz, fs_hz=target_fs, order=2)
+        sigs = _causal_sosfilt_init(
+            sigs,
+            cutoff_hz=lp_hz,
+            fs_hz=target_fs,
+            order=2,
+            valid_mask=within_hold_mask,
+        )
+    sigs[~within_hold_mask] = 0.0
 
-    gap_overall = np.minimum(np.minimum(gx_gap, gy_gap), np.minimum(lp_gap, rp_gap))
+    # Track gaze2d staleness cleanly so pupil-only NaNs never inflate gap_sec
+    gap_overall = np.clip(np.maximum(gx_gap, gy_gap), 0.0, 5.0)
     full_arr = np.column_stack([
         sigs,
         g2_valid,
         g3_valid,
         lp_v,
         rp_v,
-        np.clip(gap_overall, 0.0, 5.0),
+        gap_overall,
     ])[n_warm:].astype(np.float32)
 
     seq_w = np.stack([full_arr[s:e] for s, e in slices], axis=0) if n_win > 0 else np.zeros((0, win_n, n_ch), dtype=np.float32)

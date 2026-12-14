@@ -203,9 +203,12 @@ def extract_window_gaze_features(
     g2 = [vx_ma, vy_ma, sp_m, sp_s, sp_p90, sp_max, acc_ma, path_len, disp]
 
     # --- G3: Fixations (causal I-VT) ---
+    # Require fresh gaze2d samples (gap <= 0.06s) so ZOH-held dropout plateaus
+    # (up to max_hold_sec=0.5s) are never counted as fixations, while normal
+    # ~50 Hz gaze2d (gap <= 0.02s) is unaffected even when pupils are NaN.
     min_fix_n = max(2, int(round(min_fix_sec * fs)))
     if len(sp_all) > 0:
-        fix_step = pair_v & (sp_all <= ivt_speed_thresh)
+        fix_step = pair_v & (gap[1:] <= 0.06) & (gap[:-1] <= 0.06) & (sp_all <= ivt_speed_thresh)
         fix_runs = [(s, ln) for s, ln in _run_lengths(fix_step) if ln >= min_fix_n]
     else:
         fix_runs = []
@@ -297,9 +300,12 @@ def extract_window_gaze_features(
         lr_diff = 0.0
         lr_corr = 0.0
 
-    # Heuristic blink/dropout bursts: contiguous invalid runs between 50 ms and 600 ms
+    # Heuristic blink/dropout bursts: contiguous invalid or stale-held (> 60 ms)
+    # runs between 50 ms and 600 ms (captures 110-600 ms drops even while ZOH-held
+    # up to max_hold_sec=0.5s, since native 50 Hz dt=0.02s).
     any_invalid = ~(v2 & (vl | vr))
-    drop_runs = _run_lengths(any_invalid)
+    blink_mask = any_invalid | (gap > 0.06)
+    drop_runs = _run_lengths(blink_mask)
     blink_runs = [(s, ln) for s, ln in drop_runs if 0.05 <= ln * dt <= 0.60]
     blink_count = float(len(blink_runs))
     blink_rate = float(blink_count / win_sec)

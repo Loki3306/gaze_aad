@@ -59,14 +59,32 @@ def extract_ocular_response_signals(seq_causal: np.ndarray, fs: float = TARGET_F
     lp = seq_causal[:, :, _CH["L_pupil"]].astype(np.float64)
     rp = seq_causal[:, :, _CH["R_pupil"]].astype(np.float64)
 
+    v2 = seq_causal[:, :, _CH["gaze2d_valid"]] > 0.5
+    vl = seq_causal[:, :, _CH["L_pupil_valid"]] > 0.5
+    vr = seq_causal[:, :, _CH["R_pupil_valid"]] > 0.5
+
+    v2_pair = np.zeros_like(v2, dtype=bool)
+    v2_pair[:, 1:] = v2[:, 1:] & v2[:, :-1]
+    vl_pair = np.zeros_like(vl, dtype=bool)
+    vl_pair[:, 1:] = vl[:, 1:] & vl[:, :-1]
+    vr_pair = np.zeros_like(vr, dtype=bool)
+    vr_pair[:, 1:] = vr[:, 1:] & vr[:, :-1]
+
     dx = np.diff(g2x, axis=1, prepend=g2x[:, :1]) * fs
     dy = np.diff(g2y, axis=1, prepend=g2y[:, :1]) * fs
-    speed = np.hypot(dx, dy)
-    sacc_imp = (speed > 0.35).astype(np.float64)
+    speed = np.where(v2_pair, np.hypot(dx, dy), 0.0)
+    sacc_imp = np.where(v2_pair & (speed > 0.35), 1.0, 0.0)
 
     dlp = np.diff(lp, axis=1, prepend=lp[:, :1]) * fs
     drp = np.diff(rp, axis=1, prepend=rp[:, :1]) * fs
-    pupil_deriv = 0.5 * (dlp + drp)
+    both_pair = vl_pair & vr_pair
+    only_l = vl_pair & (~vr_pair)
+    only_r = vr_pair & (~vl_pair)
+    pupil_deriv = np.where(
+        both_pair,
+        0.5 * (dlp + drp),
+        np.where(only_l, dlp, np.where(only_r, drp, 0.0)),
+    )
 
     return {
         "gaze2d_x": g2x,
@@ -79,25 +97,50 @@ def extract_ocular_response_signals(seq_causal: np.ndarray, fs: float = TARGET_F
     }
 
 
+def extract_ocular_target_masks(seq_causal: np.ndarray) -> dict[str, np.ndarray]:
+    """Return `(N_win, T)` boolean validity masks for each ocular TRF target."""
+    v2 = seq_causal[:, :, _CH["gaze2d_valid"]] > 0.5
+    vl = seq_causal[:, :, _CH["L_pupil_valid"]] > 0.5
+    vr = seq_causal[:, :, _CH["R_pupil_valid"]] > 0.5
+
+    v2_pair = np.zeros_like(v2, dtype=bool)
+    v2_pair[:, 1:] = v2[:, 1:] & v2[:, :-1]
+    vl_pair = np.zeros_like(vl, dtype=bool)
+    vl_pair[:, 1:] = vl[:, 1:] & vl[:, :-1]
+    vr_pair = np.zeros_like(vr, dtype=bool)
+    vr_pair[:, 1:] = vr[:, 1:] & vr[:, :-1]
+
+    return {
+        "gaze2d_x": v2,
+        "gaze2d_y": v2,
+        "gaze_speed": v2_pair,
+        "saccade_impulse": v2_pair,
+        "L_pupil": vl,
+        "R_pupil": vr,
+        "pupil_deriv": vl_pair | vr_pair,
+    }
+
+
 def extract_audio_envelope_and_onset(aud_4spk: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """From `(N_win, T, 4, B)` or `(N_win, T, 4)` return broadband `(env, onset)` each `(N_win, T, 4)`."""
-    arr = np.asarray(aud_4spk, dtype=np.float64)
+    """From `(N_win, T, 4, B)` or `(N_win, T, 4)` return broadband `(env, onset)` each `(N_win, T, 4)` float32."""
+    arr = np.asarray(aud_4spk, dtype=np.float32)
     if arr.ndim == 4:
-        env = np.mean(arr, axis=-1)
+        env = np.mean(arr, axis=-1, dtype=np.float32)
     elif arr.ndim == 3:
         env = arr
     else:
         raise ValueError(f"Expected 3D or 4D audio array, got {arr.shape}")
-    onset = np.maximum(0.0, np.diff(env, axis=1, prepend=env[:, :1, :]))
+    onset = np.maximum(np.float32(0.0), np.diff(env, axis=1, prepend=env[:, :1, :])).astype(np.float32)
     return env, onset
 
 
 def _build_lag_matrix_1d(feat_2d: np.ndarray, lags_samples: np.ndarray) -> np.ndarray:
-    """Build lagged design matrix `(N_win * T, n_lags)` from `(N_win, T)`."""
+    """Build lagged design matrix `(N_win * T, n_lags)` from unmasked contiguous `(N_win, T)`."""
     n_win, t_len = feat_2d.shape
-    cols = []
-    for lag in lags_samples:
-        shifted = np.zeros_like(feat_2d)
+    n_lags = len(lags_samples)
+    out = np.zeros((n_win * t_len, n_lags), dtype=np.float64)
+    for col_i, lag in enumerate(lags_samples):
+        shifted = out[:, col_i].reshape(n_win, t_len)
         if lag == 0:
             shifted[:] = feat_2d
         elif lag > 0:
@@ -109,8 +152,45 @@ def _build_lag_matrix_1d(feat_2d: np.ndarray, lags_samples: np.ndarray) -> np.nd
             k = -lag
             if k < t_len:
                 shifted[:, :-k] = feat_2d[:, k:]
-        cols.append(shifted.reshape(-1))
-    return np.column_stack(cols)
+    return out
+
+
+def _cluster_bootstrap_mean_ci(
+    vals: np.ndarray,
+    groups: np.ndarray,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    if len(vals) == 0:
+        return 0.0, 0.0, 0.0
+    ug = np.unique(groups)
+    if len(ug) < 2:
+        m = float(np.mean(vals))
+        return m, m, m
+    rng = np.random.default_rng(int(seed))
+    gm = {g: np.where(groups == g)[0] for g in ug}
+    gs = np.array([float(np.sum(vals[gm[g]])) for g in ug], dtype=np.float64)
+    gc = np.array([float(len(gm[g])) for g in ug], dtype=np.float64)
+    obs = float(np.sum(gs) / max(float(np.sum(gc)), 1.0))
+    n_g = len(ug)
+    idx = rng.integers(0, n_g, size=(int(n_boot), n_g))
+    boots = np.sum(gs[idx], axis=1) / np.maximum(np.sum(gc[idx], axis=1), 1.0)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return obs, float(lo), float(hi)
+
+
+def _bh_fdr(p_values: list[float]) -> list[float]:
+    m = len(p_values)
+    if m == 0:
+        return []
+    arr = np.asarray(p_values, dtype=np.float64)
+    order = np.argsort(arr)
+    ranked = arr[order] * float(m) / np.arange(1, m + 1, dtype=np.float64)
+    adjusted_sorted = np.minimum.accumulate(ranked[::-1])[::-1]
+    adjusted_sorted = np.clip(adjusted_sorted, 0.0, 1.0)
+    out = np.empty(m, dtype=np.float64)
+    out[order] = adjusted_sorted
+    return [float(x) for x in out]
 
 
 def _pearson_r(a: np.ndarray, b: np.ndarray) -> float:
@@ -149,79 +229,122 @@ def run_trf_analysis(
     n_perm: int = 1000,
     seed: int = 42,
     targets: tuple[str, ...] = OCULAR_TARGET_NAMES,
+    trial_ids: np.ndarray | None = None,
+    content_tid: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Run multi-speaker Ridge TRF analysis with negative controls."""
+    """Run multi-speaker Ridge TRF analysis with sample-level masking and negative controls.
+
+    Note on correlated co-present speech streams:
+      Comparing within-window `r_att - mean(r_unatt)` evaluates the attended
+      speech envelope against the 3 co-present distractor envelopes from the
+      same trial/window on identical valid ocular samples, controlling for shared
+      broadband acoustic energy and general arousal/blink dynamics across the 4
+      correlated speech streams.
+    """
     rng = np.random.default_rng(seed)
     env, onset = extract_audio_envelope_and_onset(aud_4spk)
     ocular_map = extract_ocular_response_signals(seq_causal, fs=fs)
+    mask_map = extract_ocular_target_masks(seq_causal)
 
-    # Nuisance regressors: intercept + validity masks + gap
-    v2 = seq_causal[:, :, _CH["gaze2d_valid"]].astype(np.float64).reshape(-1, 1)
-    vl = seq_causal[:, :, _CH["L_pupil_valid"]].astype(np.float64).reshape(-1, 1)
-    vr = seq_causal[:, :, _CH["R_pupil_valid"]].astype(np.float64).reshape(-1, 1)
-    gap = seq_causal[:, :, _CH["gap_sec"]].astype(np.float64).reshape(-1, 1)
+    # Nuisance regressors per window: intercept + validity masks + gap
     n_win, t_len = seq_causal.shape[0], seq_causal.shape[1]
-    X_nuis_all = np.hstack([np.ones((n_win * t_len, 1), dtype=np.float64), v2, vl, vr, gap])
+    v2_w = seq_causal[:, :, _CH["gaze2d_valid"]].astype(np.float64)
+    vl_w = seq_causal[:, :, _CH["L_pupil_valid"]].astype(np.float64)
+    vr_w = seq_causal[:, :, _CH["R_pupil_valid"]].astype(np.float64)
+    gap_w = seq_causal[:, :, _CH["gap_sec"]].astype(np.float64)
+    n_nuis = 5
 
-    if lag_mode == "causal":
+    if lag_mode in ("causal", "causal_only"):
         # 0 to +750 ms in ~62.5 ms steps (4 samples @ 64 Hz)
         lags = np.arange(0, int(round(0.75 * fs)) + 1, 4, dtype=np.int64)
-    elif lag_mode == "symmetric":
+    elif lag_mode == "noncausal_only":
+        # -500 ms to -62.5 ms in 4-sample steps (strictly anticipatory control)
+        lags = np.arange(-int(round(0.50 * fs)), 0, 4, dtype=np.int64)
+    elif lag_mode in ("symmetric", "causal_and_noncausal"):
         # -500 ms to +750 ms in 4-sample steps
         lags = np.arange(-int(round(0.50 * fs)), int(round(0.75 * fs)) + 1, 4, dtype=np.int64)
     else:
         raise ValueError(f"Unknown lag_mode: {lag_mode}")
 
-    # Attended stream (n_win, T)
+    # Attended stream (n_win, T) float32; lag matrices built per fold to minimize peak RAM
     idx_w = np.arange(n_win)
     att_env = env[idx_w, :, y_all]
     att_ons = onset[idx_w, :, y_all]
-    X_att = np.hstack([_build_lag_matrix_1d(att_env, lags), _build_lag_matrix_1d(att_ons, lags)])
 
-    # Prebuild all 4 speaker design matrices for 4-way TRF decoding & unattended eval
-    X_spk = [
-        np.hstack([_build_lag_matrix_1d(env[:, :, k], lags), _build_lag_matrix_1d(onset[:, :, k], lags)])
-        for k in range(4)
-    ]
+    def _nuis_mat(w_idx: np.ndarray) -> np.ndarray:
+        n_s = len(w_idx) * t_len
+        return np.column_stack([
+            np.ones(n_s, dtype=np.float64),
+            v2_w[w_idx].reshape(-1),
+            vl_w[w_idx].reshape(-1),
+            vr_w[w_idx].reshape(-1),
+            gap_w[w_idx].reshape(-1),
+        ])
+
+    def _att_lag_mat(w_idx: np.ndarray) -> np.ndarray:
+        return np.hstack([
+            _build_lag_matrix_1d(att_env[w_idx], lags),
+            _build_lag_matrix_1d(att_ons[w_idx], lags),
+        ])
 
     alphas = (1.0, 10.0, 100.0, 1000.0)
-    target_results: dict[str, Any] = {}
+    oof_r_nuis: dict[str, list[float]] = {t: [] for t in targets}
+    oof_r_att: dict[str, list[float]] = {t: [] for t in targets}
+    oof_r2_nuis: dict[str, list[float]] = {t: [] for t in targets}
+    oof_r2_att: dict[str, list[float]] = {t: [] for t in targets}
+    oof_win_spk_r: dict[str, np.ndarray] = {t: np.zeros((n_win, 4), dtype=np.float64) for t in targets}
+    oof_win_att_r: dict[str, np.ndarray] = {t: np.zeros(n_win, dtype=np.float64) for t in targets}
+    oof_win_att_pred: dict[str, dict[int, np.ndarray]] = {t: {} for t in targets}
+    oof_win_resid: dict[str, dict[int, np.ndarray]] = {t: {} for t in targets}
+    oof_evaluated: dict[str, np.ndarray] = {t: np.zeros(n_win, dtype=bool) for t in targets}
 
-    for t_name in targets:
-        y_sig = ocular_map[t_name]  # (N_win, T)
+    for f in folds:
+        tr_w = np.asarray(f["train_gidx"], dtype=np.int64)
+        va_w = np.asarray(f["inner_val_gidx"], dtype=np.int64)
+        te_w = np.asarray(f["outer_test_gidx"], dtype=np.int64)
 
-        oof_r_nuis, oof_r_att, oof_r_unatt = [], [], []
-        oof_r2_nuis, oof_r2_att = [], []
-        oof_win_att_r = np.zeros(n_win, dtype=np.float64)
-        oof_win_spk_r = np.zeros((n_win, 4), dtype=np.float64)
-        oof_win_att_pred = np.zeros((n_win, t_len), dtype=np.float64)
-        oof_win_resid = np.zeros((n_win, t_len), dtype=np.float64)
-        oof_evaluated = np.zeros(n_win, dtype=bool)
+        tr_w = tr_w[has_gaze[tr_w]]
+        va_w = va_w[has_gaze[va_w]]
+        te_w = te_w[has_gaze[te_w]]
+        if len(tr_w) == 0 or len(te_w) == 0:
+            continue
 
-        for f in folds:
-            tr_w = np.asarray(f["train_gidx"], dtype=np.int64)
-            va_w = np.asarray(f["inner_val_gidx"], dtype=np.int64)
-            te_w = np.asarray(f["outer_test_gidx"], dtype=np.int64)
+        # Shift unmasked contiguous audio first for this fold's windows
+        X_nuis_tr = _nuis_mat(tr_w)
+        X_nuis_va = _nuis_mat(va_w) if len(va_w) > 0 else X_nuis_tr
+        X_nuis_te = _nuis_mat(te_w)
 
-            tr_w = tr_w[has_gaze[tr_w]]
-            va_w = va_w[has_gaze[va_w]]
-            te_w = te_w[has_gaze[te_w]]
-            if len(tr_w) == 0 or len(te_w) == 0:
+        X_att_tr = _att_lag_mat(tr_w)
+        X_att_va = _att_lag_mat(va_w) if len(va_w) > 0 else X_att_tr
+        X_att_te = _att_lag_mat(te_w)
+
+        # Build speaker lag matrices on te_w only (4 * 1600 * 640 * 42 * 8 ~ 1.3 GB max, or one speaker at a time)
+        X_spk_te = [
+            np.hstack([
+                _build_lag_matrix_1d(env[te_w, :, k], lags),
+                _build_lag_matrix_1d(onset[te_w, :, k], lags),
+            ])
+            for k in range(4)
+        ]
+
+        for t_name in targets:
+            y_sig = ocular_map[t_name]
+            t_mask = mask_map[t_name]
+
+            tr_flat_mask = t_mask[tr_w].reshape(-1)
+            va_flat_mask = t_mask[va_w].reshape(-1) if len(va_w) > 0 else tr_flat_mask
+            te_flat_mask = t_mask[te_w].reshape(-1)
+
+            if int(np.sum(tr_flat_mask)) < 32 or int(np.sum(te_flat_mask)) < 32:
                 continue
 
-            def _flat_idx(w_idx: np.ndarray) -> np.ndarray:
-                base = w_idx[:, None] * t_len + np.arange(t_len)[None, :]
-                return base.reshape(-1)
+            use_tr_for_va = int(np.sum(va_flat_mask)) < 32
 
-            tr_f = _flat_idx(tr_w)
-            va_f = _flat_idx(va_w) if len(va_w) > 0 else tr_f
-            te_f = _flat_idx(te_w)
+            y_tr = y_sig[tr_w].reshape(-1)[tr_flat_mask]
+            y_va = y_tr if use_tr_for_va else y_sig[va_w].reshape(-1)[va_flat_mask]
+            y_te = y_sig[te_w].reshape(-1)[te_flat_mask]
 
-            y_tr = y_sig[tr_w].reshape(-1)
-            y_va = y_sig[va_w].reshape(-1) if len(va_w) > 0 else y_tr
-            y_te = y_sig[te_w].reshape(-1)
-
-            # Standardize target on train_gidx only
+            # Standardize target strictly on valid samples of train_gidx
             mu_y = float(np.mean(y_tr))
             sd_y = float(np.std(y_tr))
             sd_y = sd_y if sd_y > 1e-8 else 1.0
@@ -229,25 +352,29 @@ def run_trf_analysis(
             y_va_z = (y_va - mu_y) / sd_y
             y_te_z = (y_te - mu_y) / sd_y
 
-            # Standardize acoustic predictors on train_gidx only so env and onset share Ridge scale
-            X_att_tr = X_att[tr_f]
-            mu_x = np.mean(X_att_tr, axis=0, keepdims=True)
-            sd_x = np.std(X_att_tr, axis=0, keepdims=True)
+            # Standardize acoustic predictors strictly on valid samples of train_gidx
+            X_att_tr_m = X_att_tr[tr_flat_mask]
+            mu_x = np.mean(X_att_tr_m, axis=0, keepdims=True)
+            sd_x = np.std(X_att_tr_m, axis=0, keepdims=True)
             sd_x = np.where(sd_x > 1e-8, sd_x, 1.0)
-            X_att_tr_z = (X_att_tr - mu_x) / sd_x
-            X_att_va_z = (X_att[va_f] - mu_x) / sd_x
-            X_att_te_z = (X_att[te_f] - mu_x) / sd_x
+            X_att_tr_z = (X_att_tr_m - mu_x) / sd_x
+            X_att_va_z = X_att_tr_z if use_tr_for_va else (X_att_va[va_flat_mask] - mu_x) / sd_x
+            X_att_te_z = (X_att_te[te_flat_mask] - mu_x) / sd_x
 
-            # Nuisance-only fit
-            w_nuis = _fit_ridge_closed_form(X_nuis_all[tr_f], y_tr_z, alpha=10.0)
-            pred_nuis_te = X_nuis_all[te_f] @ w_nuis
-            oof_r_nuis.append(_pearson_r(y_te_z, pred_nuis_te))
-            oof_r2_nuis.append(_r2_score(y_te_z, pred_nuis_te))
+            X_nuis_tr_m = X_nuis_tr[tr_flat_mask]
+            X_nuis_va_m = X_nuis_tr_m if use_tr_for_va else X_nuis_va[va_flat_mask]
+            X_nuis_te_m = X_nuis_te[te_flat_mask]
 
-            # Full model (nuisance + attended acoustic) with alpha tuned on inner_val
-            X_tr_full = np.hstack([X_nuis_all[tr_f], X_att_tr_z])
-            X_va_full = np.hstack([X_nuis_all[va_f], X_att_va_z])
-            X_te_full = np.hstack([X_nuis_all[te_f], X_att_te_z])
+            # Nuisance-only fit on valid samples
+            w_nuis = _fit_ridge_closed_form(X_nuis_tr_m, y_tr_z, alpha=10.0)
+            pred_nuis_te = X_nuis_te_m @ w_nuis
+            oof_r_nuis[t_name].append(_pearson_r(y_te_z, pred_nuis_te))
+            oof_r2_nuis[t_name].append(_r2_score(y_te_z, pred_nuis_te))
+
+            # Full model (nuisance + attended acoustic) with alpha tuned on inner_val valid samples
+            X_tr_full = np.hstack([X_nuis_tr_m, X_att_tr_z])
+            X_va_full = np.hstack([X_nuis_va_m, X_att_va_z])
+            X_te_full = np.hstack([X_nuis_te_m, X_att_te_z])
 
             best_w = None
             best_va_r = -1e9
@@ -259,99 +386,147 @@ def run_trf_analysis(
                     best_w = w_cand
 
             pred_att_te = X_te_full @ best_w
-            oof_r_att.append(_pearson_r(y_te_z, pred_att_te))
-            oof_r2_att.append(_r2_score(y_te_z, pred_att_te))
+            oof_r_att[t_name].append(_pearson_r(y_te_z, pred_att_te))
+            oof_r2_att[t_name].append(_r2_score(y_te_z, pred_att_te))
 
-            # Evaluate acoustic-only component against each of the 4 speakers per test window
-            w_ac = best_w[X_nuis_all.shape[1]:]
-            y_te_resid = (y_te_z - pred_nuis_te).reshape(len(te_w), t_len)
-            oof_win_resid[te_w] = y_te_resid
-            for k in range(4):
-                X_spk_te_z = (X_spk[k][te_f] - mu_x) / sd_x
-                pred_k = (X_spk_te_z @ w_ac).reshape(len(te_w), t_len)
-                for j, wi in enumerate(te_w):
-                    oof_win_spk_r[wi, k] = _pearson_r(y_te_resid[j], pred_k[j])
-                    if k == int(y_all[wi]):
-                        oof_win_att_pred[wi] = pred_k[j]
+            # Evaluate acoustic-only component against each of the 4 speakers per valid test window
+            w_ac = best_w[n_nuis:]
             for j, wi in enumerate(te_w):
-                oof_win_att_r[wi] = oof_win_spk_r[wi, y_all[wi]]
-                oof_evaluated[wi] = True
+                mw = t_mask[wi]
+                if int(np.sum(mw)) < 32:
+                    continue
+                s0, s1 = j * t_len, (j + 1) * t_len
+                nuis_w = X_nuis_te[s0:s1][mw] @ w_nuis
+                y_res_w = ((y_sig[wi, mw] - mu_y) / sd_y) - nuis_w
+                oof_win_resid[t_name][int(wi)] = y_res_w
 
-            # Unattended mean r
-            unatt_rs = []
-            for j, wi in enumerate(te_w):
-                others = [oof_win_spk_r[wi, k] for k in range(4) if k != y_all[wi]]
-                unatt_rs.append(float(np.mean(others)))
-            oof_r_unatt.append(float(np.mean(unatt_rs)))
+                att_k = int(y_all[wi])
+                for k in range(4):
+                    xk_w = (X_spk_te[k][s0:s1][mw] - mu_x) / sd_x
+                    pred_k_w = xk_w @ w_ac
+                    oof_win_spk_r[t_name][wi, k] = _pearson_r(y_res_w, pred_k_w)
+                    if k == att_k:
+                        oof_win_att_pred[t_name][int(wi)] = pred_k_w
+                oof_win_att_r[t_name][wi] = oof_win_spk_r[t_name][wi, att_k]
+                oof_evaluated[t_name][wi] = True
 
-        ev = oof_evaluated
-        n_ev = int(np.sum(ev))
-        r_att_win = oof_win_att_r[ev]
+    target_results: dict[str, Any] = {}
+    raw_pvals: list[float] = []
+    target_order = list(targets)
+
+    for t_name in target_order:
+        ev = oof_evaluated[t_name]
+        ev_idx = np.where(ev)[0]
+        n_ev = len(ev_idx)
+        r_att_win = oof_win_att_r[t_name][ev]
         r_unatt_win = np.array([
-            np.mean([oof_win_spk_r[wi, k] for k in range(4) if k != y_all[wi]])
-            for wi in np.where(ev)[0]
+            np.mean([oof_win_spk_r[t_name][wi, k] for k in range(4) if k != y_all[wi]])
+            for wi in ev_idx
         ])
-        trf_4way_acc = float(np.mean(np.argmax(oof_win_spk_r[ev], axis=1) == y_all[ev])) if n_ev > 0 else 0.25
+        diff_win = r_att_win - r_unatt_win if n_ev > 0 else np.zeros(0, dtype=np.float64)
+        trf_4way_acc = float(np.mean(np.argmax(oof_win_spk_r[t_name][ev], axis=1) == y_all[ev])) if n_ev > 0 else 0.25
 
-        # Negative controls on outer-test residuals:
-        # 1. Label / speaker-mismatch permutation (>= n_perm)
-        obs_diff = float(np.mean(r_att_win - r_unatt_win)) if n_ev > 0 else 0.0
-        perm_diffs = np.zeros(n_perm, dtype=np.float64)
+        obs_diff = float(np.mean(diff_win)) if n_ev > 0 else 0.0
         if n_ev > 0:
-            spk_mat = oof_win_spk_r[ev]
-            for p_i in range(n_perm):
-                perm_y = rng.integers(0, 4, size=n_ev)
-                p_att = spk_mat[np.arange(n_ev), perm_y]
-                p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
-                perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
+            if content_tid is not None:
+                ci_groups = np.asarray(content_tid)[ev_idx]
+            elif trial_ids is not None:
+                ci_groups = np.asarray(trial_ids)[ev_idx]
+            else:
+                ci_groups = np.arange(n_ev)
+            _, ci_lo, ci_hi = _cluster_bootstrap_mean_ci(diff_win, ci_groups, n_boot=1000, seed=seed + 7)
+        else:
+            ci_lo, ci_hi = 0.0, 0.0
+
+        # Trial-level speaker-label permutation when trial_ids is provided (window-level fallback otherwise)
+        perm_diffs = np.zeros(n_perm, dtype=np.float64)
+        perm_unit = "trial" if trial_ids is not None else "window"
+        if n_ev > 0:
+            spk_mat = oof_win_spk_r[t_name][ev]
+            if trial_ids is not None:
+                ev_tids = np.asarray(trial_ids, dtype=np.int64)[ev_idx]
+                _, tid_inv = np.unique(ev_tids, return_inverse=True)
+                n_ev_trials = int(np.max(tid_inv)) + 1
+                for p_i in range(n_perm):
+                    perm_trial_y = rng.integers(0, 4, size=n_ev_trials)
+                    perm_y = perm_trial_y[tid_inv]
+                    p_att = spk_mat[np.arange(n_ev), perm_y]
+                    p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
+                    perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
+            else:
+                for p_i in range(n_perm):
+                    perm_y = rng.integers(0, 4, size=n_ev)
+                    p_att = spk_mat[np.arange(n_ev), perm_y]
+                    p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
+                    perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
             p_val = float((np.sum(perm_diffs >= obs_diff) + 1.0) / (n_perm + 1.0))
         else:
             p_val = 1.0
+        raw_pvals.append(p_val)
 
-        # 2. Time-reversal, circular shift, and window-shuffle negative controls on TRF predictions
-        ctrl_stats = {}
+        # Negative controls on outer-test residuals (operating strictly on valid samples per window)
+        ctrl_stats: dict[str, float] = {}
         if n_ev > 0:
-            res_ev = oof_win_resid[ev]
-            pred_ev = oof_win_att_pred[ev]
             shuf_order = rng.permutation(n_ev)
-            ctrl_map = {
-                "time_reversal": res_ev[:, ::-1],
-                "circular_shift": np.roll(res_ev, shift=t_len // 2, axis=1),
-                "window_shuffle": res_ev[shuf_order],
+            rev_rs, circ_rs, shuf_rs = [], [], []
+            for j, wi in enumerate(ev_idx):
+                res_w = oof_win_resid[t_name][int(wi)]
+                pred_w = oof_win_att_pred[t_name][int(wi)]
+                rev_rs.append(_pearson_r(res_w[::-1], pred_w))
+                circ_rs.append(_pearson_r(np.roll(res_w, shift=len(res_w) // 2), pred_w))
+                other_wi = int(ev_idx[shuf_order[j]])
+                res_other = oof_win_resid[t_name][other_wi]
+                mlen = min(len(res_other), len(pred_w))
+                shuf_rs.append(_pearson_r(res_other[:mlen], pred_w[:mlen]) if mlen >= 32 else 0.0)
+            ctrl_stats = {
+                "time_reversal": float(np.mean(rev_rs)),
+                "circular_shift": float(np.mean(circ_rs)),
+                "window_shuffle": float(np.mean(shuf_rs)),
             }
-            for cname, y_c in ctrl_map.items():
-                c_rs = [_pearson_r(y_c[j], pred_ev[j]) for j in range(n_ev)]
-                ctrl_stats[cname] = float(np.mean(c_rs))
         else:
             ctrl_stats = {"time_reversal": 0.0, "circular_shift": 0.0, "window_shuffle": 0.0}
 
         target_results[t_name] = {
-            "r_nuisance_mean": float(np.mean(oof_r_nuis)) if oof_r_nuis else 0.0,
-            "r_full_att_mean": float(np.mean(oof_r_att)) if oof_r_att else 0.0,
-            "delta_r_over_nuisance": float(np.mean(oof_r_att) - np.mean(oof_r_nuis)) if oof_r_att else 0.0,
-            "delta_r2_over_nuisance": float(np.mean(oof_r2_att) - np.mean(oof_r2_nuis)) if oof_r2_att else 0.0,
+            "n_windows_evaluated": int(n_ev),
+            "r_nuisance_mean": float(np.mean(oof_r_nuis[t_name])) if oof_r_nuis[t_name] else 0.0,
+            "r_full_att_mean": float(np.mean(oof_r_att[t_name])) if oof_r_att[t_name] else 0.0,
+            "delta_r_over_nuisance": float(np.mean(oof_r_att[t_name]) - np.mean(oof_r_nuis[t_name])) if oof_r_att[t_name] else 0.0,
+            "delta_r2_over_nuisance": float(np.mean(oof_r2_att[t_name]) - np.mean(oof_r2_nuis[t_name])) if oof_r2_att[t_name] else 0.0,
             "win_r_attended": float(np.mean(r_att_win)) if n_ev > 0 else 0.0,
             "win_r_unattended": float(np.mean(r_unatt_win)) if n_ev > 0 else 0.0,
             "att_minus_unatt_r": obs_diff,
+            "att_minus_unatt_ci95": [round(ci_lo, 5), round(ci_hi, 5)],
             "perm_p_value": p_val,
+            "perm_unit": perm_unit,
             "n_perm": int(n_perm),
             "trf_4way_acc": trf_4way_acc,
             "negative_controls_trf_r": ctrl_stats,
         }
 
+    fdr_pvals = _bh_fdr(raw_pvals)
+    for t_name, p_fdr in zip(target_order, fdr_pvals):
+        target_results[t_name]["perm_p_value_fdr"] = p_fdr
+
     return {
         "lag_mode": lag_mode,
         "lags_sec": [round(float(l / fs), 4) for l in lags],
+        "shared_variance_control_note": (
+            "Within-window `r_att - mean(r_unatt)` contrasts the attended speech stream "
+            "against the 3 co-present unattended speech streams from the same recording and "
+            "valid ocular samples, controlling for shared variance across the 4 correlated speech streams."
+        ),
         "targets": target_results,
     }
 
 
 def _build_synthetic_trf_data(n_win: int = 80, seed: int = 3803) -> dict[str, Any]:
-    """Synthetic dataset with planted ocular-speech tracking on gaze_speed & L_pupil."""
+    """Synthetic dataset with planted ocular-speech tracking on gaze2d_x & L_pupil."""
     rng = np.random.default_rng(seed)
     t_len = int(round(10.0 * TARGET_FS))
-    aud = np.abs(rng.normal(0.0, 1.0, size=(n_win, t_len, 4, 8))).astype(np.float32)
-    y_all = np.arange(n_win) % 4
+    aud = np.abs(rng.normal(0.0, 1.0, size=(n_win, t_len, 4))).astype(np.float32)
+    trial_ids = np.arange(n_win, dtype=np.int64) // 5
+    content_tid = np.array([f"c_{tid:03d}" for tid in trial_ids])
+    y_all = trial_ids % 4
     has_gaze = np.ones(n_win, dtype=bool)
     seq = np.zeros((n_win, t_len, len(CAUSAL_GAZE_CHANNELS)), dtype=np.float32)
     seq[:, :, _CH["gaze2d_valid"]] = 1.0
@@ -361,28 +536,37 @@ def _build_synthetic_trf_data(n_win: int = 80, seed: int = 3803) -> dict[str, An
 
     # Plant causal speech-tracking response at +125 ms (8 samples) into gaze2d_x and L_pupil
     for i in range(n_win):
-        env_i = np.mean(aud[i, :, y_all[i], :], axis=-1)
+        env_i = aud[i, :, y_all[i]]
         delayed = np.zeros(t_len, dtype=np.float64)
         delayed[8:] = env_i[:-8]
         seq[i, :, _CH["gaze2d_x"]] = (0.5 + 0.6 * delayed + rng.normal(0, 0.1, t_len)).astype(np.float32)
         seq[i, :, _CH["L_pupil"]] = (3.5 + 0.5 * delayed + rng.normal(0, 0.1, t_len)).astype(np.float32)
         seq[i, :, _CH["R_pupil"]] = (3.5 + rng.normal(0, 0.2, t_len)).astype(np.float32)
 
+    uniq_trials = np.unique(trial_ids)
     folds = []
-    fsz = n_win // 5
+    fsz = max(1, len(uniq_trials) // 5)
     for k in range(5):
-        te = list(range(k * fsz, (k + 1) * fsz))
-        rem = [i for i in range(n_win) if i not in te]
-        va = rem[:fsz]
-        tr = rem[fsz:]
+        te_t = set(uniq_trials[k * fsz:(k + 1) * fsz].tolist())
+        rem_t = [int(t) for t in uniq_trials if t not in te_t]
+        va_t = set(rem_t[:fsz])
+        tr_t = set(rem_t[fsz:])
         folds.append({
             "fold": k,
-            "train_gidx": tr,
-            "inner_val_gidx": va,
-            "calibration_gidx": va,
-            "outer_test_gidx": te,
+            "train_gidx": np.where(np.isin(trial_ids, list(tr_t)))[0].tolist(),
+            "inner_val_gidx": np.where(np.isin(trial_ids, list(va_t)))[0].tolist(),
+            "calibration_gidx": np.where(np.isin(trial_ids, list(va_t)))[0].tolist(),
+            "outer_test_gidx": np.where(np.isin(trial_ids, list(te_t)))[0].tolist(),
         })
-    return {"seq_causal": seq, "aud_4spk": aud, "y_all": y_all, "has_gaze": has_gaze, "folds": folds}
+    return {
+        "seq_causal": seq,
+        "aud_4spk": aud,
+        "y_all": y_all,
+        "has_gaze": has_gaze,
+        "trial_ids": trial_ids,
+        "content_tid": content_tid,
+        "folds": folds,
+    }
 
 
 def main() -> None:
@@ -401,12 +585,25 @@ def main() -> None:
         res_causal = run_trf_analysis(
             d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
             lag_mode="causal", n_perm=args.n_perm,
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
+        )
+        res_noncausal = run_trf_analysis(
+            d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
+            lag_mode="noncausal_only", n_perm=args.n_perm,
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
         )
         res_sym = run_trf_analysis(
             d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
             lag_mode="symmetric", n_perm=args.n_perm,
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
         )
-        out = {"causal": res_causal, "symmetric": res_sym}
+        out = {
+            "causal": res_causal,
+            "noncausal_only": res_noncausal,
+            "symmetric": res_sym,
+            "n_audio_trials_loaded": int(len(d["y_all"]) // 5),
+            "n_audio_trials_missing": 0,
+        }
         (args.out_dir / "stage3_8_speech_tracking_summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
         logger.info("Synthetic TRF smoke complete: gaze2d_x att_minus_unatt=%.4f (p=%.4f)",
                     res_causal["targets"]["gaze2d_x"]["att_minus_unatt_r"],
@@ -416,34 +613,65 @@ def main() -> None:
     if args.gaze_cache_npz is None or args.split_manifest is None or args.audio_cache_dir is None:
         raise ValueError("--gaze-cache-npz, --split-manifest, and --audio-cache-dir are required")
 
-    gz = np.load(args.gaze_cache_npz, allow_pickle=True)
+    with np.load(args.gaze_cache_npz, allow_pickle=True) as gz:
+        subjects = gz["subjects"].astype(np.int64)
+        content_tid = gz["content_tid"]
+        trial_ids = gz["trial_ids"].astype(np.int64)
+        seq_causal = gz["seq_causal"]
+        y_all = gz["y_all"].astype(np.int64)
+        has_gaze = gz["has_gaze"].astype(bool)
     manifest = json.loads(args.split_manifest.read_text(encoding="utf-8"))
-    subjects = gz["subjects"].astype(np.int64)
-    content_tid = gz["content_tid"]
     n_win = len(subjects)
-    t_len = gz["seq_causal"].shape[1]
-    aud_4spk = np.zeros((n_win, t_len, 4, 8), dtype=np.float32)
+    t_len = seq_causal.shape[1]
+    aud_4spk = np.zeros((n_win, t_len, 4), dtype=np.float32)
 
+    n_trials_expected = n_win // 5
+    n_loaded = 0
+    n_missing = 0
     for i in range(0, n_win, 5):
         sid = f"S{int(subjects[i]):02d}"
         tid = str(content_tid[i])
         npz_p = args.audio_cache_dir / f"{sid}_{tid}.npz"
         if npz_p.exists():
-            az = np.load(npz_p, allow_pickle=False)
-            for k in range(4):
-                aud_4spk[i:i + 5, :, k, :] = az[f"aud_w_{k}"]
+            with np.load(npz_p, allow_pickle=False) as az:
+                for k in range(4):
+                    aud_4spk[i:i + 5, :, k] = np.mean(az[f"aud_w_{k}"], axis=-1, dtype=np.float32)
+            n_loaded += 1
+        else:
+            n_missing += 1
+
+    if n_loaded == 0:
+        raise FileNotFoundError(f"Loaded 0 audio cache files from {args.audio_cache_dir} (expected {n_trials_expected})")
+    if n_loaded < 0.95 * n_trials_expected:
+        raise RuntimeError(
+            f"Loaded only {n_loaded}/{n_trials_expected} audio cache trials from {args.audio_cache_dir} "
+            f"(< 95% completeness threshold; missing={n_missing})."
+        )
 
     res_causal = run_trf_analysis(
-        gz["seq_causal"], aud_4spk, gz["y_all"].astype(np.int64), gz["has_gaze"].astype(bool),
-        manifest["folds"], lag_mode="causal", n_perm=args.n_perm,
+        seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
+        lag_mode="causal", n_perm=args.n_perm,
+        trial_ids=trial_ids, content_tid=content_tid,
+    )
+    res_noncausal = run_trf_analysis(
+        seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
+        lag_mode="noncausal_only", n_perm=args.n_perm,
+        trial_ids=trial_ids, content_tid=content_tid,
     )
     res_sym = run_trf_analysis(
-        gz["seq_causal"], aud_4spk, gz["y_all"].astype(np.int64), gz["has_gaze"].astype(bool),
-        manifest["folds"], lag_mode="symmetric", n_perm=args.n_perm,
+        seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
+        lag_mode="symmetric", n_perm=args.n_perm,
+        trial_ids=trial_ids, content_tid=content_tid,
     )
-    out = {"causal": res_causal, "symmetric": res_sym}
+    out = {
+        "causal": res_causal,
+        "noncausal_only": res_noncausal,
+        "symmetric": res_sym,
+        "n_audio_trials_loaded": int(n_loaded),
+        "n_audio_trials_missing": int(n_missing),
+    }
     (args.out_dir / "stage3_8_speech_tracking_summary.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-    logger.info("Ocular speech tracking complete. Saved to %s", args.out_dir)
+    logger.info("Ocular speech tracking complete (%d/%d audio trials). Saved to %s", n_loaded, n_trials_expected, args.out_dir)
 
 
 if __name__ == "__main__":

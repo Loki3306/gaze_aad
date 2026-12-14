@@ -11,7 +11,7 @@ from src.preprocessing.gaze_features import (
     extract_window_gaze_features,
     select_feature_groups,
 )
-from src.preprocessing.gaze_preprocessing import CAUSAL_GAZE_CHANNELS
+from src.preprocessing.gaze_preprocessing import CAUSAL_GAZE_CHANNELS, preprocess_gaze_causal
 
 _CH = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
 
@@ -70,3 +70,72 @@ def test_fixation_and_saccade_detection() -> None:
     assert f_fix[sacc_idx] == 0.0
     assert f_sacc[sacc_idx] >= 2.0
     assert f_sacc[asym_idx] > 0.0  # rightward saccades
+
+
+def _make_50hz_steady_trial() -> dict:
+    t = np.arange(-0.5, 30.1, 0.02)
+    n = len(t)
+    return {
+        "has_gaze": True,
+        "t": t,
+        "t_rel": t,
+        "gaze2d": np.column_stack([np.full(n, 0.4), np.full(n, 0.5)]),
+        "gaze3d": np.column_stack([np.zeros(n), np.zeros(n), np.ones(n)]),
+        "L_pupil": np.full(n, 3.5),
+        "R_pupil": np.full(n, 3.5),
+    }
+
+
+def test_b2_blink_burst_detected_when_zoh_held_and_not_counted_as_fixation() -> None:
+    clean_trial = _make_50hz_steady_trial()
+    clean_out = preprocess_gaze_causal(clean_trial, max_hold_sec=0.5)
+    f_clean = extract_window_gaze_features(clean_out["seq_w"][0])
+
+    # Inject a 200 ms blink burst: 10 consecutive missing samples at 50 Hz (dt=0.02s)
+    blink_trial = {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in clean_trial.items()}
+    t = blink_trial["t_rel"]
+    start_idx = int(np.argmin(np.abs(t - 4.0)))
+    blink_slice = slice(start_idx, start_idx + 10)
+    blink_trial["gaze2d"][blink_slice] = np.nan
+    blink_trial["gaze3d"][blink_slice] = np.nan
+    blink_trial["L_pupil"][blink_slice] = np.nan
+    blink_trial["R_pupil"][blink_slice] = np.nan
+
+    blink_out = preprocess_gaze_causal(blink_trial, max_hold_sec=0.5)
+    win0 = blink_out["seq_w"][0]
+    # Even when ZOH holds validity == 1.0 across the 200 ms blink at max_hold_sec=0.5:
+    assert np.all(win0[:, _CH["gaze2d_valid"]] == 1.0)
+
+    f_blink = extract_window_gaze_features(win0)
+    blink_cnt_idx = GAZE_FEATURE_NAMES.index("blink_burst_count")
+    fix_cnt_idx = GAZE_FEATURE_NAMES.index("fix_count")
+    fix_frac_idx = GAZE_FEATURE_NAMES.index("fix_frac")
+
+    assert f_blink[blink_cnt_idx] >= 1.0
+    # Blink splits the steady gaze trial into two separate fixations rather than counting as a fixation
+    assert f_clean[fix_cnt_idx] == 1.0
+    assert f_blink[fix_cnt_idx] >= 2.0
+    assert f_blink[fix_frac_idx] < f_clean[fix_frac_idx] - 0.01
+
+
+def test_b2_all_nan_pupils_preserve_g3_fixation() -> None:
+    trial = _make_50hz_steady_trial()
+    trial["L_pupil"][:] = np.nan
+    trial["R_pupil"][:] = np.nan
+
+    out = preprocess_gaze_causal(trial, max_hold_sec=0.5)
+    f = extract_window_gaze_features(out["seq_w"][0])
+
+    lp_v_idx = GAZE_FEATURE_NAMES.index("L_pupil_valid_frac")
+    rp_v_idx = GAZE_FEATURE_NAMES.index("R_pupil_valid_frac")
+    g2_v_idx = GAZE_FEATURE_NAMES.index("gaze2d_valid_frac")
+    gap_max_idx = GAZE_FEATURE_NAMES.index("gap_max_sec")
+    fix_cnt_idx = GAZE_FEATURE_NAMES.index("fix_count")
+    fix_frac_idx = GAZE_FEATURE_NAMES.index("fix_frac")
+
+    assert f[lp_v_idx] == 0.0
+    assert f[rp_v_idx] == 0.0
+    assert f[g2_v_idx] == 1.0
+    assert f[gap_max_idx] <= 0.025
+    assert f[fix_cnt_idx] >= 1.0
+    assert f[fix_frac_idx] > 0.9

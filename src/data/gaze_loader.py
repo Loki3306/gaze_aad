@@ -64,6 +64,17 @@ def _safe_col(df: pd.DataFrame, col: str, n: int) -> np.ndarray:
     return np.full(n, np.nan, dtype=np.float64)
 
 
+def _first_finite_by_group(vals: np.ndarray, group_ids: np.ndarray, n_groups: int) -> np.ndarray:
+    """For sorted duplicate-timestamp groups, pick the first finite value per group."""
+    out = np.full(n_groups, np.nan, dtype=np.float64)
+    fin_idx = np.flatnonzero(np.isfinite(vals))
+    if len(fin_idx) > 0:
+        _, first_pos = np.unique(group_ids[fin_idx], return_index=True)
+        sel = fin_idx[first_pos]
+        out[group_ids[sel]] = vals[sel]
+    return out
+
+
 def load_gaze_trial(
     subject_id: str,
     trial_id: str,
@@ -77,19 +88,27 @@ def load_gaze_trial(
 ) -> dict[str, Any]:
     """Load a single MAESTRO gaze Parquet trial and align timestamps.
 
+    Drops rows with non-finite `t`, stable-sorts (`kind="mergesort"`) if
+    timestamps are non-monotonic, and deduplicates identical timestamps by
+    keeping the first finite value per channel without overwriting finite
+    data with NaN.
+
     Returns a dictionary containing:
       - `has_gaze`: bool
       - `subject_id`, `trial_id`, `relative_path`
       - `columns_present`: list[str]
       - `missing_standard_columns`: list[str]
       - `extra_columns`: list[str]
-      - `t`: float64 (N,) raw Tobii timestamps
+      - `t`: float64 (N,) raw Tobii timestamps (cleaned, monotonic, deduplicated)
       - `t_rel`: float64 (N,) seconds relative to `anchor_unix` (official `gaze_trim_sec` aligned)
       - `t_rel_unix`: float64 (N,) `(tobii_recording_start_unix + t) - anchor_unix`
       - `gaze2d`: float64 (N, 2) `[gaze2d_x, gaze2d_y]`
       - `gaze3d`: float64 (N, 3) `[gaze3d_x, gaze3d_y, gaze3d_z]`
       - `L_pupil`: float64 (N,)
       - `R_pupil`: float64 (N,)
+      - `n_non_finite_t`: int
+      - `n_duplicate_t`: int
+      - `was_non_monotonic`: bool
       - `timing`: TrialTimingInfo | None
       - `error`: str | None
     """
@@ -110,7 +129,13 @@ def load_gaze_trial(
         except Exception:
             timing = None
 
-    def _empty_result(err: str | None = None) -> dict[str, Any]:
+    def _empty_result(
+        err: str | None = None,
+        *,
+        n_non_finite_t: int = 0,
+        n_duplicate_t: int = 0,
+        was_non_monotonic: bool = False,
+    ) -> dict[str, Any]:
         z0 = np.zeros(0, dtype=np.float64)
         return {
             "has_gaze": False,
@@ -127,6 +152,9 @@ def load_gaze_trial(
             "gaze3d": np.zeros((0, 3), dtype=np.float64),
             "L_pupil": z0,
             "R_pupil": z0,
+            "n_non_finite_t": n_non_finite_t,
+            "n_duplicate_t": n_duplicate_t,
+            "was_non_monotonic": was_non_monotonic,
             "timing": timing,
             "error": err,
         }
@@ -157,16 +185,6 @@ def load_gaze_trial(
         return _empty_result("empty_or_missing_t")
 
     t_raw = pd.to_numeric(df["t"], errors="coerce").to_numpy(dtype=np.float64)
-    if timing is not None and timing.gaze_trim_sec is not None:
-        t_rel = t_raw - float(timing.gaze_trim_sec)
-    else:
-        t_rel = t_raw - float(t_raw[0]) if np.isfinite(t_raw[0]) else t_raw.copy()
-
-    if timing is not None and timing.tobii_recording_start_unix is not None:
-        t_rel_unix = (float(timing.tobii_recording_start_unix) + t_raw) - float(timing.anchor_unix)
-    else:
-        t_rel_unix = t_rel.copy()
-
     gaze2d = np.column_stack([
         _safe_col(df, "gaze2d_x", n),
         _safe_col(df, "gaze2d_y", n),
@@ -178,6 +196,59 @@ def load_gaze_trial(
     ])
     l_pupil = _safe_col(df, "L_pupil", n)
     r_pupil = _safe_col(df, "R_pupil", n)
+
+    # 1) Drop rows with non-finite timestamps
+    fin_t = np.isfinite(t_raw)
+    n_non_finite_t = int(np.sum(~fin_t))
+    if not np.any(fin_t):
+        return _empty_result("all_non_finite_t", n_non_finite_t=n_non_finite_t)
+    if n_non_finite_t > 0:
+        t_raw = t_raw[fin_t]
+        gaze2d = gaze2d[fin_t]
+        gaze3d = gaze3d[fin_t]
+        l_pupil = l_pupil[fin_t]
+        r_pupil = r_pupil[fin_t]
+
+    # 2) Check monotonicity and stable-sort if non-monotonic
+    was_non_monotonic = bool(len(t_raw) > 1 and np.any(np.diff(t_raw) < 0))
+    if was_non_monotonic:
+        order = np.argsort(t_raw, kind="mergesort")
+        t_raw = t_raw[order]
+        gaze2d = gaze2d[order]
+        gaze3d = gaze3d[order]
+        l_pupil = l_pupil[order]
+        r_pupil = r_pupil[order]
+
+    # 3) Deduplicate identical timestamps (keep first finite value per column)
+    n_duplicate_t = 0
+    if len(t_raw) > 1:
+        is_new = np.concatenate(([True], np.diff(t_raw) > 0))
+        n_unique = int(np.sum(is_new))
+        n_duplicate_t = int(len(t_raw) - n_unique)
+        if n_duplicate_t > 0:
+            group_ids = np.cumsum(is_new) - 1
+            t_raw = t_raw[is_new]
+            gaze2d = np.column_stack([
+                _first_finite_by_group(gaze2d[:, 0], group_ids, n_unique),
+                _first_finite_by_group(gaze2d[:, 1], group_ids, n_unique),
+            ])
+            gaze3d = np.column_stack([
+                _first_finite_by_group(gaze3d[:, 0], group_ids, n_unique),
+                _first_finite_by_group(gaze3d[:, 1], group_ids, n_unique),
+                _first_finite_by_group(gaze3d[:, 2], group_ids, n_unique),
+            ])
+            l_pupil = _first_finite_by_group(l_pupil, group_ids, n_unique)
+            r_pupil = _first_finite_by_group(r_pupil, group_ids, n_unique)
+
+    if timing is not None and timing.gaze_trim_sec is not None:
+        t_rel = t_raw - float(timing.gaze_trim_sec)
+    else:
+        t_rel = t_raw - float(t_raw[0])
+
+    if timing is not None and timing.tobii_recording_start_unix is not None:
+        t_rel_unix = (float(timing.tobii_recording_start_unix) + t_raw) - float(timing.anchor_unix)
+    else:
+        t_rel_unix = t_rel.copy()
 
     missing_std = [c for c in STANDARD_GAZE_COLS if c not in cols]
     extra_cols = [c for c in cols if c not in STANDARD_GAZE_COLS]
@@ -197,6 +268,9 @@ def load_gaze_trial(
         "gaze3d": gaze3d,
         "L_pupil": l_pupil,
         "R_pupil": r_pupil,
+        "n_non_finite_t": n_non_finite_t,
+        "n_duplicate_t": n_duplicate_t,
+        "was_non_monotonic": was_non_monotonic,
         "timing": timing,
         "error": None,
     }
