@@ -412,7 +412,12 @@ def _train_group_5seed(
     j_te = {k: np.zeros((n_total, 4 if k == "joint" else 2), dtype=np.float64) for k in ("joint", "hemi", "ecc")}
     j_te_zero_imu = {k: np.zeros((n_total, 4 if k == "joint" else 2), dtype=np.float64) for k in ("joint", "hemi", "ecc")}
 
-    for seed in seeds:
+    use_amp = device.type == "cuda"
+    if use_amp:
+        torch.backends.cudnn.benchmark = True
+
+    for s_idx, seed in enumerate(seeds, 1):
+        t_seed = time.time()
         for mf in manifest["folds"]:
             fnum = int(mf["fold"])
             _seed_all(int(seed) + fnum * 1000)
@@ -464,6 +469,7 @@ def _train_group_5seed(
 
             opt_i = torch.optim.AdamW(imu_net.parameters(), lr=1.5e-3, weight_decay=2e-2)
             sch_i = torch.optim.lr_scheduler.CosineAnnealingLR(opt_i, T_max=max(1, pre_ep_imu), eta_min=7.5e-5)
+            scaler_i = torch.amp.GradScaler("cuda", enabled=use_amp)
             bce, bst, bad = float("inf"), copy.deepcopy(imu_net.state_dict()), 0
             for _ in range(pre_ep_imu):
                 imu_net.train()
@@ -473,18 +479,21 @@ def _train_group_5seed(
                     sb, fb, mb = s_tr_i_t[idx_b], f_tr_i_t[idx_b], m_tr_i_t[idx_b]
                     yb, hb, cb = y_ti_t[idx_b], h_ti_t[idx_b], e_ti_t[idx_b]
                     opt_i.zero_grad(set_to_none=True)
-                    o = imu_net(sb, fb, has_imu=mb)
-                    loss = F.cross_entropy(o["logits_spk"], yb, label_smoothing=0.05) + 0.3 * (
-                        0.5 * F.cross_entropy(o["logits_hemi"], hb) + 0.5 * F.cross_entropy(o["logits_ecc"], cb)
-                    )
-                    loss.backward()
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        o = imu_net(sb, fb, has_imu=mb)
+                        loss = F.cross_entropy(o["logits_spk"], yb, label_smoothing=0.05) + 0.3 * (
+                            0.5 * F.cross_entropy(o["logits_hemi"], hb) + 0.5 * F.cross_entropy(o["logits_ecc"], cb)
+                        )
+                    scaler_i.scale(loss).backward()
+                    scaler_i.unscale_(opt_i)
                     nn.utils.clip_grad_norm_(imu_net.parameters(), 1.0)
-                    opt_i.step()
+                    scaler_i.step(opt_i)
+                    scaler_i.update()
                 sch_i.step()
                 imu_net.eval()
-                with torch.inference_mode():
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                     iv_logits = imu_net(s_iv_i_t, f_iv_i_t, has_imu=m_iv_i_t)["logits_spk"]
-                    ce = float(F.cross_entropy(iv_logits, y_ivi_t).item() / np.log(2.0))
+                    ce = float(F.cross_entropy(iv_logits.float(), y_ivi_t).item() / np.log(2.0))
                 if ce < bce - 1e-5:
                     bce, bst, bad = ce, copy.deepcopy(imu_net.state_dict()), 0
                 else:
@@ -506,6 +515,7 @@ def _train_group_5seed(
             head_params = [pt for pt in jnet.parameters() if id(pt) not in enc_ids]
             opt_j = torch.optim.AdamW([{"params": enc_params, "lr": 3e-4}, {"params": head_params, "lr": 1.5e-3}], weight_decay=2e-2)
             sch_j = torch.optim.lr_scheduler.CosineAnnealingLR(opt_j, T_max=max(1, ft_ep), eta_min=5e-5)
+            scaler_j = torch.amp.GradScaler("cuda", enabled=use_amp)
 
             e_tr_t = torch.from_numpy(eeg_all[tr_idx]).to(device)
             s_tr_t = torch.from_numpy(s_tr).to(device)
@@ -533,21 +543,24 @@ def _train_group_5seed(
                     di = torch.rand(eb.shape[0], device=device) < 0.20
                     de = (torch.rand(eb.shape[0], device=device) < 0.15) & (~di)
                     opt_j.zero_grad(set_to_none=True)
-                    o = jnet(eb * (~de).float().view(-1, 1, 1), sb, fb, has_imu=mb * (~di).float())
-                    loss = F.cross_entropy(o["logits_joint"], yb, label_smoothing=0.05) + 0.25 * F.cross_entropy(o["logits_hemi"], hb) + 0.35 * F.cross_entropy(o["logits_ecc"], cb)
-                    if torch.any(~de):
-                        loss = loss + 0.15 * F.cross_entropy(o["logits_eeg_aux"][~de], yb[~de])
-                    vi = mb * (~di).float() > 0.5
-                    if torch.any(vi):
-                        loss = loss + 0.15 * F.cross_entropy(o["logits_imu_aux"][vi], yb[vi])
-                    loss.backward()
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        o = jnet(eb * (~de).float().view(-1, 1, 1), sb, fb, has_imu=mb * (~di).float())
+                        loss = F.cross_entropy(o["logits_joint"], yb, label_smoothing=0.05) + 0.25 * F.cross_entropy(o["logits_hemi"], hb) + 0.35 * F.cross_entropy(o["logits_ecc"], cb)
+                        if torch.any(~de):
+                            loss = loss + 0.15 * F.cross_entropy(o["logits_eeg_aux"][~de], yb[~de])
+                        vi = mb * (~di).float() > 0.5
+                        if torch.any(vi):
+                            loss = loss + 0.15 * F.cross_entropy(o["logits_imu_aux"][vi], yb[vi])
+                    scaler_j.scale(loss).backward()
+                    scaler_j.unscale_(opt_j)
                     nn.utils.clip_grad_norm_(jnet.parameters(), 1.0)
-                    opt_j.step()
+                    scaler_j.step(opt_j)
+                    scaler_j.update()
                 sch_j.step()
                 jnet.eval()
-                with torch.inference_mode():
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                     iv_j_logits = jnet(e_iv_t, s_iv_t, f_iv_t, has_imu=m_iv_t)["logits_joint"]
-                    ce = float(F.cross_entropy(iv_j_logits, y_iv_t).item() / np.log(2.0))
+                    ce = float(F.cross_entropy(iv_j_logits.float(), y_iv_t).item() / np.log(2.0))
                 if ce < bce - 1e-5:
                     bce, bst, bad = ce, copy.deepcopy(jnet.state_dict()), 0
                 else:
@@ -570,8 +583,9 @@ def _train_group_5seed(
                 j_cal[fnum][k] += jc[k] / nj
                 j_te[k][te_idx] += jt[k] / nj
                 j_te_zero_imu[k][te_idx] += jt_z[k] / nj
+        logger.info("[%s] seed=%d (%d/%d) complete in %.1fs", group_name, seed, s_idx, len(seeds), time.time() - t_seed)
 
-    logger.info("[%s] 5-seed training complete.", group_name)
+    logger.info("[%s] %d-seed training complete.", group_name, len(seeds))
     return {"i_cal": i_cal, "i_te": i_te, "j_cal": j_cal, "j_te": j_te, "j_te_zero_imu": j_te_zero_imu}
 
 
@@ -1037,9 +1051,23 @@ def main(argv: list[str] | None = None) -> None:
     )
     rich_res = fit_eval_richeeg96_split_locked(eeg_all, y_all, manifest)
 
-    # 3. Train & evaluate each IMU ablation group
+    # 3. Train & evaluate each IMU ablation group (with incremental group cache)
     raw_evals: dict[str, dict[str, Any]] = {}
+    seed_tag = "_".join(str(s) for s in args.seeds)
+    gcache_dir = out_dir / "group_cache"
     for g in groups:
+        gcache_p = gcache_dir / f"{g}_s{seed_tag}.json"
+        if not args.synthetic_smoke and gcache_p.exists():
+            cached_ev = json.loads(gcache_p.read_text(encoding="utf-8"))
+            raw_evals[g] = {
+                "imu8": cached_ev["imu8"],
+                "m1v2": cached_ev["m1v2"],
+                "warmjoint": cached_ev["warmjoint"],
+                "ok_4": np.asarray(cached_ev["ok_4"], dtype=np.float64),
+                "ok_zero": np.asarray(cached_ev["ok_zero"], dtype=np.float64),
+            }
+            logger.info("[%s] Loaded from group cache -> %s", g, gcache_p)
+            continue
         sv2_g, fv2_g = apply_imu_group_mask(sv2, fv2, g)
         tr_res = _train_group_5seed(
             group_name=g,
@@ -1057,7 +1085,7 @@ def main(argv: list[str] | None = None) -> None:
             patience=int(args.patience),
             batch_size=int(args.batch_size),
         )
-        raw_evals[g] = _calibrate_and_eval_group(
+        ev_g = _calibrate_and_eval_group(
             manifest=manifest,
             y_all=y_all,
             has_imu=has_imu,
@@ -1073,6 +1101,21 @@ def main(argv: list[str] | None = None) -> None:
             group_res=tr_res,
             n_boot=int(args.n_boot),
         )
+        raw_evals[g] = ev_g
+        if not args.synthetic_smoke:
+            gcache_dir.mkdir(parents=True, exist_ok=True)
+            gcache_p.write_text(
+                json.dumps(
+                    {
+                        "imu8": ev_g["imu8"],
+                        "m1v2": ev_g["m1v2"],
+                        "warmjoint": ev_g["warmjoint"],
+                        "ok_4": ev_g["ok_4"].tolist(),
+                        "ok_zero": ev_g["ok_zero"].tolist(),
+                    }
+                ),
+                encoding="utf-8",
+            )
 
     # 4. If running as a multi-GPU worker, serialize raw_evals + lagged_corr and return early
     gm_clusters = content_tid[has_imu]
