@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -443,30 +444,34 @@ def _train_group_5seed(
             yt_r, y_iv, y_ivi = y_all[tr_idx], y_all[iv_idx], y_all[iv_i]
             h_tr, h_iv, h_ca, h_te = [has_imu[x].astype(np.float32) for x in (tr_idx, iv_idx, cal_idx, te_idx)]
 
-            # 1. Pretrain M1v2_g on train_52 ONLY
+            # 1. Pretrain M1v2_g on train_52 ONLY (GPU-resident tensors: zero DataLoader/H2D overhead)
             imu_net = DualPathCausalIMUTCN(
                 slow_in_ch=sv2_g.shape[-1], fast_in_ch=fv2_g.shape[-1], path_dim=16, embed_dim=16, dropout=0.30
             ).to(device)
             y_ti = y_all[tr_iv]
-            dl_i = DataLoader(
-                TensorDataset(
-                    torch.from_numpy(s_tr_i),
-                    torch.from_numpy(f_tr_i),
-                    torch.from_numpy(np.ones(len(tr_iv), dtype=np.float32)),
-                    torch.from_numpy(y_ti),
-                    torch.from_numpy(HEMI_OF_SPK[y_ti]),
-                    torch.from_numpy(ECC_OF_SPK[y_ti]),
-                ),
-                batch_size=batch_size,
-                shuffle=True,
-            )
+            s_tr_i_t = torch.from_numpy(s_tr_i).to(device)
+            f_tr_i_t = torch.from_numpy(f_tr_i).to(device)
+            m_tr_i_t = torch.ones(len(tr_iv), dtype=torch.float32, device=device)
+            y_ti_t = torch.from_numpy(y_ti).to(device)
+            h_ti_t = torch.from_numpy(HEMI_OF_SPK[y_ti]).to(device)
+            e_ti_t = torch.from_numpy(ECC_OF_SPK[y_ti]).to(device)
+            n_tr_i = len(tr_iv)
+
+            s_iv_i_t = torch.from_numpy(s_iv_i).to(device)
+            f_iv_i_t = torch.from_numpy(f_iv_i).to(device)
+            m_iv_i_t = torch.ones(len(iv_i), dtype=torch.float32, device=device)
+            y_ivi_t = torch.from_numpy(y_ivi).to(device)
+
             opt_i = torch.optim.AdamW(imu_net.parameters(), lr=1.5e-3, weight_decay=2e-2)
             sch_i = torch.optim.lr_scheduler.CosineAnnealingLR(opt_i, T_max=max(1, pre_ep_imu), eta_min=7.5e-5)
             bce, bst, bad = float("inf"), copy.deepcopy(imu_net.state_dict()), 0
             for _ in range(pre_ep_imu):
                 imu_net.train()
-                for sb, fb, mb, yb, hb, cb in dl_i:
-                    sb, fb, mb, yb, hb, cb = sb.to(device), fb.to(device), mb.to(device), yb.to(device), hb.to(device), cb.to(device)
+                perm_i = torch.randperm(n_tr_i, device=device)
+                for b0 in range(0, n_tr_i, batch_size):
+                    idx_b = perm_i[b0 : b0 + batch_size]
+                    sb, fb, mb = s_tr_i_t[idx_b], f_tr_i_t[idx_b], m_tr_i_t[idx_b]
+                    yb, hb, cb = y_ti_t[idx_b], h_ti_t[idx_b], e_ti_t[idx_b]
                     opt_i.zero_grad(set_to_none=True)
                     o = imu_net(sb, fb, has_imu=mb)
                     loss = F.cross_entropy(o["logits_spk"], yb, label_smoothing=0.05) + 0.3 * (
@@ -476,8 +481,10 @@ def _train_group_5seed(
                     nn.utils.clip_grad_norm_(imu_net.parameters(), 1.0)
                     opt_i.step()
                 sch_i.step()
-                vp = np.clip(_softmax(_pred3(imu_net, (s_iv_i, f_iv_i, np.ones(len(iv_i), dtype=np.float32)), "imu", device)["spk"]), 1e-12, 1.0)
-                ce = float(-np.mean(np.log2(vp[np.arange(len(y_ivi)), y_ivi])))
+                imu_net.eval()
+                with torch.inference_mode():
+                    iv_logits = imu_net(s_iv_i_t, f_iv_i_t, has_imu=m_iv_i_t)["logits_spk"]
+                    ce = float(F.cross_entropy(iv_logits, y_ivi_t).item() / np.log(2.0))
                 if ce < bce - 1e-5:
                     bce, bst, bad = ce, copy.deepcopy(imu_net.state_dict()), 0
                 else:
@@ -487,7 +494,7 @@ def _train_group_5seed(
             imu_net.load_state_dict(bst)
             imu_net.eval()
 
-            # 2. Warm-start WarmJoint_g from frozen BiEEG encoder + M1v2_g
+            # 2. Warm-start WarmJoint_g from frozen BiEEG encoder + M1v2_g (GPU-resident tensors)
             jnet = JointTemporalCrossModalNet(
                 slow_in_ch=sv2_g.shape[-1], fast_in_ch=fv2_g.shape[-1], eeg_hemi_dim=12, imu_path_dim=16, token_dim=24, dropout=0.30
             ).to(device)
@@ -499,25 +506,30 @@ def _train_group_5seed(
             head_params = [pt for pt in jnet.parameters() if id(pt) not in enc_ids]
             opt_j = torch.optim.AdamW([{"params": enc_params, "lr": 3e-4}, {"params": head_params, "lr": 1.5e-3}], weight_decay=2e-2)
             sch_j = torch.optim.lr_scheduler.CosineAnnealingLR(opt_j, T_max=max(1, ft_ep), eta_min=5e-5)
-            dl_j = DataLoader(
-                TensorDataset(
-                    torch.from_numpy(eeg_all[tr_idx]),
-                    torch.from_numpy(s_tr),
-                    torch.from_numpy(f_tr),
-                    torch.from_numpy(h_tr),
-                    torch.from_numpy(yt_r),
-                    torch.from_numpy(HEMI_OF_SPK[yt_r]),
-                    torch.from_numpy(ECC_OF_SPK[yt_r]),
-                ),
-                batch_size=batch_size,
-                shuffle=True,
-            )
+
+            e_tr_t = torch.from_numpy(eeg_all[tr_idx]).to(device)
+            s_tr_t = torch.from_numpy(s_tr).to(device)
+            f_tr_t = torch.from_numpy(f_tr).to(device)
+            m_tr_t = torch.from_numpy(h_tr).to(device)
+            y_tr_t = torch.from_numpy(yt_r).to(device)
+            hy_tr_t = torch.from_numpy(HEMI_OF_SPK[yt_r]).to(device)
+            ey_tr_t = torch.from_numpy(ECC_OF_SPK[yt_r]).to(device)
+            n_tr_j = len(tr_idx)
+
+            e_iv_t = torch.from_numpy(eeg_all[iv_idx]).to(device)
+            s_iv_t = torch.from_numpy(s_iv).to(device)
+            f_iv_t = torch.from_numpy(f_iv).to(device)
+            m_iv_t = torch.from_numpy(h_iv).to(device)
+            y_iv_t = torch.from_numpy(y_iv).to(device)
+
             bce, bst, bad = float("inf"), copy.deepcopy(jnet.state_dict()), 0
             for _ in range(ft_ep):
                 jnet.train()
-                for eb, sb, fb, mb, yb, hb, cb in dl_j:
-                    eb, sb, fb, mb = eb.to(device), sb.to(device), fb.to(device), mb.to(device)
-                    yb, hb, cb = yb.to(device), hb.to(device), cb.to(device)
+                perm_j = torch.randperm(n_tr_j, device=device)
+                for b0 in range(0, n_tr_j, batch_size):
+                    idx_b = perm_j[b0 : b0 + batch_size]
+                    eb, sb, fb, mb = e_tr_t[idx_b], s_tr_t[idx_b], f_tr_t[idx_b], m_tr_t[idx_b]
+                    yb, hb, cb = y_tr_t[idx_b], hy_tr_t[idx_b], ey_tr_t[idx_b]
                     di = torch.rand(eb.shape[0], device=device) < 0.20
                     de = (torch.rand(eb.shape[0], device=device) < 0.15) & (~di)
                     opt_j.zero_grad(set_to_none=True)
@@ -532,8 +544,10 @@ def _train_group_5seed(
                     nn.utils.clip_grad_norm_(jnet.parameters(), 1.0)
                     opt_j.step()
                 sch_j.step()
-                vp = np.clip(_softmax(_pred3(jnet, (eeg_all[iv_idx], s_iv, f_iv, h_iv), "joint", device)["joint"]), 1e-12, 1.0)
-                ce = float(-np.mean(np.log2(vp[np.arange(len(y_iv)), y_iv])))
+                jnet.eval()
+                with torch.inference_mode():
+                    iv_j_logits = jnet(e_iv_t, s_iv_t, f_iv_t, has_imu=m_iv_t)["logits_joint"]
+                    ce = float(F.cross_entropy(iv_j_logits, y_iv_t).item() / np.log(2.0))
                 if ce < bce - 1e-5:
                     bce, bst, bad = ce, copy.deepcopy(jnet.state_dict()), 0
                 else:
@@ -803,6 +817,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--groups", type=str, nargs="*", default=None)
     p.add_argument("--synthetic-smoke", action="store_true")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--worker-out-json", type=Path, default=None)
     args = p.parse_args(argv)
 
     groups = list(args.groups) if args.groups else list(IMU_ABLATION_GROUPS.keys())
@@ -813,6 +828,97 @@ def main(argv: list[str] | None = None) -> None:
     device = torch.device(args.device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if (
+        args.worker_out_json is None
+        and not args.synthetic_smoke
+        and device.type == "cuda"
+        and args.device == "cuda"
+        and torch.cuda.device_count() >= 2
+        and len(groups) >= 2
+    ):
+        n_gpus = min(torch.cuda.device_count(), len(groups))
+        logger.info("Detected %d CUDA GPUs; running %d ablation groups in parallel across GPUs.", n_gpus, len(groups))
+        w_dir = Path(tempfile.mkdtemp(prefix="stage3_7_gpu_workers_"))
+        procs: list[tuple[int, Path, subprocess.Popen[str]]] = []
+        for gi in range(n_gpus):
+            sub_groups = groups[gi::n_gpus]
+            w_json = w_dir / f"worker_gpu{gi}.json"
+            cmd = [
+                sys.executable,
+                "-u",
+                str(Path(__file__).resolve()),
+                "--freeze-dir", str(args.freeze_dir),
+                "--imu-seq-npz", str(args.imu_seq_npz),
+                "--cache-dir", str(args.cache_dir),
+                "--out-dir", str(out_dir),
+                "--seeds", *[str(s) for s in args.seeds],
+                "--pre-ep-imu", str(args.pre_ep_imu),
+                "--ft-ep", str(args.ft_ep),
+                "--patience", str(args.patience),
+                "--batch-size", str(args.batch_size),
+                "--n-boot", str(args.n_boot),
+                "--groups", *sub_groups,
+                "--device", "cuda",
+                "--worker-out-json", str(w_json),
+            ]
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(gi)
+            procs.append((gi, w_json, subprocess.Popen(cmd, env=env)))
+        for gi, _, proc in procs:
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"GPU worker {gi} failed with exit code {rc}")
+        raw_evals: dict[str, dict[str, Any]] = {}
+        lagged_corr: dict[str, Any] = {}
+        gm_clusters: np.ndarray | None = None
+        for gi, w_json, _ in procs:
+            payload = json.loads(w_json.read_text(encoding="utf-8"))
+            if gi == 0:
+                lagged_corr = payload["lagged_corr"]
+                gm_clusters = np.asarray(payload["gm_clusters"], dtype=str)
+            for g, ev in payload["raw_evals"].items():
+                raw_evals[g] = {
+                    "imu8": ev["imu8"],
+                    "m1v2": ev["m1v2"],
+                    "warmjoint": ev["warmjoint"],
+                    "ok_4": np.asarray(ev["ok_4"], dtype=np.float64),
+                    "ok_zero": np.asarray(ev["ok_zero"], dtype=np.float64),
+                }
+        assert gm_clusters is not None
+        manifest = json.loads((Path(args.freeze_dir) / "split_manifest_52_12_16_20.json").read_text(encoding="utf-8"))
+        ref_imu7_ok = raw_evals["IMU-7_all_21ch"]["ok_4"] if "IMU-7_all_21ch" in raw_evals else raw_evals[groups[-1]]["ok_4"]
+        group_metrics: dict[str, Any] = {}
+        for g in groups:
+            ev = raw_evals[g]
+            dz, ldz, hdz = cluster_bootstrap_ci(ev["ok_4"] - ev["ok_zero"], gm_clusters, n_boot=int(args.n_boot), seed=71)
+            d7, ld7, hd7 = cluster_bootstrap_ci(ev["ok_4"] - ref_imu7_ok, gm_clusters, n_boot=int(args.n_boot), seed=72)
+            group_metrics[g] = {
+                "imu8": ev["imu8"],
+                "m1v2": ev["m1v2"],
+                "warmjoint": ev["warmjoint"],
+                "delta_vs_zero_imu": {"delta": round(dz, 4), "ci95_content": [round(ldz, 4), round(hdz, 4)]},
+                "delta_vs_imu7": {"delta": round(d7, 4), "ci95_content": [round(ld7, 4), round(hd7, 4)]},
+            }
+        summary = {
+            "protocol": manifest.get("protocol", "Stage3_7_IMU_Mechanistic"),
+            "synthetic_smoke": False,
+            "elapsed_sec": round(time.time() - t0, 2),
+            "seeds": list(args.seeds),
+            "groups": groups,
+            "group_metrics": group_metrics,
+            "lagged_corr_summary": {
+                "fs_hz": lagged_corr["fs_hz"],
+                "max_lag_sec": lagged_corr["max_lag_sec"],
+                "n_subjects": lagged_corr["n_subjects"],
+                "peak_lag_sec": lagged_corr["peak_lag_sec"],
+                "peak_r": lagged_corr["peak_r"],
+                "zero_lag_r": lagged_corr["zero_lag_r"],
+            },
+        }
+        _write_outputs(out_dir=out_dir, groups=groups, group_metrics=group_metrics, lagged_corr=lagged_corr, summary=summary)
+        logger.info("Stage 3.7 (multi-GPU) complete in %.1fs -> %s", time.time() - t0, out_dir)
+        return
 
     qm_all: np.ndarray | None = None
     bank: dict[str, Any] | None = None
@@ -968,8 +1074,28 @@ def main(argv: list[str] | None = None) -> None:
             n_boot=int(args.n_boot),
         )
 
-    # 4. Paired 95% content-cluster CIs vs Zero-IMU and vs IMU-7
+    # 4. If running as a multi-GPU worker, serialize raw_evals + lagged_corr and return early
     gm_clusters = content_tid[has_imu]
+    if args.worker_out_json is not None:
+        serial_evals = {
+            g: {
+                "imu8": ev["imu8"],
+                "m1v2": ev["m1v2"],
+                "warmjoint": ev["warmjoint"],
+                "ok_4": ev["ok_4"].tolist(),
+                "ok_zero": ev["ok_zero"].tolist(),
+            }
+            for g, ev in raw_evals.items()
+        }
+        args.worker_out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.worker_out_json.write_text(
+            json.dumps({"raw_evals": serial_evals, "lagged_corr": lagged_corr, "gm_clusters": gm_clusters.tolist()}),
+            encoding="utf-8",
+        )
+        logger.info("GPU worker wrote %d groups -> %s", len(raw_evals), args.worker_out_json)
+        return
+
+    # 5. Paired 95% content-cluster CIs vs Zero-IMU and vs IMU-7
     ref_imu7_ok = raw_evals["IMU-7_all_21ch"]["ok_4"] if "IMU-7_all_21ch" in raw_evals else raw_evals[groups[-1]]["ok_4"]
     group_metrics: dict[str, Any] = {}
     for g in groups:
