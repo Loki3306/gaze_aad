@@ -198,3 +198,70 @@ def test_stage3_7_cli_synthetic_smoke(tmp_path: Path) -> None:
 
     summary = json.loads((out_dir / "stage3_7_summary.json").read_text(encoding="utf-8"))
     assert isinstance(summary, dict)
+
+
+def test_causal_eeg_only_matches_full_bit_for_bit() -> None:
+    from src.data.causal_dataset_builder import compute_single_trial_causal_windows
+    from src.deployment.h1b_runtime import FROZEN_H1B_CHANNELS
+    from src.synchronization.timing_parser import TrialTimingInfo
+
+    rng = np.random.default_rng(7)
+    n_eeg = 32 * 500
+    n_aud = 32 * 16000
+    eeg_raw = rng.standard_normal((n_eeg, 6)).astype(np.float64) * 15.0
+    t_sec = np.arange(n_eeg, dtype=np.float64) / 500.0
+    audio_files = {
+        k: {"waveform": rng.standard_normal(n_aud).astype(np.float64) * 0.05, "sample_rate": 16000}
+        for k in (1, 2, 3, 4)
+    }
+    audio_layout = {"speakers": [{"speaker": k, "attendable": True} for k in (1, 2, 3, 4)]}
+    timing = TrialTimingInfo(
+        anchor_unix=1.0,
+        end_unix=31.0,
+        overlap_sec=30.0,
+        eeg_first_sample_unix=0.0,
+        eeg_t0_internal_sec=0.0,
+        audio_t0_unix=0.0,
+        audio_device_t0_unix={},
+        audio_device_raw_map={},
+        tobii_recording_start_unix=None,
+        gaze_t_first=None,
+        imu_t_first=None,
+        gaze_trim_sec=None,
+        imu_trim_sec=None,
+        video_trim_sec=None,
+        raw_json={},
+    )
+    res_full = compute_single_trial_causal_windows(
+        eeg_raw=eeg_raw,
+        ch_names=list(FROZEN_H1B_CHANNELS),
+        t_sec=t_sec,
+        audio_files=audio_files,
+        audio_layout=audio_layout,
+        timing=timing,
+        align_mode="legacy",
+        causal_norm_mode="rolling_30s",
+        ref_mode="good_subset_car",
+        warmup_sec=0.5,
+        chunk_ms=500.0,
+        include_audio=True,
+    )
+    res_eeg = compute_single_trial_causal_windows(
+        eeg_raw=eeg_raw,
+        ch_names=list(FROZEN_H1B_CHANNELS),
+        t_sec=t_sec,
+        audio_files=None,
+        audio_layout=None,
+        timing=timing,
+        align_mode="legacy",
+        causal_norm_mode="rolling_30s",
+        ref_mode="good_subset_car",
+        warmup_sec=0.5,
+        chunk_ms=500.0,
+        include_audio=False,
+    )
+    assert res_full["n_windows"] == res_eeg["n_windows"] == 5
+    assert np.array_equal(res_full["eeg_w"], res_eeg["eeg_w"])
+    assert np.array_equal(res_full["bad_mask"], res_eeg["bad_mask"])
+    assert res_full["detected_bads"] == res_eeg["detected_bads"]
+    assert res_eeg["aud_w"] == []

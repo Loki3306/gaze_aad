@@ -60,10 +60,12 @@ def _causal_cache_dir_name(
     causal_norm_mode: str,
     warmup_sec: float,
     chunk_ms: float,
+    include_audio: bool = True,
 ) -> str:
     w_tag = f"{float(warmup_sec):.2f}".rstrip("0").rstrip(".")
     c_tag = f"{float(chunk_ms):.0f}ms"
-    return f"preprocessed_64hz_causal_b2_{montage_key}_{ref_mode}_{align_mode}_{causal_norm_mode}_w{w_tag}_{c_tag}"
+    suffix = "" if include_audio else "_eeg_only"
+    return f"preprocessed_64hz_causal_b2_{montage_key}_{ref_mode}_{align_mode}_{causal_norm_mode}_w{w_tag}_{c_tag}{suffix}"
 
 
 def _validate_causal_npz(
@@ -76,9 +78,12 @@ def _validate_causal_npz(
     align_mode: str,
     causal_norm_mode: str,
     warmup_sec: float,
+    include_audio: bool = True,
 ) -> bool:
     req = ("version", "sid", "tid", "montage", "ref_mode", "align_mode", "causal_norm_mode", "warmup_sec", "eeg_w")
     if any(k not in z for k in req):
+        return False
+    if include_audio and any(f"aud_w_{k}" not in z for k in range(N_SPEAKERS)):
         return False
     return (
         str(z["version"].item()) == CAUSAL_CACHE_VERSION
@@ -97,18 +102,19 @@ def compute_single_trial_causal_windows(
     eeg_raw: np.ndarray,
     ch_names: list[str],
     t_sec: np.ndarray,
-    audio_files: dict[int, dict[str, Any]],
-    audio_layout: dict[str, Any],
+    audio_files: dict[int, dict[str, Any]] | None,
+    audio_layout: dict[str, Any] | None,
     timing: Any,
     align_mode: str = "abs_time_pad",
     causal_norm_mode: str = "rolling_30s",
     ref_mode: str = "good_subset_car",
     warmup_sec: float = 0.5,
     chunk_ms: float = 500.0,
+    include_audio: bool = True,
     runtime_cache: dict[tuple[Any, ...], tuple[ModeBStreamingRuntime, _WindowWorkItemCollector]] | None = None,
 ) -> dict[str, Any]:
-    """Run one trial through `ModeBStreamingRuntime` and return `(5, 640, 6)` EEG and `4 x (5, 640, 8)` audio."""
-    ckey = (tuple(ch_names), causal_norm_mode, ref_mode)
+    """Run one trial through `ModeBStreamingRuntime` and return `(5, 640, 6)` EEG and (optionally) `4 x (5, 640, 8)` audio."""
+    ckey = (tuple(ch_names), causal_norm_mode, ref_mode, bool(include_audio))
     rcache = _CAUSAL_WORKER_CACHE if runtime_cache is None else runtime_cache
     cached = rcache.get(ckey)
     if cached is None:
@@ -119,6 +125,7 @@ def compute_single_trial_causal_windows(
             norm_mode=causal_norm_mode,
             ref_mode=ref_mode,
             gammatone_backend="cpu",
+            include_audio=bool(include_audio),
         )
         rcache[ckey] = (rt, collector)
     else:
@@ -138,6 +145,7 @@ def compute_single_trial_causal_windows(
         arrival_jitter_ms=0.0,
         align_mode=align_mode,
         seed=42,
+        include_audio=bool(include_audio),
     )
     rt.start_session(
         session_id="train_build",
@@ -160,10 +168,14 @@ def compute_single_trial_causal_windows(
         return {"n_windows": 0}
 
     eeg_w = np.stack([it.eeg_window_tc for it in items], axis=0).astype(np.float32)  # (N_w, 640, 6)
-    aud_w = [
-        np.stack([it.audio_windows_ktm[k] for it in items], axis=0).astype(np.float32)  # (N_w, 640, 8)
-        for k in range(N_SPEAKERS)
-    ]
+    aud_w = (
+        [
+            np.stack([it.audio_windows_ktm[k] for it in items], axis=0).astype(np.float32)  # (N_w, 640, 8)
+            for k in range(N_SPEAKERS)
+        ]
+        if include_audio
+        else []
+    )
     bads_union: set[str] = set()
     for it in items:
         bads_union.update(it.eeg_info.get("detected_bads", []))
@@ -194,9 +206,10 @@ def _load_or_compute_causal_trial_npz(
     repo_id: str,
     cache_dir: Path,
     rebuild_cache: bool = False,
+    include_audio: bool = True,
 ) -> dict[str, Any]:
     proc_dir = cache_dir / _causal_cache_dir_name(
-        montage_key, ref_mode, align_mode, causal_norm_mode, warmup_sec, chunk_ms
+        montage_key, ref_mode, align_mode, causal_norm_mode, warmup_sec, chunk_ms, include_audio=include_audio
     )
     proc_dir.mkdir(parents=True, exist_ok=True)
     npz_path = proc_dir / f"{sid}_{tid}.npz"
@@ -212,32 +225,34 @@ def _load_or_compute_causal_trial_npz(
                 align_mode=align_mode,
                 causal_norm_mode=causal_norm_mode,
                 warmup_sec=warmup_sec,
+                include_audio=include_audio,
             ):
                 bads = json.loads(str(z["detected_bads_json"].item()))
                 return {
                     "n_windows": int(z["eeg_w"].shape[0]),
                     "eeg_w": z["eeg_w"].astype(np.float32),
-                    "aud_w": [z[f"aud_w_{k}"].astype(np.float32) for k in range(N_SPEAKERS)],
+                    "aud_w": [z[f"aud_w_{k}"].astype(np.float32) for k in range(N_SPEAKERS)] if include_audio else [],
                     "detected_bads": bads,
                     "bad_mask": z["bad_mask"].astype(np.int64),
                 }
 
     tinfo = parse_timing_json(load_timing_json(sid, tid, repo_id=repo_id, cache_dir=cache_dir))
     eeg_d = load_eeg_trial(sid, tid, repo_id=repo_id, cache_dir=cache_dir)
-    afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cache_dir)
+    afiles = load_trial_audio_files(tid, audio_manifest, repo_id=repo_id, cache_dir=cache_dir) if include_audio else None
 
     res = compute_single_trial_causal_windows(
         eeg_raw=eeg_d["eeg_raw"],
         ch_names=eeg_d["ch_names"],
         t_sec=eeg_d["t_sec"],
         audio_files=afiles,
-        audio_layout=audio_layout,
+        audio_layout=audio_layout if include_audio else None,
         timing=tinfo,
         align_mode=align_mode,
         causal_norm_mode=causal_norm_mode,
         ref_mode=ref_mode,
         warmup_sec=warmup_sec,
         chunk_ms=chunk_ms,
+        include_audio=include_audio,
     )
     if res["n_windows"] > 0:
         tmp_path = proc_dir / f".tmp_{os.getpid()}_{sid}_{tid}.npz"
@@ -254,8 +269,9 @@ def _load_or_compute_causal_trial_npz(
             "detected_bads_json": np.array(json.dumps(res["detected_bads"])),
             "bad_mask": res["bad_mask"],
         }
-        for k in range(N_SPEAKERS):
-            save_d[f"aud_w_{k}"] = res["aud_w"][k]
+        if include_audio:
+            for k in range(N_SPEAKERS):
+                save_d[f"aud_w_{k}"] = res["aud_w"][k]
         np.savez_compressed(tmp_path, **save_d)
         os.replace(tmp_path, npz_path)
     return res
@@ -277,6 +293,7 @@ def _prewarm_causal_trial_worker(task: tuple[Any, ...]) -> None:
         repo_id,
         cdir,
         rebuild_cache,
+        include_audio,
     ) = task
     _load_or_compute_causal_trial_npz(
         sid=sid,
@@ -292,6 +309,7 @@ def _prewarm_causal_trial_worker(task: tuple[Any, ...]) -> None:
         repo_id=repo_id,
         cache_dir=cdir,
         rebuild_cache=rebuild_cache,
+        include_audio=include_audio,
     )
 
 
@@ -301,13 +319,15 @@ def _prefetch_raw_hf_for_uncached(
     repo_id: str,
     cache_dir: Path,
     max_workers: int = 16,
+    include_audio: bool = True,
 ) -> None:
     rel_paths: set[str] = set()
     for sid, tid in pairs:
         rel_paths.add(f"data/eeg/subject={sid}/trial={tid}.parquet")
         rel_paths.add(f"media/timing/subject={sid}/trial={tid}.json")
-        for fname in audio_manifest.get(tid, {}).values():
-            rel_paths.add(f"media/audio/{tid}/{fname}")
+        if include_audio:
+            for fname in audio_manifest.get(tid, {}).values():
+                rel_paths.add(f"media/audio/{tid}/{fname}")
     if not rel_paths:
         return
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -332,6 +352,7 @@ def build_causal_mode_b_dataset(
     cache_dir: str | Path | None = None,
     rebuild_cache: bool = False,
     num_workers: int = 1,
+    include_audio: bool = True,
 ) -> dict[str, Any]:
     """Build 8,000-window MAESTRO dataset using exact Mode B stateful causal DSP."""
     if montage != "temporal_6ch_fc_cp":
@@ -362,7 +383,7 @@ def build_causal_mode_b_dataset(
     subj_list = subjects if subjects is not None else [f"S{i:02d}" for i in range(1, 17)]
     selected_channels = list(FROZEN_H1B_CHANNELS)
     proc_dir = cdir / _causal_cache_dir_name(
-        montage, ref_mode, align_mode, causal_norm_mode, warmup_sec, chunk_ms
+        montage, ref_mode, align_mode, causal_norm_mode, warmup_sec, chunk_ms, include_audio=include_audio
     )
     proc_dir.mkdir(parents=True, exist_ok=True)
 
@@ -374,7 +395,9 @@ def build_causal_mode_b_dataset(
     ]
     if len(uncached_pairs) >= 10:
         logger.info("Prefetching raw HF files for %d uncached causal trials...", len(uncached_pairs))
-        _prefetch_raw_hf_for_uncached(uncached_pairs, audio_manifest, repo_id=repo_id, cache_dir=cdir)
+        _prefetch_raw_hf_for_uncached(
+            uncached_pairs, audio_manifest, repo_id=repo_id, cache_dir=cdir, include_audio=include_audio
+        )
 
     if num_workers > 1 and uncached_pairs:
         logger.info("Building %d uncached causal Mode B trials across %d workers...", len(uncached_pairs), num_workers)
@@ -393,6 +416,7 @@ def build_causal_mode_b_dataset(
                 repo_id,
                 cdir,
                 rebuild_cache,
+                include_audio,
             )
             for sid, tid in uncached_pairs
         ]
@@ -431,6 +455,7 @@ def build_causal_mode_b_dataset(
                 repo_id=repo_id,
                 cache_dir=cdir,
                 rebuild_cache=rebuild_cache,
+                include_audio=include_audio,
             )
             if res["n_windows"] == 0:
                 continue
@@ -443,8 +468,9 @@ def build_causal_mode_b_dataset(
 
             n_win = int(res["n_windows"])
             all_eeg.append(eeg_w)
-            for k in range(N_SPEAKERS):
-                all_audio[k].append(res["aud_w"][k])
+            if include_audio:
+                for k in range(N_SPEAKERS):
+                    all_audio[k].append(res["aud_w"][k])
             all_att_idxs.append(np.full(n_win, att_spk - 1, dtype=np.int64))
             all_trial_ids.append(np.full(n_win, tid_ctr, dtype=np.int64))
             trial_bad_masks.append(res["bad_mask"])
@@ -463,7 +489,7 @@ def build_causal_mode_b_dataset(
         "video": None,
         "gaze": None,
         "imu": None,
-        "audio": [np.concatenate(all_audio[k], axis=0) for k in range(N_SPEAKERS)],
+        "audio": [np.concatenate(all_audio[k], axis=0) for k in range(N_SPEAKERS)] if include_audio else [],
         "att_idxs": np.concatenate(all_att_idxs, axis=0),
         "trial_ids": np.concatenate(all_trial_ids, axis=0),
         "trial_meta_ids": np.array([m["trial_id"] for m in trial_meta], dtype=np.int64),

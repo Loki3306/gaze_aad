@@ -664,6 +664,7 @@ class ModeBStreamingRuntime:
         gap_policy: str = "raise",
         out_of_order_policy: str = "raise",
         initial_skew_policy: str = "pad_initial_skew",
+        include_audio: bool = True,
     ) -> None:
         if gap_policy not in ("raise", "reset_session", "record_and_halt"):
             raise ValueError(f"Unknown gap_policy '{gap_policy}'")
@@ -689,25 +690,34 @@ class ModeBStreamingRuntime:
         self.gap_policy = gap_policy
         self.out_of_order_policy = out_of_order_policy
         self.initial_skew_policy = initial_skew_policy
+        self.include_audio = bool(include_audio)
 
         self.eeg_preproc = StatefulCausalEEGPreprocessor(
             ch_names=self.ch_names, fs_in=EEG_FS_RAW, fs_out=TARGET_FS, norm_mode=norm_mode, ref_mode=ref_mode
         )
-        self.aud_preproc = StatefulCausalGammatonePreprocessor(
-            n_streams=N_SPEAKERS,
-            fs_in=AUDIO_FS_RAW,
-            fs_out=TARGET_FS,
-            norm_mode=norm_mode,
-            backend=gammatone_backend,
-            device=self.queue.device,
+        self.aud_preproc: StatefulCausalGammatonePreprocessor | None = (
+            StatefulCausalGammatonePreprocessor(
+                n_streams=N_SPEAKERS,
+                fs_in=AUDIO_FS_RAW,
+                fs_out=TARGET_FS,
+                norm_mode=norm_mode,
+                backend=gammatone_backend,
+                device=self.queue.device,
+            )
+            if self.include_audio
+            else None
         )
 
         cap_64 = max(WINDOW_SAMPLES_64HZ * 2, int(round(float(ring_capacity_sec) * TARGET_FS)))
         self.eeg_ring = RingBuffer2D(capacity=cap_64, n_channels=len(FROZEN_H1B_CHANNELS), dtype=np.float32)
-        self.aud_rings = [
-            RingBuffer2D(capacity=cap_64, n_channels=FROZEN_H1B_CONFIG["n_audio_bands"], dtype=np.float32)
-            for _ in range(N_SPEAKERS)
-        ]
+        self.aud_rings = (
+            [
+                RingBuffer2D(capacity=cap_64, n_channels=FROZEN_H1B_CONFIG["n_audio_bands"], dtype=np.float32)
+                for _ in range(N_SPEAKERS)
+            ]
+            if self.include_audio
+            else []
+        )
 
         # Session state
         self.session_id: str = "session_0"
@@ -778,7 +788,8 @@ class ModeBStreamingRuntime:
             return
 
         self.eeg_preproc.reset()
-        self.aud_preproc.reset()
+        if self.aud_preproc is not None:
+            self.aud_preproc.reset()
         self.eeg_ring.reset()
         for r in self.aud_rings:
             r.reset()
@@ -1119,7 +1130,11 @@ class ModeBStreamingRuntime:
     def _check_and_emit_ready_windows(self, arrival_wall_ts: float) -> int:
         if self._halted_on_gap or self.anchor_unix is None:
             return 0
-        min_ready_64 = min(self.eeg_ring.total_written, *(r.total_written for r in self.aud_rings))
+        min_ready_64 = (
+            self.eeg_ring.total_written
+            if not self.include_audio
+            else min(self.eeg_ring.total_written, *(r.total_written for r in self.aud_rings))
+        )
         emitted_now = 0
 
         while min_ready_64 >= self._next_window_end_64:
@@ -1129,15 +1144,18 @@ class ModeBStreamingRuntime:
             t_fin = time.perf_counter()
             hop_len_64 = end_64 - self._last_norm_end_64
             raw_eeg_w = self.eeg_ring.read_window_ending_at(end_64, WINDOW_SAMPLES_64HZ)
-            raw_aud_ws = [r.read_window_ending_at(end_64, WINDOW_SAMPLES_64HZ) for r in self.aud_rings]
             hop_eeg = self.eeg_ring.read_window_ending_at(end_64, hop_len_64)
-            hop_auds = [r.read_window_ending_at(end_64, hop_len_64) for r in self.aud_rings]
             self._last_norm_end_64 = end_64
 
             eeg_norm_w, eeg_info = self.eeg_preproc.finalize_window(
                 raw_eeg_w, new_hop_64hz_tc=hop_eeg, end_sample_64=end_64
             )
-            aud_norm_w = self.aud_preproc.finalize_candidate_windows(raw_aud_ws, new_hops_ktm=hop_auds)
+            if self.include_audio and self.aud_preproc is not None:
+                raw_aud_ws = [r.read_window_ending_at(end_64, WINDOW_SAMPLES_64HZ) for r in self.aud_rings]
+                hop_auds = [r.read_window_ending_at(end_64, hop_len_64) for r in self.aud_rings]
+                aud_norm_w = self.aud_preproc.finalize_candidate_windows(raw_aud_ws, new_hops_ktm=hop_auds)
+            else:
+                aud_norm_w = []
             fin_ms = (time.perf_counter() - t_fin) * 1000.0
             self._hop_timers_ms["audio_resample_norm_ms"] += fin_ms
 

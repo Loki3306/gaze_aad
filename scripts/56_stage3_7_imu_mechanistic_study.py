@@ -13,6 +13,7 @@ import csv
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -30,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.data.causal_dataset_builder import _causal_cache_dir_name, build_causal_mode_b_dataset  # noqa: E402
 from src.data.imu_sequence_builder import FAST_CHANNELS, SLOW_CHANNELS  # noqa: E402
 from src.deployment.imu_streaming_preprocessor import FAST_V2_CHANNELS, SLOW_V2_CHANNELS  # noqa: E402
 from src.deployment.stage3_6_fixture import build_synthetic_stage3_6_freeze_fixture  # noqa: E402
@@ -836,15 +838,63 @@ def main(argv: list[str] | None = None) -> None:
         qm_all = fix["ref_qmatch"].astype(np.float32)
     else:
         freeze_dir = Path(args.freeze_dir)
-        bundle = _S54._load_causal_b2_and_imu(Path(args.cache_dir), Path(args.imu_seq_npz), None)
-        eeg_all = bundle["eeg_all"]
-        y_all = bundle["y_all"]
-        subjects = bundle["subjects"]
-        content_tid = bundle["content_tid"]
-        trial_ids = bundle["trial_ids"]
-        win_pos = bundle["win_pos"]
-        has_imu = bundle["has_imu"]
-        z_imu = np.load(Path(args.imu_seq_npz), allow_pickle=True)
+        cache_dir = Path(args.cache_dir)
+        summary_p = freeze_dir / "stage3_6_confirmatory_summary.json"
+        h1b_seeds = [42, 100, 2026]
+        if summary_p.exists():
+            h1b_seeds = [int(s) for s in json.loads(summary_p.read_text(encoding="utf-8")).get("h1b_seeds", h1b_seeds)]
+        worker_files_ok = all((freeze_dir / f"worker_h1b_s{hs}.npz").exists() for hs in h1b_seeds)
+        full_cache_dir = cache_dir / _causal_cache_dir_name(
+            "temporal_6ch_fc_cp", "good_subset_car", "legacy", "rolling_30s", 0.5, 500.0, include_audio=True
+        )
+        full_cache_ready = full_cache_dir.exists() and len(list(full_cache_dir.glob("*.npz"))) >= 1600
+        if worker_files_ok and not full_cache_ready:
+            logger.info(
+                "Frozen worker_h1b_s*.npz found in %s and full audio+EEG cache not yet complete; "
+                "loading EEG-only causal Mode B windows (skipping 4-speaker Gammatone audio).",
+                freeze_dir,
+            )
+            data = build_causal_mode_b_dataset(
+                montage="temporal_6ch_fc_cp",
+                ref_mode="good_subset_car",
+                align_mode="legacy",
+                causal_norm_mode="rolling_30s",
+                warmup_sec=0.5,
+                chunk_ms=500.0,
+                bad_ch_policy="keep",
+                cache_dir=cache_dir,
+                rebuild_cache=False,
+                num_workers=max(1, min(8, os.cpu_count() or 4)),
+                include_audio=False,
+            )
+            win_content = _S54.content_per_window(data).astype(str)
+            win_subjects = _S54.subject_per_window(data).astype(np.int64)
+            z_imu = np.load(Path(args.imu_seq_npz), allow_pickle=True)
+            has_imu = z_imu["has_imu"].astype(bool)
+            trial_ids = z_imu["trial_id_num"].astype(np.int64)
+            win_pos = z_imu["win_pos"].astype(np.int64)
+            imu_subj = z_imu["subject"].astype(np.int64)
+            imu_ctid = z_imu["content_tid"].astype(str)
+            imu_att = (z_imu["attended_speaker"] if "attended_speaker" in z_imu else z_imu["att_spk"]).astype(np.int64)
+            assert np.array_equal(win_subjects, imu_subj), "EEG vs IMU window subject alignment mismatch!"
+            assert np.array_equal(win_content, imu_ctid), "EEG vs IMU window content_tid alignment mismatch!"
+            assert np.array_equal(data["att_idxs"].astype(np.int64), imu_att), "EEG vs IMU attended speaker mismatch!"
+            eeg_all = data["eeg"].astype(np.float32)
+            y_all = data["att_idxs"].astype(np.int64)
+            subjects = win_subjects
+            content_tid = win_content
+            bank = None
+        else:
+            bundle = _S54._load_causal_b2_and_imu(cache_dir, Path(args.imu_seq_npz), None)
+            eeg_all = bundle["eeg_all"]
+            y_all = bundle["y_all"]
+            subjects = bundle["subjects"]
+            content_tid = bundle["content_tid"]
+            trial_ids = bundle["trial_ids"]
+            win_pos = bundle["win_pos"]
+            has_imu = bundle["has_imu"]
+            z_imu = np.load(Path(args.imu_seq_npz), allow_pickle=True)
+            bank = bundle["bank"]
         sv2, fv2 = compute_world_yaw_batch(
             z_imu["slow"].astype(np.float32),
             z_imu["fast"].astype(np.float32),
@@ -852,7 +902,6 @@ def main(argv: list[str] | None = None) -> None:
             trial_ids,
             win_pos,
         )
-        bank = bundle["bank"]
 
     manifest_path = freeze_dir / "split_manifest_52_12_16_20.json"
     if not manifest_path.exists():

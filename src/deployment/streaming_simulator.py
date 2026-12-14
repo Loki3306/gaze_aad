@@ -40,8 +40,8 @@ def build_trial_packet_schedule(
     *,
     eeg_raw: np.ndarray,
     t_sec: np.ndarray,
-    audio_files: dict[int, dict[str, Any]],
-    audio_layout: dict[str, Any],
+    audio_files: dict[int, dict[str, Any]] | None,
+    audio_layout: dict[str, Any] | None,
     timing: TrialTimingInfo,
     eeg_chunk_ms: float = 100.0,
     audio_chunk_ms: float = 100.0,
@@ -51,6 +51,7 @@ def build_trial_packet_schedule(
     align_mode: str = "abs_time_pad",
     nominal_duration_sec: float = 30.0,
     seed: int = 42,
+    include_audio: bool = True,
 ) -> list[SimulatedPacket]:
     """Slice a raw trial into chronologically ordered packets without leaking future data.
 
@@ -88,54 +89,57 @@ def build_trial_packet_schedule(
     eeg_t0_unix = anchor - (n_pre_eeg / float(EEG_FS_RAW))
 
     # 2. Prepare 4 raw 16 kHz candidate audio streams (strictly ordered by speaker 1..4 -> canonical 0..3)
-    attendable = sorted(
-        [spk for spk in audio_layout["speakers"] if spk.get("attendable", True)],
-        key=lambda x: int(x["speaker"]),
-    )
-    if len(attendable) != N_SPEAKERS:
-        raise ValueError(f"Expected {N_SPEAKERS} attendable speakers, got {len(attendable)}")
-
-    target_aud_act = int(round(dur_sec * AUDIO_FS_RAW))
     aud_streams: list[tuple[np.ndarray, float]] = []
-    for spk in attendable:
-        spk_n = int(spk["speaker"])
-        dev_id = spk.get("device")
-        audio_t0, used_fallback = get_audio_device_start_unix(dev_id, timing)
-        if used_fallback and align_mode == "abs_time_pad":
-            logging.getLogger("streaming_simulator").warning(
-                "Missing explicit device timestamp for speaker=%d (device=%s); "
-                "falling back to generic audio_t0_unix=%.6f in abs_time_pad mode.",
-                spk_n,
-                dev_id,
-                audio_t0,
-            )
-        ainfo = audio_files[spk_n]
-        wav = np.asarray(ainfo["waveform"], dtype=np.float64).reshape(-1)
-        sr = int(ainfo["sample_rate"])
-        if sr != AUDIO_FS_RAW:
-            raise ValueError(f"Expected {AUDIO_FS_RAW} Hz audio, got {sr} Hz")
+    if include_audio:
+        if audio_files is None or audio_layout is None:
+            raise ValueError("audio_files and audio_layout are required when include_audio=True")
+        attendable = sorted(
+            [spk for spk in audio_layout["speakers"] if spk.get("attendable", True)],
+            key=lambda x: int(x["speaker"]),
+        )
+        if len(attendable) != N_SPEAKERS:
+            raise ValueError(f"Expected {N_SPEAKERS} attendable speakers, got {len(attendable)}")
 
-        raw_i0 = int(round((anchor - audio_t0) * sr))
-        raw_i1 = raw_i0 + target_aud_act
+        target_aud_act = int(round(dur_sec * AUDIO_FS_RAW))
+        for spk in attendable:
+            spk_n = int(spk["speaker"])
+            dev_id = spk.get("device")
+            audio_t0, used_fallback = get_audio_device_start_unix(dev_id, timing)
+            if used_fallback and align_mode == "abs_time_pad":
+                logging.getLogger("streaming_simulator").warning(
+                    "Missing explicit device timestamp for speaker=%d (device=%s); "
+                    "falling back to generic audio_t0_unix=%.6f in abs_time_pad mode.",
+                    spk_n,
+                    dev_id,
+                    audio_t0,
+                )
+            ainfo = audio_files[spk_n]
+            wav = np.asarray(ainfo["waveform"], dtype=np.float64).reshape(-1)
+            sr = int(ainfo["sample_rate"])
+            if sr != AUDIO_FS_RAW:
+                raise ValueError(f"Expected {AUDIO_FS_RAW} Hz audio, got {sr} Hz")
 
-        if align_mode == "legacy":
-            i0 = max(0, raw_i0)
-            seg = wav[i0 : min(len(wav), max(i0, raw_i1))]
-            if seg.shape[0] < target_aud_act:
-                seg = np.concatenate([seg, np.zeros(target_aud_act - seg.shape[0], dtype=np.float64)])
-            aud_streams.append((seg[:target_aud_act], anchor))
-        else:
-            # abs_time_pad: preserve genuine pre-anchor audio for filter warmup AND genuine post-anchor device skew
-            warm_i0 = max(0, int(round((warmup_start_unix - audio_t0) * sr)))
-            end_i1 = min(len(wav), max(warm_i0, raw_i1))
-            seg = wav[warm_i0:end_i1]
-            stream_start_unix = audio_t0 + (warm_i0 / float(sr))
-            stream_end_unix = stream_start_unix + (seg.shape[0] / float(sr))
-            shortfall_sec = (anchor + dur_sec) - stream_end_unix
-            if shortfall_sec > 0.5 / sr:
-                n_room_silence = int(round(shortfall_sec * sr))
-                seg = np.concatenate([seg, np.zeros(n_room_silence, dtype=np.float64)])
-            aud_streams.append((seg, stream_start_unix))
+            raw_i0 = int(round((anchor - audio_t0) * sr))
+            raw_i1 = raw_i0 + target_aud_act
+
+            if align_mode == "legacy":
+                i0 = max(0, raw_i0)
+                seg = wav[i0 : min(len(wav), max(i0, raw_i1))]
+                if seg.shape[0] < target_aud_act:
+                    seg = np.concatenate([seg, np.zeros(target_aud_act - seg.shape[0], dtype=np.float64)])
+                aud_streams.append((seg[:target_aud_act], anchor))
+            else:
+                # abs_time_pad: preserve genuine pre-anchor audio for filter warmup AND genuine post-anchor device skew
+                warm_i0 = max(0, int(round((warmup_start_unix - audio_t0) * sr)))
+                end_i1 = min(len(wav), max(warm_i0, raw_i1))
+                seg = wav[warm_i0:end_i1]
+                stream_start_unix = audio_t0 + (warm_i0 / float(sr))
+                stream_end_unix = stream_start_unix + (seg.shape[0] / float(sr))
+                shortfall_sec = (anchor + dur_sec) - stream_end_unix
+                if shortfall_sec > 0.5 / sr:
+                    n_room_silence = int(round(shortfall_sec * sr))
+                    seg = np.concatenate([seg, np.zeros(n_room_silence, dtype=np.float64)])
+                aud_streams.append((seg, stream_start_unix))
 
     # 3. Packetize EEG and Audio into discrete hardware chunks ordered by physical completion timestamp
     packets: list[SimulatedPacket] = []
@@ -158,51 +162,52 @@ def build_trial_packet_schedule(
         )
         tie += 1
 
-    aud_step = max(1, int(round((audio_chunk_ms / 1000.0) * AUDIO_FS_RAW)))
-    can_sync_packets = (
-        not asynchronous_audio_streams
-        and arrival_jitter_ms <= 0.0
-        and len({round(st, 7) for _, st in aud_streams}) == 1
-        and len({w.shape[0] for w, _ in aud_streams}) == 1
-    )
-    if can_sync_packets:
-        t0_a = aud_streams[0][1]
-        tot_a = aud_streams[0][0].shape[0]
-        stacked = np.stack([w for w, _ in aud_streams], axis=0)  # (4, N)
-        for pos in range(0, tot_a, aud_step):
-            chk4 = stacked[:, pos : pos + aud_step]
-            st_u = t0_a + (pos / float(AUDIO_FS_RAW))
-            end_rel = (st_u + chk4.shape[1] / float(AUDIO_FS_RAW)) - anchor
-            packets.append(
-                SimulatedPacket(
-                    release_rel_sec=end_rel,
-                    seq_tiebreak=tie,
-                    kind="audio_sync",
-                    stream_idx=-1,
-                    start_unix=st_u,
-                    samples=chk4,
-                )
-            )
-            tie += 1
-    else:
-        for k in range(N_SPEAKERS):
-            wav_k, t0_k = aud_streams[k]
-            for pos in range(0, wav_k.shape[0], aud_step):
-                chk_k = wav_k[pos : pos + aud_step]
-                st_u = t0_k + (pos / float(AUDIO_FS_RAW))
-                end_rel = (st_u + chk_k.shape[0] / float(AUDIO_FS_RAW)) - anchor
-                jit = float(rng.uniform(0.0, arrival_jitter_ms / 1000.0)) if arrival_jitter_ms > 0 else 0.0
+    if include_audio:
+        aud_step = max(1, int(round((audio_chunk_ms / 1000.0) * AUDIO_FS_RAW)))
+        can_sync_packets = (
+            not asynchronous_audio_streams
+            and arrival_jitter_ms <= 0.0
+            and len({round(st, 7) for _, st in aud_streams}) == 1
+            and len({w.shape[0] for w, _ in aud_streams}) == 1
+        )
+        if can_sync_packets:
+            t0_a = aud_streams[0][1]
+            tot_a = aud_streams[0][0].shape[0]
+            stacked = np.stack([w for w, _ in aud_streams], axis=0)  # (4, N)
+            for pos in range(0, tot_a, aud_step):
+                chk4 = stacked[:, pos : pos + aud_step]
+                st_u = t0_a + (pos / float(AUDIO_FS_RAW))
+                end_rel = (st_u + chk4.shape[1] / float(AUDIO_FS_RAW)) - anchor
                 packets.append(
                     SimulatedPacket(
-                        release_rel_sec=end_rel + jit,
+                        release_rel_sec=end_rel,
                         seq_tiebreak=tie,
-                        kind="audio_single",
-                        stream_idx=k,
+                        kind="audio_sync",
+                        stream_idx=-1,
                         start_unix=st_u,
-                        samples=chk_k,
+                        samples=chk4,
                     )
                 )
                 tie += 1
+        else:
+            for k in range(N_SPEAKERS):
+                wav_k, t0_k = aud_streams[k]
+                for pos in range(0, wav_k.shape[0], aud_step):
+                    chk_k = wav_k[pos : pos + aud_step]
+                    st_u = t0_k + (pos / float(AUDIO_FS_RAW))
+                    end_rel = (st_u + chk_k.shape[0] / float(AUDIO_FS_RAW)) - anchor
+                    jit = float(rng.uniform(0.0, arrival_jitter_ms / 1000.0)) if arrival_jitter_ms > 0 else 0.0
+                    packets.append(
+                        SimulatedPacket(
+                            release_rel_sec=end_rel + jit,
+                            seq_tiebreak=tie,
+                            kind="audio_single",
+                            stream_idx=k,
+                            start_unix=st_u,
+                            samples=chk_k,
+                        )
+                    )
+                    tie += 1
 
     # Note: per-stream packets remain monotonic because jitter only delays physical arrival; if jitter
     # could reorder two packets of the SAME stream, clamp release_rel_sec monotonically per stream.
