@@ -56,6 +56,8 @@ from src.preprocessing.gaze_preprocessing import (
     CAUSAL_GAZE_CHANNELS,
     OFFLINE_COMPAT_CHANNELS,
     TARGET_FS,
+    _causal_zoh_channel,
+    _window_slices,
     preprocess_gaze_causal,
     preprocess_gaze_offline_compat,
 )
@@ -75,7 +77,7 @@ logger = logging.getLogger("stage3_8_ocular_baselines")
 HEMI_OF_SPK = np.array([0, 0, 1, 1], dtype=np.int64)
 ECC_OF_SPK = np.array([1, 0, 0, 1], dtype=np.int64)
 SUBJECTS_16: tuple[str, ...] = tuple(f"S{i:02d}" for i in range(1, 17))
-GAZE_CACHE_VERSION = "stage3_8_gaze_v2"
+GAZE_CACHE_VERSION = "stage3_8_gaze_v3"
 _CH_CAUSAL = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
 _FEAT_IDX = {name: i for i, name in enumerate(GAZE_FEATURE_NAMES)}
 _L_PUPIL_FEAT_IDX = tuple(i for i, n in enumerate(GAZE_FEATURE_NAMES) if n.startswith("L_pupil_") and n != "L_pupil_valid_frac")
@@ -681,6 +683,62 @@ def _prefetch_hf_gaze_trials(
     logger.info("HF prefetch complete: %d/%d files cached.", ok, len(rel_paths))
 
 
+def _extract_channel_gaps_w(
+    gaze_trial: dict[str, Any],
+    *,
+    target_fs: float = TARGET_FS,
+    trial_sec: float = 30.0,
+    window_sec: float = 10.0,
+    hop_sec: float = 5.0,
+    warmup_sec: float = 0.5,
+    max_hold_sec: float = 0.5,
+) -> dict[str, np.ndarray]:
+    """Compute per-channel causal ZOH staleness (`gap_sec`) arrays shaped `(n_win, win_n)` float32."""
+    n_out = int(round(trial_sec * target_fs))
+    slices = _window_slices(n_out, fs=target_fs, window_sec=window_sec, hop_sec=hop_sec)
+    n_win = len(slices)
+    win_n = int(round(window_sec * target_fs))
+    zeros = {
+        k: np.full((n_win, win_n), 5.0, dtype=np.float32)
+        for k in ("gaze2d_gap_sec", "gaze3d_gap_sec", "L_pupil_gap_sec", "R_pupil_gap_sec")
+    }
+    if not gaze_trial.get("has_gaze", False):
+        return zeros
+
+    t_rel = np.asarray(gaze_trial["t_rel"], dtype=np.float64)
+    m_pos = np.isfinite(t_rel) & (t_rel >= -float(warmup_sec)) & (t_rel <= float(trial_sec))
+    if int(np.sum(m_pos)) < 4:
+        return zeros
+
+    ts = t_rel[m_pos]
+    g2 = np.asarray(gaze_trial["gaze2d"][m_pos], dtype=np.float64)
+    g3 = np.asarray(gaze_trial["gaze3d"][m_pos], dtype=np.float64)
+    lp = np.asarray(gaze_trial["L_pupil"][m_pos], dtype=np.float64)
+    rp = np.asarray(gaze_trial["R_pupil"][m_pos], dtype=np.float64)
+
+    n_warm = int(round(float(warmup_sec) * target_fs))
+    t_grid_full = (np.arange(n_warm + n_out, dtype=np.float64) - n_warm) / float(target_fs)
+
+    _, _, gx_gap = _causal_zoh_channel(ts, g2[:, 0], t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, gy_gap = _causal_zoh_channel(ts, g2[:, 1], t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, x3_gap = _causal_zoh_channel(ts, g3[:, 0], t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, y3_gap = _causal_zoh_channel(ts, g3[:, 1], t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, z3_gap = _causal_zoh_channel(ts, g3[:, 2], t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, lp_gap = _causal_zoh_channel(ts, lp, t_grid_full, max_hold_sec=max_hold_sec)
+    _, _, rp_gap = _causal_zoh_channel(ts, rp, t_grid_full, max_hold_sec=max_hold_sec)
+
+    raw_gaps = {
+        "gaze2d_gap_sec": np.clip(np.maximum(gx_gap, gy_gap), 0.0, 5.0)[n_warm:].astype(np.float32),
+        "gaze3d_gap_sec": np.clip(np.maximum(np.maximum(x3_gap, y3_gap), z3_gap), 0.0, 5.0)[n_warm:].astype(np.float32),
+        "L_pupil_gap_sec": np.clip(lp_gap, 0.0, 5.0)[n_warm:].astype(np.float32),
+        "R_pupil_gap_sec": np.clip(rp_gap, 0.0, 5.0)[n_warm:].astype(np.float32),
+    }
+    return {
+        k: (np.stack([arr[s:e] for s, e in slices], axis=0) if n_win > 0 else np.zeros((0, win_n), dtype=np.float32))
+        for k, arr in raw_gaps.items()
+    }
+
+
 def _scalar_str(val: Any) -> str:
     return str(val.item() if hasattr(val, "item") else val)
 
@@ -765,7 +823,17 @@ def _load_or_build_real_gaze_dataset(
                     "content_tid_sha256",
                     "y_all_sha256",
                 )
-                req_data = ("seq_causal", "seq_offline", "features", "features_demeaned", "has_gaze")
+                req_data = (
+                    "seq_causal",
+                    "seq_offline",
+                    "features",
+                    "features_demeaned",
+                    "has_gaze",
+                    "gaze2d_gap_sec",
+                    "gaze3d_gap_sec",
+                    "L_pupil_gap_sec",
+                    "R_pupil_gap_sec",
+                )
                 if all(k in z.files for k in req_meta + req_data):
                     prov_ok = (
                         _scalar_str(z["cache_version"]) == GAZE_CACHE_VERSION
@@ -801,6 +869,10 @@ def _load_or_build_real_gaze_dataset(
     feats = np.zeros((n_total, len(GAZE_FEATURE_NAMES)), dtype=np.float32)
     feats_demeaned = np.zeros((n_total, len(GAZE_FEATURE_NAMES)), dtype=np.float32)
     has_gaze = np.zeros(n_total, dtype=bool)
+    gaze2d_gap_sec = np.full((n_total, win_n), 5.0, dtype=np.float32)
+    gaze3d_gap_sec = np.full((n_total, win_n), 5.0, dtype=np.float32)
+    l_pupil_gap_sec = np.full((n_total, win_n), 5.0, dtype=np.float32)
+    r_pupil_gap_sec = np.full((n_total, win_n), 5.0, dtype=np.float32)
 
     for t_idx in range(0, n_total, 5):
         sid = f"S{int(subjects[t_idx]):02d}"
@@ -818,6 +890,7 @@ def _load_or_build_real_gaze_dataset(
 
         c_out = preprocess_gaze_causal(g)
         o_out = preprocess_gaze_offline_compat(g)
+        gaps_w = _extract_channel_gaps_w(g)
         f_trial = extract_trial_gaze_features(c_out["seq_w"])
 
         # Per-window causal demeaned control (no future lookahead)
@@ -830,6 +903,10 @@ def _load_or_build_real_gaze_dataset(
         feats[sl] = f_trial
         feats_demeaned[sl] = f_dem
         has_gaze[sl] = c_out["has_gaze_w"]
+        gaze2d_gap_sec[sl] = gaps_w["gaze2d_gap_sec"]
+        gaze3d_gap_sec[sl] = gaps_w["gaze3d_gap_sec"]
+        l_pupil_gap_sec[sl] = gaps_w["L_pupil_gap_sec"]
+        r_pupil_gap_sec[sl] = gaps_w["R_pupil_gap_sec"]
 
     if cache_npz_path is not None:
         cache_npz_path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,6 +931,10 @@ def _load_or_build_real_gaze_dataset(
             seq_offline=seq_offline,
             features=feats,
             features_demeaned=feats_demeaned,
+            gaze2d_gap_sec=gaze2d_gap_sec,
+            gaze3d_gap_sec=gaze3d_gap_sec,
+            L_pupil_gap_sec=l_pupil_gap_sec,
+            R_pupil_gap_sec=r_pupil_gap_sec,
         )
         os.replace(tmp_path, cache_npz_path)
         logger.info("Saved validated gaze cache (%s) atomically to %s", GAZE_CACHE_VERSION, cache_npz_path)
@@ -869,6 +950,10 @@ def _load_or_build_real_gaze_dataset(
         "seq_offline": seq_offline,
         "features": feats,
         "features_demeaned": feats_demeaned,
+        "gaze2d_gap_sec": gaze2d_gap_sec,
+        "gaze3d_gap_sec": gaze3d_gap_sec,
+        "L_pupil_gap_sec": l_pupil_gap_sec,
+        "R_pupil_gap_sec": r_pupil_gap_sec,
         "folds": folds,
     }
 
@@ -1016,11 +1101,11 @@ def run_ocular_baselines(
     # Phase E: Per-window causal demeaned spatial shortcut control
     Xg_dem, _ = select_feature_groups(X_dem, ["G1_spatial", "G2_dynamics", "G3_fixation", "G4_saccade", "G5_pupillometry"])
     lg_dem, pr_dem, fa_dem, cal_dem_f = _fit_classical_oof(Xg_dem, y_all, has_gaze, folds, model_kind="logreg", seed=seed)
-    results.append(_summarize_model("E_ctrl_trial_demeaned_G1_G5__logreg", y_all, pr_dem, trial_ids, has_gaze, fa_dem, content_tid, subjects))
-    saved_oof["logits_E_ctrl_trial_demeaned"] = lg_dem
-    saved_oof["probs_E_ctrl_trial_demeaned"] = pr_dem
+    results.append(_summarize_model("E_ctrl_per_window_demeaned_G1_G5__logreg", y_all, pr_dem, trial_ids, has_gaze, fa_dem, content_tid, subjects))
+    saved_oof["logits_E_ctrl_per_window_demeaned"] = lg_dem
+    saved_oof["probs_E_ctrl_per_window_demeaned"] = pr_dem
     for fk, cal_lg in cal_dem_f.items():
-        saved_oof[f"cal_logits_E_ctrl_trial_demeaned_{fk}"] = cal_lg
+        saved_oof[f"cal_logits_E_ctrl_per_window_demeaned_{fk}"] = cal_lg
 
     # Phase E: Window-shuffled negative control
     rng = np.random.default_rng(seed + 100)

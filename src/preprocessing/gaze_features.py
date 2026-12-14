@@ -21,6 +21,8 @@ import numpy as np
 
 from src.preprocessing.gaze_preprocessing import CAUSAL_GAZE_CHANNELS, TARGET_FS
 
+FRESH_GAP_SEC = 0.06
+
 _CH = {name: idx for idx, name in enumerate(CAUSAL_GAZE_CHANNELS)}
 
 G1_NAMES: tuple[str, ...] = (
@@ -56,7 +58,11 @@ G5_NAMES: tuple[str, ...] = (
 G6_NAMES: tuple[str, ...] = (
     "gaze2d_valid_frac", "gaze3d_valid_frac",
     "L_pupil_valid_frac", "R_pupil_valid_frac",
+    "gaze2d_fresh_frac", "gaze3d_fresh_frac",
+    "L_pupil_fresh_frac", "R_pupil_fresh_frac",
     "gap_mean_sec", "gap_max_sec",
+    "L_pupil_gap_mean_sec", "L_pupil_gap_max_sec",
+    "R_pupil_gap_mean_sec", "R_pupil_gap_max_sec",
 )
 
 GAZE_FEATURE_NAMES: tuple[str, ...] = (
@@ -130,18 +136,27 @@ def extract_window_gaze_features(
     vl = w[:, _CH["L_pupil_valid"]] > 0.5
     vr = w[:, _CH["R_pupil_valid"]] > 0.5
     gap = w[:, _CH["gap_sec"]]
+    gap2d = w[:, _CH["gaze2d_gap_sec"]]
+    gap3d = w[:, _CH["gaze3d_gap_sec"]]
+    lp_gap = w[:, _CH["L_pupil_gap_sec"]]
+    rp_gap = w[:, _CH["R_pupil_gap_sec"]]
+
+    v2_fresh = v2 & (gap2d <= FRESH_GAP_SEC)
+    v3_fresh = v3 & (gap3d <= FRESH_GAP_SEC)
+    vl_fresh = vl & (lp_gap <= FRESH_GAP_SEC)
+    vr_fresh = vr & (rp_gap <= FRESH_GAP_SEC)
 
     # --- G1: Spatial ---
-    g2x_v = g2x[v2]
-    g2y_v = g2y[v2]
+    g2x_v = g2x[v2_fresh]
+    g2y_v = g2y[v2_fresh]
     g2x_m, g2x_s, g2x_med, g2x_iqr = _safe_stats(g2x_v)
     g2y_m, g2y_s, g2y_med, g2y_iqr = _safe_stats(g2y_v)
 
-    if np.any(v3):
-        g3x_m = float(np.mean(g3x[v3]))
-        g3y_m = float(np.mean(g3y[v3]))
-        g3z_m = float(np.mean(g3z[v3]))
-        az = np.degrees(np.arctan2(g3x[v3], np.where(np.abs(g3z[v3]) > 1e-6, g3z[v3], 1e-6)))
+    if np.any(v3_fresh):
+        g3x_m = float(np.mean(g3x[v3_fresh]))
+        g3y_m = float(np.mean(g3y[v3_fresh]))
+        g3z_m = float(np.mean(g3z[v3_fresh]))
+        az = np.degrees(np.arctan2(g3x[v3_fresh], np.where(np.abs(g3z[v3_fresh]) > 1e-6, g3z[v3_fresh], 1e-6)))
         az_m = float(np.mean(az))
         az_s = float(np.std(az))
         az_abs = float(np.mean(np.abs(az)))
@@ -168,7 +183,7 @@ def extract_window_gaze_features(
     if n_samples >= 2:
         dx = np.diff(g2x) * fs
         dy = np.diff(g2y) * fs
-        pair_v = v2[1:] & v2[:-1]
+        pair_v = v2_fresh[1:] & v2_fresh[:-1]
         vx_v = dx[pair_v]
         vy_v = dy[pair_v]
         sp_all = np.hypot(dx, dy)
@@ -203,12 +218,12 @@ def extract_window_gaze_features(
     g2 = [vx_ma, vy_ma, sp_m, sp_s, sp_p90, sp_max, acc_ma, path_len, disp]
 
     # --- G3: Fixations (causal I-VT) ---
-    # Require fresh gaze2d samples (gap <= 0.06s) so ZOH-held dropout plateaus
+    # Require fresh gaze2d samples (gap2d <= 0.06s) so ZOH-held dropout plateaus
     # (up to max_hold_sec=0.5s) are never counted as fixations, while normal
     # ~50 Hz gaze2d (gap <= 0.02s) is unaffected even when pupils are NaN.
     min_fix_n = max(2, int(round(min_fix_sec * fs)))
     if len(sp_all) > 0:
-        fix_step = pair_v & (gap[1:] <= 0.06) & (gap[:-1] <= 0.06) & (sp_all <= ivt_speed_thresh)
+        fix_step = pair_v & (sp_all <= ivt_speed_thresh)
         fix_runs = [(s, ln) for s, ln in _run_lengths(fix_step) if ln >= min_fix_n]
     else:
         fix_runs = []
@@ -231,9 +246,23 @@ def extract_window_gaze_features(
     g3 = [fix_count, fix_rate, fix_dur_m, fix_dur_max, fix_frac, fix_x_m, fix_y_m]
 
     # --- G4: Saccades ---
+    # Guard a brief causal post-gap window after any non-fresh sample (~v2_fresh)
+    # so 10 Hz causal Butterworth step-response transients at post-dropout
+    # recovery are not misclassified as saccades.
     min_sacc_n = max(1, int(round(min_sacc_sec * fs)))
     if len(sp_all) > 0:
-        sacc_step = pair_v & (sp_all > ivt_speed_thresh)
+        if np.all(v2_fresh):
+            sacc_fresh = v2_fresh
+        else:
+            post_gap_guard = max(1, int(round(0.12 * fs)))
+            stale_idx = np.flatnonzero(~v2_fresh)
+            guarded = np.zeros(n_samples, dtype=bool)
+            for offset in range(post_gap_guard + 1):
+                targets = stale_idx + offset
+                targets = targets[targets < n_samples]
+                guarded[targets] = True
+            sacc_fresh = ~guarded
+        sacc_step = pair_v & sacc_fresh[1:] & sacc_fresh[:-1] & (sp_all > ivt_speed_thresh)
         sacc_runs = [(s, ln) for s, ln in _run_lengths(sacc_step) if ln >= min_sacc_n]
     else:
         sacc_runs = []
@@ -283,10 +312,10 @@ def extract_window_gaze_features(
             dstd = 0.0
         return pm, ps, piqr, slope, dstd
 
-    lp_m, lp_s, lp_iqr, lp_sl, lp_ds = _pupil_stats(lp, vl)
-    rp_m, rp_s, rp_iqr, rp_sl, rp_ds = _pupil_stats(rp, vr)
+    lp_m, lp_s, lp_iqr, lp_sl, lp_ds = _pupil_stats(lp, vl_fresh)
+    rp_m, rp_s, rp_iqr, rp_sl, rp_ds = _pupil_stats(rp, vr_fresh)
 
-    both_v = vl & vr
+    both_v = vl_fresh & vr_fresh
     if np.sum(both_v) >= 2:
         l_b = lp[both_v]
         r_b = rp[both_v]
@@ -300,13 +329,13 @@ def extract_window_gaze_features(
         lr_diff = 0.0
         lr_corr = 0.0
 
-    # Heuristic blink/dropout bursts: contiguous invalid or stale-held (> 60 ms)
-    # runs between 50 ms and 600 ms (captures 110-600 ms drops even while ZOH-held
-    # up to max_hold_sec=0.5s, since native 50 Hz dt=0.02s).
-    any_invalid = ~(v2 & (vl | vr))
-    blink_mask = any_invalid | (gap > 0.06)
+    # Heuristic blink/dropout bursts: contiguous non-fresh runs in gaze2d or
+    # either pupil channel (including pupil-only and single-pupil dropouts
+    # held up to max_hold_sec=0.5s), between 30 ms and 600 ms of stale time
+    # (captures >= ~90-100 ms dropouts since freshness threshold is 60 ms).
+    blink_mask = (~v2_fresh) | (~vl_fresh) | (~vr_fresh) | (gap2d > FRESH_GAP_SEC)
     drop_runs = _run_lengths(blink_mask)
-    blink_runs = [(s, ln) for s, ln in drop_runs if 0.05 <= ln * dt <= 0.60]
+    blink_runs = [(s, ln) for s, ln in drop_runs if 0.03 <= ln * dt <= 0.60]
     blink_count = float(len(blink_runs))
     blink_rate = float(blink_count / win_sec)
     drop_dur_m = float(np.mean([ln * dt for _, ln in drop_runs])) if drop_runs else 0.0
@@ -324,8 +353,16 @@ def extract_window_gaze_features(
         float(np.mean(v3)),
         float(np.mean(vl)),
         float(np.mean(vr)),
+        float(np.mean(v2_fresh)),
+        float(np.mean(v3_fresh)),
+        float(np.mean(vl_fresh)),
+        float(np.mean(vr_fresh)),
         float(np.mean(gap)),
         float(np.max(gap)) if len(gap) > 0 else 0.0,
+        float(np.mean(lp_gap)),
+        float(np.max(lp_gap)) if len(lp_gap) > 0 else 0.0,
+        float(np.mean(rp_gap)),
+        float(np.max(rp_gap)) if len(rp_gap) > 0 else 0.0,
     ]
 
     feat = np.array(g1 + g2 + g3 + g4 + g5 + g6, dtype=np.float32)

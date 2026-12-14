@@ -368,13 +368,21 @@ from pathlib import Path
 
 REPO_DIR = Path("/kaggle/working/gaze_aad")
 TEST_FILES = [
+    # 4 Stage 3.8 ocular test files
     "tests/test_gaze_loader.py",
     "tests/test_gaze_preprocessing.py",
     "tests/test_gaze_features.py",
     "tests/test_stage3_8_gaze_study.py",
+    # 9 core & Stage 3.6 regression test files
     "tests/test_synchronization.py",
     "tests/test_split_integrity.py",
     "tests/test_no_leakage.py",
+    "tests/test_negative_controls.py",
+    "tests/test_windowing.py",
+    "tests/test_preprocessing_parity.py",
+    "tests/test_audit_repairs.py",
+    "tests/test_stage3_6_confirmatory.py",
+    "tests/test_stage3_6_raw_streaming_runtime.py",
 ]
 
 cmd = [sys.executable, "-m", "pytest", "-x", "-q", *TEST_FILES]
@@ -487,7 +495,7 @@ for t_name, t_res in trf_summary["causal"]["targets"].items():
     print(f"  {t_name:16s} | att-unatt={t_res['att_minus_unatt_r']:+.5f} | p={t_res['perm_p_value']:.4f}")
 ```
 
-### Cell 12: Phase F — Auto-Select Best Causal Ocular Model & Run Incremental Multimodal Fusion
+### Cell 12: Phase F — Predeclared Primary Causal Ocular Model (O6) & Incremental Multimodal Fusion
 ```python
 import json
 import subprocess
@@ -503,23 +511,14 @@ B2_AUDIO_EEG_DIR = Path(
     "/kaggle/working/b2_cache/preprocessed_64hz_causal_b2_temporal_6ch_fc_cp_good_subset_car_legacy_rolling_30s_w0.5_500ms"
 )
 
-ce_summary = json.loads((PHASE_CE_DIR / "stage3_8_ocular_baselines_summary.json").read_text(encoding="utf-8"))
-by_model = {r["model"]: r for r in ce_summary["results"]}
-
-# Strictly restrict auto-selection to causal primary ocular candidates (never O8 offline-compat or O5 quality-only)
-CANDIDATES = [
-    ("O6_causal_G1_G5__logreg", "probs_O6_causal_G1_G5__logreg"),
-    ("O7_causal_tcn", "probs_O7_causal_tcn"),
-]
-best_name, selected_key = max(
-    CANDIDATES,
-    key=lambda pair: (by_model[pair[0]]["acc_10s_valid"], by_model[pair[0]]["acc_10s_all"]),
-)
+# Predeclared primary causal ocular model (never selected via outer-test acc_10s_*)
+PRIMARY_MODEL = "O6_causal_G1_G5__logreg"
+PRIMARY_KEY = "probs_O6_causal_G1_G5__logreg"
 
 oof_path = PHASE_CE_DIR / "stage3_8_ocular_oof_predictions.npz"
 oof = np.load(oof_path, allow_pickle=False)
-assert selected_key in oof.files, f"Selected ocular key {selected_key!r} missing from {oof_path}"
-print(f"Auto-selected causal ocular model: {best_name} -> --ocular-key {selected_key}")
+assert PRIMARY_KEY in oof.files, f"Primary ocular key {PRIMARY_KEY!r} missing from {oof_path}"
+print(f"Using predeclared primary causal ocular model: {PRIMARY_MODEL} -> --ocular-key {PRIMARY_KEY}")
 
 cmd = [
     sys.executable,
@@ -530,7 +529,7 @@ cmd = [
     "--b2-cache-dir", str(B2_AUDIO_EEG_DIR),
     "--ocular-oof", str(oof_path),
     "--split-manifest", str(FREEZE_DIR / "split_manifest_52_12_16_20.json"),
-    "--ocular-key", selected_key,
+    "--ocular-key", PRIMARY_KEY,
 ]
 subprocess.run(cmd, cwd=REPO_DIR, check=True)
 
@@ -538,6 +537,28 @@ fusion_summary = json.loads((PHASE_F_DIR / "stage3_8_fusion_summary.json").read_
 for m in fusion_summary["metrics"]:
     print(f"{m['model']:28s} | 10s_all={m['acc_10s_all']:.4f} | 30s_all={m['acc_30s_all']:.4f}")
 print("Paired M4 - M0:", json.dumps(fusion_summary["paired_delta_M4_minus_M0"], indent=2))
+
+# Optional secondary exploratory fusion with O7_causal_tcn (set RUN_SECONDARY_O7 = True to run)
+RUN_SECONDARY_O7 = False
+if RUN_SECONDARY_O7:
+    SECONDARY_KEY = "probs_O7_causal_tcn"
+    assert SECONDARY_KEY in oof.files, f"Secondary ocular key {SECONDARY_KEY!r} missing from {oof_path}"
+    PHASE_F_O7_DIR = Path("/kaggle/working/stage3_8_results/phase_f_fusion_secondary_o7")
+    subprocess.run(
+        [
+            sys.executable,
+            "scripts/60_stage3_8_ocular_fusion.py",
+            "--out-dir", str(PHASE_F_O7_DIR),
+            "--stage3-6-oof", str(FREEZE_DIR / "stage3_6_oof_predictions.npz"),
+            "--stage3-6-freeze-dir", str(FREEZE_DIR),
+            "--b2-cache-dir", str(B2_AUDIO_EEG_DIR),
+            "--ocular-oof", str(oof_path),
+            "--split-manifest", str(FREEZE_DIR / "split_manifest_52_12_16_20.json"),
+            "--ocular-key", SECONDARY_KEY,
+        ],
+        cwd=REPO_DIR,
+        check=True,
+    )
 ```
 
 ### Cell 13: Comprehensive Artifact & Protocol Integrity Validator
@@ -581,7 +602,7 @@ assert audit["n_trials_expected"] == 1680 and audit["n_trials_present"] == 1678
 assert ce_sum["n_windows_total"] == 8000 and ce_sum["n_windows_valid"] == 7990
 n_audio_loaded = trf_sum.get("n_audio_trials_loaded", trf_sum.get("audio_provenance", {}).get("n_audio_trials_loaded"))
 assert n_audio_loaded == 1600, f"Unexpected n_audio_trials_loaded={n_audio_loaded}"
-assert fus_sum["ocular_key"] in ("probs_O6_causal_G1_G5__logreg", "probs_O7_causal_tcn")
+assert fus_sum["ocular_key"] == "probs_O6_causal_G1_G5__logreg"
 
 # 2. Global window index alignment & array shapes
 s36 = np.load(FREEZE_DIR / "stage3_6_oof_predictions.npz", allow_pickle=False)
@@ -592,7 +613,9 @@ for arr_name in ("y_all", "subjects", "trial_ids"):
     assert np.array_equal(s36[arr_name], gcache[arr_name]), f"Mismatch on {arr_name} vs gaze cache"
     assert np.array_equal(s36[arr_name], ocoof[arr_name]), f"Mismatch on {arr_name} vs ocular OOF"
 assert np.array_equal(s36["content_tid"].astype(str), gcache["content_tid"].astype(str))
-assert str(gcache["cache_version"].item() if hasattr(gcache["cache_version"], "item") else gcache["cache_version"]) == "stage3_8_gaze_v2"
+assert str(gcache["cache_version"].item() if hasattr(gcache["cache_version"], "item") else gcache["cache_version"]) == "stage3_8_gaze_v3"
+for gap_key in ("gaze2d_gap_sec", "gaze3d_gap_sec", "L_pupil_gap_sec", "R_pupil_gap_sec"):
+    assert gap_key in gcache.files and gcache[gap_key].shape == (8000, 640), f"Missing/bad {gap_key}"
 assert int(np.sum(ocoof["has_gaze"])) == 7990
 
 probs_keys = [k for k in ocoof.files if k.startswith("probs_")]
@@ -609,11 +632,15 @@ for f in manifest["folds"]:
     assert sum(len(s) for s in sets) == 8000
     assert len(set().union(*sets)) == 8000, f"Overlap in fold {f['fold']}"
 
-cal_keys = [k for k in ocoof.files if k.startswith("cal_logits_")]
-assert len(cal_keys) >= 5, f"Expected fold-specific cal_logits_* arrays, found {len(cal_keys)}"
+for k in range(5):
+    cal_key = f"cal_logits_O6_causal_G1_G5__logreg_f{k}"
+    assert cal_key in ocoof.files, f"Missing fold-specific calibration array {cal_key}"
+cal_prov = fus_sum.get("calibration_provenance", {})
+assert cal_prov.get("ocular_cal_source") == "fold_specific_cal_logits_O6_causal_G1_G5__logreg", f"Unexpected ocular_cal_source: {cal_prov}"
+assert all("oof_fallback" not in str(v) for v in cal_prov.values()), f"Calibration fell back to OOF: {cal_prov}"
 assert "fold_weights" in fus_sum and len(fus_sum["fold_weights"]["M4_eeg_imu_plus_ocular"]) == 5
 
-print("ALL PROTOCOL & ARTIFACT VALIDATIONS PASSED (8,000 windows, 7,990 valid gaze, 1,600 audio trials, zero leakage).")
+print("Split and artifact integrity checks passed (8,000 windows, 7,990 valid gaze, 1,600 audio trials).")
 ```
 
 ### Cell 14: Bundle `/kaggle/working/stage3_8_results.tar.gz` and Display Download Link
@@ -667,11 +694,11 @@ All 7 gates must pass before claiming Stage 3.8 Kaggle execution is complete:
 3. **Gate 2 — Phase A Raw Gaze Forensic Audit (Cell 9)**:
    - `1,680` expected trials, `1,678` present trials, exact 2 missing (`S02/eval_077`, `S02/eval_078`), `all_monotonic_t == True`, schema and PNG plots generated.
 4. **Gate 3 — Phase C/E Ocular Baselines & Spatial Controls (Cell 10)**:
-   - `8,000` total / `7,990` valid gaze windows evaluated across `O0`–`O9`, spatial controls (`O6c_causal_no_spatial_G2_G5`, `E_ctrl_trial_demeaned`, `E_ctrl_shuffled`, `O5_G6_quality_only`), window sweep (`5s/10s/15s/30s`), and 16-fold LOSO, with fold-specific `cal_logits_*` arrays saved.
+   - `8,000` total / `7,990` valid gaze windows evaluated across `O0`–`O9`, spatial controls (`O6c_causal_no_spatial_G2_G5`, `E_ctrl_per_window_demeaned_G1_G5__logreg`, `E_ctrl_shuffled_windows__logreg`, `O5_G6_quality_only`), window sweep (`5s/10s/15s/30s`), and 16-fold LOSO, with fold-specific `cal_logits_*` arrays saved.
 5. **Gate 4 — Phase D Ocular Speech Tracking (Cell 11)**:
-   - `n_audio_trials_loaded == 1600`, `1,000` trial-level speaker permutations across 7 ocular targets with BH-FDR `perm_p_value_fdr` and causal vs symmetric/noncausal lag controls.
+   - `n_audio_trials_loaded == 1600`, `1,000` within-subject blocked trial-level speaker permutations (conditional test-set label-association permutation test conditioned on trained TRF weights) across 7 ocular targets with BH-FDR `perm_p_value_fdr` and causal vs symmetric/noncausal lag controls.
 6. **Gate 5 — Phase F Incremental Multimodal Fusion (Cell 12)**:
-   - Auto-selected best causal ocular key (`probs_O6_causal_G1_G5__logreg` or `probs_O7_causal_tcn`), fold-specific calibration weights (with frozen Stage 3.6 worker `cal` + `--b2-cache-dir` exact 5-stream `M0` parity), `M0`–`M4` (including `M3_imu_only_plus_ocular` and `M3b_warmjoint_plus_ocular`), paired cluster-bootstrap 95% CIs, and McNemar p-values.
+   - Predeclared primary causal ocular model (`probs_O6_causal_G1_G5__logreg`, with `probs_O7_causal_tcn` as optional secondary), fold-specific calibration weights (with frozen Stage 3.6 worker `cal` + `--b2-cache-dir` exact 5-stream `M0` parity), `M0`–`M4` (including `M3_imu_only_plus_ocular` and `M3b_warmjoint_plus_ocular`), paired cluster-bootstrap 95% CIs, and McNemar p-values.
 7. **Gate 6 — Final Artifact Validation & Result Bundle (Cells 13–14)**:
    - Cell 13 validator passes all schema, shape `(8000, 4)`, global index alignment, split-disjointness, and provenance assertions.
    - `/kaggle/working/stage3_8_results.tar.gz` verified non-empty and ready for download.

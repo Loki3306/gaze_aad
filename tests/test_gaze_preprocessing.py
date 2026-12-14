@@ -160,3 +160,68 @@ def test_causal_max_hold_sec_sensitivity() -> None:
     assert out_short["seq_64hz"][idx, ch["gaze2d_x"]] == 0.0
     assert out_long["seq_64hz"][idx, ch["gaze2d_valid"]] == 1.0
     assert out_long["seq_64hz"][idx, ch["gap_sec"]] > 0.25
+
+
+def test_per_channel_gap_tracking_and_recovery() -> None:
+    t = np.arange(-0.5, 30.1, 0.02)
+    n = len(t)
+    g = {
+        "has_gaze": True,
+        "t": t,
+        "t_rel": t,
+        "gaze2d": np.column_stack([np.full(n, 0.4), np.full(n, 0.5)]),
+        "gaze3d": np.column_stack([np.full(n, 0.1), np.full(n, 0.0), np.ones(n)]),
+        "L_pupil": np.full(n, 3.5),
+        "R_pupil": np.full(n, 3.6),
+    }
+
+    # 1) 200ms pupil-only dropout [4.0, 4.2): gaze2d & gaze3d stay valid
+    p_drop = (t >= 4.0) & (t < 4.2)
+    g["L_pupil"][p_drop] = np.nan
+    g["R_pupil"][p_drop] = np.nan
+
+    # 2) 200ms single-pupil dropout [8.0, 8.2): only L_pupil drops
+    lp_drop = (t >= 8.0) & (t < 8.2)
+    g["L_pupil"][lp_drop] = np.nan
+
+    # 3) 200ms gaze-only dropout [12.0, 12.2): gaze2d & gaze3d drop, pupils stay valid
+    g_drop = (t >= 12.0) & (t < 12.2)
+    g["gaze2d"][g_drop] = np.nan
+    g["gaze3d"][g_drop] = np.nan
+    # Post-dropout gaze jump after recovery
+    g["gaze2d"][t >= 12.2, 0] = 0.7
+
+    out = preprocess_gaze_causal(g, max_hold_sec=0.5)
+    seq = out["seq_64hz"]
+    ch = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
+
+    # gap_sec must match gaze2d_gap_sec identically
+    np.testing.assert_allclose(seq[:, ch["gap_sec"]], seq[:, ch["gaze2d_gap_sec"]], atol=0.0, rtol=0.0)
+
+    # During pupil-only dropout: L/R pupil gaps climb while gaze2d/gaze3d gaps stay <= 0.025
+    idx_p = int(round(4.18 * 64))
+    assert seq[idx_p, ch["L_pupil_valid"]] == 1.0
+    assert seq[idx_p, ch["R_pupil_valid"]] == 1.0
+    assert seq[idx_p, ch["L_pupil_gap_sec"]] > 0.15
+    assert seq[idx_p, ch["R_pupil_gap_sec"]] > 0.15
+    assert seq[idx_p, ch["gaze2d_gap_sec"]] <= 0.025
+    assert seq[idx_p, ch["gaze3d_gap_sec"]] <= 0.025
+
+    # During single-pupil dropout: only L_pupil_gap_sec climbs
+    idx_lp = int(round(8.18 * 64))
+    assert seq[idx_lp, ch["L_pupil_gap_sec"]] > 0.15
+    assert seq[idx_lp, ch["R_pupil_gap_sec"]] <= 0.025
+    assert seq[idx_lp, ch["gaze2d_gap_sec"]] <= 0.025
+
+    # During gaze-only dropout: gaze2d/gaze3d gaps climb while pupil gaps stay <= 0.025
+    idx_g = int(round(12.18 * 64))
+    assert seq[idx_g, ch["gaze2d_gap_sec"]] > 0.15
+    assert seq[idx_g, ch["gaze3d_gap_sec"]] > 0.15
+    assert seq[idx_g, ch["L_pupil_gap_sec"]] <= 0.025
+    assert seq[idx_g, ch["R_pupil_gap_sec"]] <= 0.025
+
+    # Post-dropout recovery: all gaps return to <= 0.025 and gaze2d_x settles to 0.7
+    recov_slice = slice(int(round(12.4 * 64)), int(round(13.0 * 64)))
+    assert np.max(seq[recov_slice, ch["gaze2d_gap_sec"]]) <= 0.025
+    assert np.max(seq[recov_slice, ch["gaze3d_gap_sec"]]) <= 0.025
+    assert np.max(np.abs(seq[recov_slice, ch["gaze2d_x"]] - 0.7)) < 1e-3

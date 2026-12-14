@@ -52,6 +52,10 @@ CAUSAL_GAZE_CHANNELS: tuple[str, ...] = (
     "L_pupil_valid",
     "R_pupil_valid",
     "gap_sec",
+    "gaze2d_gap_sec",
+    "gaze3d_gap_sec",
+    "L_pupil_gap_sec",
+    "R_pupil_gap_sec",
 )
 
 
@@ -342,9 +346,9 @@ def preprocess_gaze_causal(
     gy, gy_v, gy_gap = _causal_zoh_channel(ts, g2[:, 1], t_grid_full, max_hold_sec=max_hold_sec)
     g2_valid = np.minimum(gx_v, gy_v)
 
-    x3, x3_v, _ = _causal_zoh_channel(ts, g3[:, 0], t_grid_full, max_hold_sec=max_hold_sec)
-    y3, y3_v, _ = _causal_zoh_channel(ts, g3[:, 1], t_grid_full, max_hold_sec=max_hold_sec)
-    z3, z3_v, _ = _causal_zoh_channel(ts, g3[:, 2], t_grid_full, max_hold_sec=max_hold_sec)
+    x3, x3_v, x3_gap = _causal_zoh_channel(ts, g3[:, 0], t_grid_full, max_hold_sec=max_hold_sec)
+    y3, y3_v, y3_gap = _causal_zoh_channel(ts, g3[:, 1], t_grid_full, max_hold_sec=max_hold_sec)
+    z3, z3_v, z3_gap = _causal_zoh_channel(ts, g3[:, 2], t_grid_full, max_hold_sec=max_hold_sec)
     g3_valid = np.minimum(np.minimum(x3_v, y3_v), z3_v)
 
     lp_h, lp_v, lp_gap = _causal_zoh_channel(ts, lp, t_grid_full, max_hold_sec=max_hold_sec)
@@ -362,8 +366,12 @@ def preprocess_gaze_causal(
         )
     sigs[~within_hold_mask] = 0.0
 
-    # Track gaze2d staleness cleanly so pupil-only NaNs never inflate gap_sec
-    gap_overall = np.clip(np.maximum(gx_gap, gy_gap), 0.0, 5.0)
+    # Preserve per-channel sample age while keeping gap_sec = gaze2d_gap_sec
+    gaze2d_gap_sec = np.clip(np.maximum(gx_gap, gy_gap), 0.0, 5.0)
+    gaze3d_gap_sec = np.clip(np.maximum(np.maximum(x3_gap, y3_gap), z3_gap), 0.0, 5.0)
+    l_pupil_gap_sec = np.clip(lp_gap, 0.0, 5.0)
+    r_pupil_gap_sec = np.clip(rp_gap, 0.0, 5.0)
+    gap_overall = gaze2d_gap_sec
     full_arr = np.column_stack([
         sigs,
         g2_valid,
@@ -371,6 +379,10 @@ def preprocess_gaze_causal(
         lp_v,
         rp_v,
         gap_overall,
+        gaze2d_gap_sec,
+        gaze3d_gap_sec,
+        l_pupil_gap_sec,
+        r_pupil_gap_sec,
     ])[n_warm:].astype(np.float32)
 
     seq_w = np.stack([full_arr[s:e] for s, e in slices], axis=0) if n_win > 0 else np.zeros((0, win_n, n_ch), dtype=np.float32)

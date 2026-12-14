@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from src.preprocessing.gaze_features import (
     GAZE_FEATURE_GROUPS,
@@ -139,3 +140,80 @@ def test_b2_all_nan_pupils_preserve_g3_fixation() -> None:
     assert f[gap_max_idx] <= 0.025
     assert f[fix_cnt_idx] >= 1.0
     assert f[fix_frac_idx] > 0.9
+
+
+@pytest.mark.parametrize("dur_sec", [0.10, 0.20, 0.40])
+def test_pupil_only_dropouts_100ms_200ms_400ms(dur_sec: float) -> None:
+    trial = _make_50hz_steady_trial()
+    t = trial["t_rel"]
+    drop = (t >= 4.0) & (t < 4.0 + dur_sec)
+    trial["L_pupil"][drop] = np.nan
+    trial["R_pupil"][drop] = np.nan
+
+    out = preprocess_gaze_causal(trial, max_hold_sec=0.5)
+    f = extract_window_gaze_features(out["seq_w"][0])
+
+    idx = {name: i for i, name in enumerate(GAZE_FEATURE_NAMES)}
+    # Validity stays 1.0 (held <= 0.5s), but freshness drops for L & R pupils only
+    assert f[idx["gaze2d_valid_frac"]] == 1.0
+    assert f[idx["L_pupil_valid_frac"]] == 1.0
+    assert f[idx["R_pupil_valid_frac"]] == 1.0
+    assert f[idx["gaze2d_fresh_frac"]] == 1.0
+    assert f[idx["L_pupil_fresh_frac"]] < 1.0
+    assert f[idx["R_pupil_fresh_frac"]] < 1.0
+
+    # Per-channel gap stats reflect pupil dropout without inflating gaze2d gap
+    assert f[idx["gap_max_sec"]] <= 0.025
+    assert f[idx["L_pupil_gap_max_sec"]] >= dur_sec - 0.025
+    assert f[idx["R_pupil_gap_max_sec"]] >= dur_sec - 0.025
+
+    # Blink/dropout heuristic detects the pupil-only dropout; G3 fixation preserved
+    assert f[idx["blink_burst_count"]] >= 1.0
+    assert f[idx["fix_count"]] >= 1.0
+    assert f[idx["fix_frac"]] > 0.9
+
+
+def test_single_pupil_dropout() -> None:
+    trial = _make_50hz_steady_trial()
+    t = trial["t_rel"]
+    drop = (t >= 4.0) & (t < 4.2)
+    trial["L_pupil"][drop] = np.nan
+
+    out = preprocess_gaze_causal(trial, max_hold_sec=0.5)
+    f = extract_window_gaze_features(out["seq_w"][0])
+    idx = {name: i for i, name in enumerate(GAZE_FEATURE_NAMES)}
+
+    assert f[idx["L_pupil_fresh_frac"]] < 1.0
+    assert f[idx["R_pupil_fresh_frac"]] == 1.0
+    assert f[idx["gaze2d_fresh_frac"]] == 1.0
+    assert f[idx["L_pupil_gap_max_sec"]] >= 0.17
+    assert f[idx["R_pupil_gap_max_sec"]] <= 0.025
+    assert f[idx["blink_burst_count"]] >= 1.0
+    assert np.isclose(f[idx["R_pupil_mean"]], 3.5, atol=1e-3)
+
+
+def test_gaze_only_dropout_and_post_dropout_recovery() -> None:
+    trial = _make_50hz_steady_trial()
+    t = trial["t_rel"]
+    drop = (t >= 4.0) & (t < 4.2)
+    trial["gaze2d"][drop] = np.nan
+    trial["gaze3d"][drop] = np.nan
+    # Gaze shifts after recovery; post-gap jump must not be counted as a saccade
+    trial["gaze2d"][t >= 4.2, 0] = 0.8
+
+    out = preprocess_gaze_causal(trial, max_hold_sec=0.5)
+    f = extract_window_gaze_features(out["seq_w"][0])
+    idx = {name: i for i, name in enumerate(GAZE_FEATURE_NAMES)}
+
+    assert f[idx["gaze2d_fresh_frac"]] < 1.0
+    assert f[idx["gaze3d_fresh_frac"]] < 1.0
+    assert f[idx["L_pupil_fresh_frac"]] == 1.0
+    assert f[idx["R_pupil_fresh_frac"]] == 1.0
+    assert f[idx["gap_max_sec"]] >= 0.17
+    assert f[idx["L_pupil_gap_max_sec"]] <= 0.025
+    assert f[idx["blink_burst_count"]] >= 1.0
+    assert f[idx["fix_count"]] >= 2.0
+    assert f[idx["sacc_count"]] == 0.0
+    # Mean g2x reflects ~40% at 0.4 and ~60% at 0.8 -> ~0.64 (fresh samples only)
+    assert 0.60 < f[idx["g2x_mean"]] < 0.68
+    assert np.all(np.isfinite(f))

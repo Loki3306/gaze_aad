@@ -97,26 +97,52 @@ def extract_ocular_response_signals(seq_causal: np.ndarray, fs: float = TARGET_F
     }
 
 
-def extract_ocular_target_masks(seq_causal: np.ndarray) -> dict[str, np.ndarray]:
-    """Return `(N_win, T)` boolean validity masks for each ocular TRF target."""
+def extract_ocular_target_masks(
+    seq_causal: np.ndarray,
+    *,
+    gap_sec_by_channel: dict[str, np.ndarray] | None = None,
+    max_gap_sec: float = 0.06,
+) -> dict[str, np.ndarray]:
+    """Return `(N_win, T)` boolean validity + freshness (`gap <= max_gap_sec`) masks for each ocular TRF target."""
     v2 = seq_causal[:, :, _CH["gaze2d_valid"]] > 0.5
     vl = seq_causal[:, :, _CH["L_pupil_valid"]] > 0.5
     vr = seq_causal[:, :, _CH["R_pupil_valid"]] > 0.5
 
-    v2_pair = np.zeros_like(v2, dtype=bool)
-    v2_pair[:, 1:] = v2[:, 1:] & v2[:, :-1]
-    vl_pair = np.zeros_like(vl, dtype=bool)
-    vl_pair[:, 1:] = vl[:, 1:] & vl[:, :-1]
-    vr_pair = np.zeros_like(vr, dtype=bool)
-    vr_pair[:, 1:] = vr[:, 1:] & vr[:, :-1]
+    g2_gap = (
+        np.asarray(gap_sec_by_channel["gaze2d_gap_sec"], dtype=np.float64)
+        if gap_sec_by_channel is not None and "gaze2d_gap_sec" in gap_sec_by_channel
+        else seq_causal[:, :, _CH["gaze2d_gap_sec"]].astype(np.float64)
+    )
+    v2_fresh = v2 & (g2_gap <= float(max_gap_sec))
+
+    lp_gap = (
+        np.asarray(gap_sec_by_channel["L_pupil_gap_sec"], dtype=np.float64)
+        if gap_sec_by_channel is not None and "L_pupil_gap_sec" in gap_sec_by_channel
+        else seq_causal[:, :, _CH["L_pupil_gap_sec"]].astype(np.float64)
+    )
+    vl_fresh = vl & (lp_gap <= float(max_gap_sec))
+
+    rp_gap = (
+        np.asarray(gap_sec_by_channel["R_pupil_gap_sec"], dtype=np.float64)
+        if gap_sec_by_channel is not None and "R_pupil_gap_sec" in gap_sec_by_channel
+        else seq_causal[:, :, _CH["R_pupil_gap_sec"]].astype(np.float64)
+    )
+    vr_fresh = vr & (rp_gap <= float(max_gap_sec))
+
+    v2_pair = np.zeros_like(v2_fresh, dtype=bool)
+    v2_pair[:, 1:] = v2_fresh[:, 1:] & v2_fresh[:, :-1]
+    vl_pair = np.zeros_like(vl_fresh, dtype=bool)
+    vl_pair[:, 1:] = vl_fresh[:, 1:] & vl_fresh[:, :-1]
+    vr_pair = np.zeros_like(vr_fresh, dtype=bool)
+    vr_pair[:, 1:] = vr_fresh[:, 1:] & vr_fresh[:, :-1]
 
     return {
-        "gaze2d_x": v2,
-        "gaze2d_y": v2,
+        "gaze2d_x": v2_fresh,
+        "gaze2d_y": v2_fresh,
         "gaze_speed": v2_pair,
         "saccade_impulse": v2_pair,
-        "L_pupil": vl,
-        "R_pupil": vr,
+        "L_pupil": vl_fresh,
+        "R_pupil": vr_fresh,
         "pupil_deriv": vl_pair | vr_pair,
     }
 
@@ -217,6 +243,49 @@ def _fit_ridge_closed_form(X: np.ndarray, y: np.ndarray, alpha: float) -> np.nda
     return np.linalg.solve(xtx, xty)
 
 
+def _permute_labels_within_subject_trials(
+    y_ev: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    trial_ids_ev: np.ndarray | None = None,
+    subjects_ev: np.ndarray | None = None,
+) -> np.ndarray:
+    """Permute attended-speaker labels within each subject's outer-test trials.
+
+    Preserves per-subject speaker counts and assigns the same permuted label to
+    all overlapping windows of each trial (falling back to within-subject window
+    permutation if ``trial_ids_ev`` is None).
+    """
+    y_arr = np.asarray(y_ev, dtype=np.int64)
+    if len(y_arr) == 0:
+        return y_arr.copy()
+
+    if trial_ids_ev is not None:
+        tids = np.asarray(trial_ids_ev, dtype=np.int64)
+        _, first_idx, tid_inv = np.unique(tids, return_index=True, return_inverse=True)
+        trial_y = y_arr[first_idx]
+        if subjects_ev is not None:
+            trial_subj = np.asarray(subjects_ev, dtype=np.int64)[first_idx]
+        else:
+            trial_subj = np.zeros(len(first_idx), dtype=np.int64)
+
+        perm_trial_y = trial_y.copy()
+        for s in np.unique(trial_subj):
+            s_mask = trial_subj == s
+            perm_trial_y[s_mask] = rng.permutation(trial_y[s_mask])
+        return perm_trial_y[tid_inv]
+
+    if subjects_ev is not None:
+        subjs = np.asarray(subjects_ev, dtype=np.int64)
+        perm_y = y_arr.copy()
+        for s in np.unique(subjs):
+            s_mask = subjs == s
+            perm_y[s_mask] = rng.permutation(y_arr[s_mask])
+        return perm_y
+
+    return rng.permutation(y_arr)
+
+
 def run_trf_analysis(
     seq_causal: np.ndarray,
     aud_4spk: np.ndarray,
@@ -231,6 +300,8 @@ def run_trf_analysis(
     targets: tuple[str, ...] = OCULAR_TARGET_NAMES,
     trial_ids: np.ndarray | None = None,
     content_tid: np.ndarray | None = None,
+    subjects: np.ndarray | None = None,
+    gap_sec_by_channel: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Run multi-speaker Ridge TRF analysis with sample-level masking and negative controls.
 
@@ -240,11 +311,18 @@ def run_trf_analysis(
       same trial/window on identical valid ocular samples, controlling for shared
       broadband acoustic energy and general arousal/blink dynamics across the 4
       correlated speech streams.
+
+    Note on permutation test:
+      The speaker-label permutation test is a conditional test-set
+      label-association permutation test (conditioned on the fixed fold-trained
+      TRF weights). Within each permutation, trial labels are permuted within
+      each subject's outer-test trials, preserving per-subject speaker counts
+      and assigning the same permuted label to all overlapping windows of a trial.
     """
     rng = np.random.default_rng(seed)
     env, onset = extract_audio_envelope_and_onset(aud_4spk)
     ocular_map = extract_ocular_response_signals(seq_causal, fs=fs)
-    mask_map = extract_ocular_target_masks(seq_causal)
+    mask_map = extract_ocular_target_masks(seq_causal, gap_sec_by_channel=gap_sec_by_channel)
 
     # Nuisance regressors per window: intercept + validity masks + gap
     n_win, t_len = seq_causal.shape[0], seq_causal.shape[1]
@@ -438,27 +516,26 @@ def run_trf_analysis(
         else:
             ci_lo, ci_hi = 0.0, 0.0
 
-        # Trial-level speaker-label permutation when trial_ids is provided (window-level fallback otherwise)
+        # Conditional test-set label-association permutation test (conditioned on trained TRF weights):
+        # permutes trial labels within each subject's outer-test trials, preserving per-subject
+        # speaker counts and assigning the same permuted label to all windows of a trial.
         perm_diffs = np.zeros(n_perm, dtype=np.float64)
         perm_unit = "trial" if trial_ids is not None else "window"
         if n_ev > 0:
             spk_mat = oof_win_spk_r[t_name][ev]
-            if trial_ids is not None:
-                ev_tids = np.asarray(trial_ids, dtype=np.int64)[ev_idx]
-                _, tid_inv = np.unique(ev_tids, return_inverse=True)
-                n_ev_trials = int(np.max(tid_inv)) + 1
-                for p_i in range(n_perm):
-                    perm_trial_y = rng.integers(0, 4, size=n_ev_trials)
-                    perm_y = perm_trial_y[tid_inv]
-                    p_att = spk_mat[np.arange(n_ev), perm_y]
-                    p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
-                    perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
-            else:
-                for p_i in range(n_perm):
-                    perm_y = rng.integers(0, 4, size=n_ev)
-                    p_att = spk_mat[np.arange(n_ev), perm_y]
-                    p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
-                    perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
+            ev_y = np.asarray(y_all, dtype=np.int64)[ev_idx]
+            ev_tids = np.asarray(trial_ids, dtype=np.int64)[ev_idx] if trial_ids is not None else None
+            ev_subjs = np.asarray(subjects, dtype=np.int64)[ev_idx] if subjects is not None else None
+            for p_i in range(n_perm):
+                perm_y = _permute_labels_within_subject_trials(
+                    ev_y,
+                    rng=rng,
+                    trial_ids_ev=ev_tids,
+                    subjects_ev=ev_subjs,
+                )
+                p_att = spk_mat[np.arange(n_ev), perm_y]
+                p_unatt = (np.sum(spk_mat, axis=1) - p_att) / 3.0
+                perm_diffs[p_i] = float(np.mean(p_att - p_unatt))
             p_val = float((np.sum(perm_diffs >= obs_diff) + 1.0) / (n_perm + 1.0))
         else:
             p_val = 1.0
@@ -515,6 +592,12 @@ def run_trf_analysis(
             "against the 3 co-present unattended speech streams from the same recording and "
             "valid ocular samples, controlling for shared variance across the 4 correlated speech streams."
         ),
+        "perm_test_scope": "conditional_test_set_label_association",
+        "perm_test_note": (
+            "Conditional test-set label-association permutation test (conditioned on fixed "
+            "fold-trained TRF weights); permutes trial labels within each subject's outer-test "
+            "trials, preserving per-subject speaker counts and trial-level label consistency."
+        ),
         "targets": target_results,
     }
 
@@ -565,6 +648,7 @@ def _build_synthetic_trf_data(n_win: int = 80, seed: int = 3803) -> dict[str, An
         "has_gaze": has_gaze,
         "trial_ids": trial_ids,
         "content_tid": content_tid,
+        "subjects": (trial_ids // 4) + 1,
         "folds": folds,
     }
 
@@ -585,17 +669,17 @@ def main() -> None:
         res_causal = run_trf_analysis(
             d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
             lag_mode="causal", n_perm=args.n_perm,
-            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"], subjects=d["subjects"],
         )
         res_noncausal = run_trf_analysis(
             d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
             lag_mode="noncausal_only", n_perm=args.n_perm,
-            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"], subjects=d["subjects"],
         )
         res_sym = run_trf_analysis(
             d["seq_causal"], d["aud_4spk"], d["y_all"], d["has_gaze"], d["folds"],
             lag_mode="symmetric", n_perm=args.n_perm,
-            trial_ids=d["trial_ids"], content_tid=d["content_tid"],
+            trial_ids=d["trial_ids"], content_tid=d["content_tid"], subjects=d["subjects"],
         )
         out = {
             "causal": res_causal,
@@ -620,6 +704,11 @@ def main() -> None:
         seq_causal = gz["seq_causal"]
         y_all = gz["y_all"].astype(np.int64)
         has_gaze = gz["has_gaze"].astype(bool)
+        gap_sec_by_channel = {
+            k: gz[k]
+            for k in ("gaze2d_gap_sec", "gaze3d_gap_sec", "L_pupil_gap_sec", "R_pupil_gap_sec")
+            if k in gz.files
+        } or None
     manifest = json.loads(args.split_manifest.read_text(encoding="utf-8"))
     n_win = len(subjects)
     t_len = seq_causal.shape[1]
@@ -651,17 +740,20 @@ def main() -> None:
     res_causal = run_trf_analysis(
         seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
         lag_mode="causal", n_perm=args.n_perm,
-        trial_ids=trial_ids, content_tid=content_tid,
+        trial_ids=trial_ids, content_tid=content_tid, subjects=subjects,
+        gap_sec_by_channel=gap_sec_by_channel,
     )
     res_noncausal = run_trf_analysis(
         seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
         lag_mode="noncausal_only", n_perm=args.n_perm,
-        trial_ids=trial_ids, content_tid=content_tid,
+        trial_ids=trial_ids, content_tid=content_tid, subjects=subjects,
+        gap_sec_by_channel=gap_sec_by_channel,
     )
     res_sym = run_trf_analysis(
         seq_causal, aud_4spk, y_all, has_gaze, manifest["folds"],
         lag_mode="symmetric", n_perm=args.n_perm,
-        trial_ids=trial_ids, content_tid=content_tid,
+        trial_ids=trial_ids, content_tid=content_tid, subjects=subjects,
+        gap_sec_by_channel=gap_sec_by_channel,
     )
     out = {
         "causal": res_causal,

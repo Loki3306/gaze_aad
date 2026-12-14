@@ -66,6 +66,8 @@ def test_phase_c_and_e_ocular_baselines_synthetic(tmp_path: Path) -> None:
     # Planted spatial signal should make O1/O6 well above 0.25 chance, while shuffled control stays near chance
     assert by_name["O6_causal_G1_G5__logreg"]["acc_10s_valid"] > 0.60
     assert by_name["E_ctrl_shuffled_windows__logreg"]["acc_10s_valid"] < 0.40
+    assert "E_ctrl_per_window_demeaned_G1_G5__logreg" in by_name
+    assert "E_ctrl_trial_demeaned_G1_G5__logreg" not in by_name
 
 
 def test_phase_d_ocular_speech_tracking_synthetic() -> None:
@@ -416,7 +418,11 @@ def test_b7_cache_provenance_validation_and_rebuild(tmp_path: Path) -> None:
     assert cache_p.exists()
     assert np.all(d1["has_gaze"])
     with np.load(cache_p, allow_pickle=True) as z:
-        assert str(z["cache_version"].item()) == "stage3_8_gaze_v2"
+        assert str(z["cache_version"].item()) == "stage3_8_gaze_v3"
+        for gk in ("gaze2d_gap_sec", "gaze3d_gap_sec", "L_pupil_gap_sec", "R_pupil_gap_sec"):
+            assert gk in z.files
+            assert z[gk].shape == (10, 640)
+            assert gk in d1 and d1[gk].shape == (10, 640)
         orig_params = str(z["params_json"].item())
         orig_y_sha = str(z["y_all_sha256"].item())
 
@@ -451,3 +457,98 @@ def test_b7_cache_provenance_validation_and_rebuild(tmp_path: Path) -> None:
     assert np.all(d4["has_gaze"])
     with np.load(cache_p, allow_pickle=True) as z:
         assert str(z["y_all_sha256"].item()) == orig_y_sha
+
+
+def test_phase_f_no_outer_test_primary_selection() -> None:
+    guide_text = (REPO_ROOT / "docs" / "STAGE3_8_KAGGLE_EXECUTION_GUIDE.md").read_text(encoding="utf-8")
+    c12_start = guide_text.index("### Cell 12:")
+    c13_start = guide_text.index("### Cell 13:")
+    cell12 = guide_text[c12_start:c13_start]
+
+    assert "probs_O6_causal_G1_G5__logreg" in cell12
+    assert "acc_10s_valid" not in cell12
+    assert "max(" not in cell12
+
+    s60_text = (REPO_ROOT / "scripts" / "60_stage3_8_ocular_fusion.py").read_text(encoding="utf-8")
+    assert 'default="probs_O6_causal_G1_G5__logreg"' in s60_text
+    assert 'ocular_key: str = "probs_O6_causal_G1_G5__logreg"' in s60_text
+
+
+def test_trf_target_masks_freshness_filter() -> None:
+    s59 = _load_script("59_stage3_8_ocular_speech_tracking.py")
+    ch = {name: i for i, name in enumerate(CAUSAL_GAZE_CHANNELS)}
+    seq = np.zeros((1, 20, len(CAUSAL_GAZE_CHANNELS)), dtype=np.float32)
+    seq[:, :, ch["gaze2d_valid"]] = 1.0
+    seq[:, :, ch["L_pupil_valid"]] = 1.0
+    seq[:, :, ch["R_pupil_valid"]] = 1.0
+
+    # Mark stale ZOH holds (> 0.06s) even though *_valid == 1.0
+    seq[0, 5:8, ch["gap_sec"]] = 0.25
+    gaps = {
+        "gaze2d_gap_sec": seq[:, :, ch["gap_sec"]].copy(),
+        "L_pupil_gap_sec": np.zeros((1, 20), dtype=np.float32),
+        "R_pupil_gap_sec": np.zeros((1, 20), dtype=np.float32),
+    }
+    gaps["L_pupil_gap_sec"][0, 10:13] = 0.20
+    gaps["R_pupil_gap_sec"][0, 14:17] = 0.30
+
+    masks = s59.extract_ocular_target_masks(seq, gap_sec_by_channel=gaps)
+    assert not np.any(masks["gaze2d_x"][0, 5:8])
+    assert not np.any(masks["gaze2d_y"][0, 5:8])
+    # Pair masks exclude stale samples and the first post-stale transition sample
+    assert not np.any(masks["gaze_speed"][0, 5:9])
+    assert not np.any(masks["saccade_impulse"][0, 5:9])
+    assert not np.any(masks["L_pupil"][0, 10:13])
+    assert not np.any(masks["R_pupil"][0, 14:17])
+    # pupil_deriv is (vl_pair | vr_pair), so only where BOTH eyes are stale/transitioning is it False
+    assert np.all(masks["L_pupil"][0, :10])
+    assert np.all(masks["R_pupil"][0, :14])
+
+
+def test_trf_within_subject_blocked_trial_permutation() -> None:
+    s59 = _load_script("59_stage3_8_ocular_speech_tracking.py")
+    rng = np.random.default_rng(3815)
+
+    # 3 subjects, 8 trials each, 5 windows per trial, uneven speaker counts per subject
+    subj_trial_labels = {
+        1: [0, 0, 0, 1, 1, 2, 2, 3],
+        2: [1, 1, 1, 2, 2, 3, 3, 0],
+        3: [3, 3, 2, 2, 0, 0, 1, 1],
+    }
+    y_list, tid_list, sub_list = [], [], []
+    tid = 0
+    for s, labels in subj_trial_labels.items():
+        for lbl in labels:
+            for _ in range(5):
+                y_list.append(lbl)
+                tid_list.append(tid)
+                sub_list.append(s)
+            tid += 1
+    y_ev = np.array(y_list, dtype=np.int64)
+    trial_ids_ev = np.array(tid_list, dtype=np.int64)
+    subjects_ev = np.array(sub_list, dtype=np.int64)
+
+    saw_different = False
+    for _ in range(10):
+        perm_y = s59._permute_labels_within_subject_trials(
+            y_ev,
+            rng=rng,
+            trial_ids_ev=trial_ids_ev,
+            subjects_ev=subjects_ev,
+        )
+        if not np.array_equal(perm_y, y_ev):
+            saw_different = True
+
+        # 1) Trial-consistency: all windows of a trial share the exact same permuted label
+        for t in np.unique(trial_ids_ev):
+            vals = perm_y[trial_ids_ev == t]
+            assert np.all(vals == vals[0])
+
+        # 2) Preserved per-subject speaker counts
+        for s in (1, 2, 3):
+            m = subjects_ev == s
+            assert np.array_equal(
+                np.bincount(perm_y[m], minlength=4),
+                np.bincount(y_ev[m], minlength=4),
+            )
+    assert saw_different
