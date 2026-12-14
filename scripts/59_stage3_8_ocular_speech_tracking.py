@@ -25,6 +25,7 @@ import sys
 from typing import Any
 
 import numpy as np
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -375,8 +376,9 @@ def run_trf_analysis(
     oof_win_att_pred: dict[str, dict[int, np.ndarray]] = {t: {} for t in targets}
     oof_win_resid: dict[str, dict[int, np.ndarray]] = {t: {} for t in targets}
     oof_evaluated: dict[str, np.ndarray] = {t: np.zeros(n_win, dtype=bool) for t in targets}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    for f in folds:
+    for f_i, f in enumerate(folds, 1):
         tr_w = np.asarray(f["train_gidx"], dtype=np.int64)
         va_w = np.asarray(f["inner_val_gidx"], dtype=np.int64)
         te_w = np.asarray(f["outer_test_gidx"], dtype=np.int64)
@@ -396,12 +398,21 @@ def run_trf_analysis(
         X_att_va = _att_lag_mat(va_w) if len(va_w) > 0 else X_att_tr
         X_att_te = _att_lag_mat(te_w)
 
-        # Build speaker lag matrices on te_w only (4 * 1600 * 640 * 42 * 8 ~ 1.3 GB max, or one speaker at a time)
-        X_spk_te = [
-            np.hstack([
-                _build_lag_matrix_1d(env[te_w, :, k], lags),
-                _build_lag_matrix_1d(onset[te_w, :, k], lags),
-            ])
+        X_nuis_tr_g = torch.from_numpy(X_nuis_tr).to(device=device, dtype=torch.float32)
+        X_nuis_va_g = X_nuis_tr_g if len(va_w) == 0 else torch.from_numpy(X_nuis_va).to(device=device, dtype=torch.float32)
+        X_nuis_te_g = torch.from_numpy(X_nuis_te).to(device=device, dtype=torch.float32)
+        X_att_tr_g = torch.from_numpy(X_att_tr).to(device=device, dtype=torch.float32)
+        X_att_va_g = X_att_tr_g if len(va_w) == 0 else torch.from_numpy(X_att_va).to(device=device, dtype=torch.float32)
+        X_att_te_g = torch.from_numpy(X_att_te).to(device=device, dtype=torch.float32)
+
+        # Build speaker lag matrices on te_w only and keep on device
+        X_spk_te_g = [
+            torch.from_numpy(
+                np.hstack([
+                    _build_lag_matrix_1d(env[te_w, :, k], lags),
+                    _build_lag_matrix_1d(onset[te_w, :, k], lags),
+                ])
+            ).to(device=device, dtype=torch.float32)
             for k in range(4)
         ]
 
@@ -417,76 +428,95 @@ def run_trf_analysis(
                 continue
 
             use_tr_for_va = int(np.sum(va_flat_mask)) < 32
+            tr_m_g = torch.from_numpy(tr_flat_mask).to(device=device)
+            va_m_g = tr_m_g if use_tr_for_va else torch.from_numpy(va_flat_mask).to(device=device)
+            te_m_g = torch.from_numpy(te_flat_mask).to(device=device)
 
-            y_tr = y_sig[tr_w].reshape(-1)[tr_flat_mask]
-            y_va = y_tr if use_tr_for_va else y_sig[va_w].reshape(-1)[va_flat_mask]
-            y_te = y_sig[te_w].reshape(-1)[te_flat_mask]
+            y_tr_g = torch.from_numpy(y_sig[tr_w].reshape(-1)[tr_flat_mask]).to(device=device, dtype=torch.float32)
+            y_va_g = y_tr_g if use_tr_for_va else torch.from_numpy(y_sig[va_w].reshape(-1)[va_flat_mask]).to(device=device, dtype=torch.float32)
+            y_te_g = torch.from_numpy(y_sig[te_w].reshape(-1)[te_flat_mask]).to(device=device, dtype=torch.float32)
 
             # Standardize target strictly on valid samples of train_gidx
-            mu_y = float(np.mean(y_tr))
-            sd_y = float(np.std(y_tr))
+            mu_y = float(y_tr_g.mean().item())
+            sd_y = float(y_tr_g.std(unbiased=False).item())
             sd_y = sd_y if sd_y > 1e-8 else 1.0
-            y_tr_z = (y_tr - mu_y) / sd_y
-            y_va_z = (y_va - mu_y) / sd_y
-            y_te_z = (y_te - mu_y) / sd_y
+            y_tr_z_g = (y_tr_g - mu_y) / sd_y
+            y_va_z_g = (y_va_g - mu_y) / sd_y
+            y_te_z_g = (y_te_g - mu_y) / sd_y
+            y_te_z = y_te_z_g.detach().cpu().numpy().astype(np.float64)
 
             # Standardize acoustic predictors strictly on valid samples of train_gidx
-            X_att_tr_m = X_att_tr[tr_flat_mask]
-            mu_x = np.mean(X_att_tr_m, axis=0, keepdims=True)
-            sd_x = np.std(X_att_tr_m, axis=0, keepdims=True)
-            sd_x = np.where(sd_x > 1e-8, sd_x, 1.0)
-            X_att_tr_z = (X_att_tr_m - mu_x) / sd_x
-            X_att_va_z = X_att_tr_z if use_tr_for_va else (X_att_va[va_flat_mask] - mu_x) / sd_x
-            X_att_te_z = (X_att_te[te_flat_mask] - mu_x) / sd_x
+            X_att_tr_m_g = X_att_tr_g[tr_m_g]
+            mu_x_g = X_att_tr_m_g.mean(dim=0, keepdim=True)
+            sd_x_g = X_att_tr_m_g.std(dim=0, unbiased=False, keepdim=True)
+            sd_x_g = torch.where(sd_x_g > 1e-8, sd_x_g, torch.ones_like(sd_x_g))
+            X_att_tr_z_g = (X_att_tr_m_g - mu_x_g) / sd_x_g
+            X_att_va_z_g = X_att_tr_z_g if use_tr_for_va else (X_att_va_g[va_m_g] - mu_x_g) / sd_x_g
+            X_att_te_z_g = (X_att_te_g[te_m_g] - mu_x_g) / sd_x_g
 
-            X_nuis_tr_m = X_nuis_tr[tr_flat_mask]
-            X_nuis_va_m = X_nuis_tr_m if use_tr_for_va else X_nuis_va[va_flat_mask]
-            X_nuis_te_m = X_nuis_te[te_flat_mask]
+            X_nuis_tr_m_g = X_nuis_tr_g[tr_m_g]
+            X_nuis_va_m_g = X_nuis_tr_m_g if use_tr_for_va else X_nuis_va_g[va_m_g]
+            X_nuis_te_m_g = X_nuis_te_g[te_m_g]
 
-            # Nuisance-only fit on valid samples
-            w_nuis = _fit_ridge_closed_form(X_nuis_tr_m, y_tr_z, alpha=10.0)
-            pred_nuis_te = X_nuis_te_m @ w_nuis
+            # Nuisance-only fit on valid samples (GPU GEMM + solve)
+            xtx_n = (X_nuis_tr_m_g.T @ X_nuis_tr_m_g).to(torch.float64)
+            xty_n = (X_nuis_tr_m_g.T @ y_tr_z_g).to(torch.float64)
+            eye_n = torch.eye(xtx_n.shape[0], device=device, dtype=torch.float64)
+            w_nuis_g = torch.linalg.solve(xtx_n + 10.0 * eye_n, xty_n).to(torch.float32)
+            pred_nuis_te = (X_nuis_te_m_g @ w_nuis_g).detach().cpu().numpy().astype(np.float64)
             oof_r_nuis[t_name].append(_pearson_r(y_te_z, pred_nuis_te))
             oof_r2_nuis[t_name].append(_r2_score(y_te_z, pred_nuis_te))
 
-            # Full model (nuisance + attended acoustic) with alpha tuned on inner_val valid samples
-            X_tr_full = np.hstack([X_nuis_tr_m, X_att_tr_z])
-            X_va_full = np.hstack([X_nuis_va_m, X_att_va_z])
-            X_te_full = np.hstack([X_nuis_te_m, X_att_te_z])
+            # Full model (nuisance + attended acoustic): compute X.T @ X ONCE on GPU, solve all alphas
+            X_tr_full_g = torch.cat([X_nuis_tr_m_g, X_att_tr_z_g], dim=1)
+            X_va_full_g = torch.cat([X_nuis_va_m_g, X_att_va_z_g], dim=1)
+            X_te_full_g = torch.cat([X_nuis_te_m_g, X_att_te_z_g], dim=1)
 
-            best_w = None
+            xtx_f = (X_tr_full_g.T @ X_tr_full_g).to(torch.float64)
+            xty_f = (X_tr_full_g.T @ y_tr_z_g).to(torch.float64)
+            eye_f = torch.eye(xtx_f.shape[0], device=device, dtype=torch.float64)
+
+            best_w_g = None
             best_va_r = -1e9
+            y_va_z_np = y_va_z_g.detach().cpu().numpy().astype(np.float64)
             for a in alphas:
-                w_cand = _fit_ridge_closed_form(X_tr_full, y_tr_z, alpha=a)
-                r_va = _pearson_r(y_va_z, X_va_full @ w_cand)
+                w_cand_g = torch.linalg.solve(xtx_f + float(a) * eye_f, xty_f).to(torch.float32)
+                pred_va = (X_va_full_g @ w_cand_g).detach().cpu().numpy().astype(np.float64)
+                r_va = _pearson_r(y_va_z_np, pred_va)
                 if r_va > best_va_r:
                     best_va_r = r_va
-                    best_w = w_cand
+                    best_w_g = w_cand_g
 
-            pred_att_te = X_te_full @ best_w
+            assert best_w_g is not None
+            pred_att_te = (X_te_full_g @ best_w_g).detach().cpu().numpy().astype(np.float64)
             oof_r_att[t_name].append(_pearson_r(y_te_z, pred_att_te))
             oof_r2_att[t_name].append(_r2_score(y_te_z, pred_att_te))
 
             # Evaluate acoustic-only component against each of the 4 speakers per valid test window
-            w_ac = best_w[n_nuis:]
+            w_ac_g = best_w_g[n_nuis:]
+            nuis_te_all = (X_nuis_te_g @ w_nuis_g).detach().cpu().numpy().astype(np.float64)
+            pred_spk_all = [
+                (((X_spk_te_g[k] - mu_x_g) / sd_x_g) @ w_ac_g).detach().cpu().numpy().astype(np.float64)
+                for k in range(4)
+            ]
             for j, wi in enumerate(te_w):
                 mw = t_mask[wi]
                 if int(np.sum(mw)) < 32:
                     continue
                 s0, s1 = j * t_len, (j + 1) * t_len
-                nuis_w = X_nuis_te[s0:s1][mw] @ w_nuis
+                nuis_w = nuis_te_all[s0:s1][mw]
                 y_res_w = ((y_sig[wi, mw] - mu_y) / sd_y) - nuis_w
                 oof_win_resid[t_name][int(wi)] = y_res_w
 
                 att_k = int(y_all[wi])
                 for k in range(4):
-                    xk_w = (X_spk_te[k][s0:s1][mw] - mu_x) / sd_x
-                    pred_k_w = xk_w @ w_ac
+                    pred_k_w = pred_spk_all[k][s0:s1][mw]
                     oof_win_spk_r[t_name][wi, k] = _pearson_r(y_res_w, pred_k_w)
                     if k == att_k:
                         oof_win_att_pred[t_name][int(wi)] = pred_k_w
                 oof_win_att_r[t_name][wi] = oof_win_spk_r[t_name][wi, att_k]
                 oof_evaluated[t_name][wi] = True
+        logger.info("[%s] TRF fold %d/%d complete (device=%s).", lag_mode, f_i, len(folds), device.type)
 
     target_results: dict[str, Any] = {}
     raw_pvals: list[float] = []
