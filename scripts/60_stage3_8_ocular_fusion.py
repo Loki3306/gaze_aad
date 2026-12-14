@@ -254,6 +254,7 @@ def run_ocular_fusion(
     summary = {
         "protocol": "Stage3_8_Multimodal_Fusion_52_12_16_20",
         "ocular_key": ocular_key,
+        "m3_note": "M3 fuses `warmjoint_af_logits` (Stage 3.6 IMU-bearing EEG+IMU stream) with ocular logits.",
         "metrics": metrics,
         "paired_delta_M4_minus_M0": {
             "delta_acc_all": d_c,

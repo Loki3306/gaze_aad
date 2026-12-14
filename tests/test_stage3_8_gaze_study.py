@@ -53,6 +53,8 @@ def test_phase_c_and_e_ocular_baselines_synthetic(tmp_path: Path) -> None:
     assert (out_dir / "stage3_8_ocular_oof_predictions.npz").exists()
     assert (out_dir / "stage3_8_ocular_per_subject.csv").exists()
     assert summary["loso_secondary"] is not None
+    assert "speaker_class_distribution" in summary
+    assert "missing_modality_coverage" in summary
 
     by_name = {r["model"]: r for r in summary["results"]}
     # Planted spatial signal should make O1/O6 well above 0.25 chance, while shuffled control stays near chance
@@ -78,6 +80,8 @@ def test_phase_d_ocular_speech_tracking_synthetic() -> None:
     rp = res["targets"]["R_pupil"]
     assert gx["att_minus_unatt_r"] > 0.05
     assert gx["perm_p_value"] < 0.05
+    assert "negative_controls_trf_r" in gx
+    assert gx["win_r_attended"] > abs(gx["negative_controls_trf_r"]["circular_shift"]) + 0.05
     assert lp["att_minus_unatt_r"] > 0.05
     assert rp["att_minus_unatt_r"] < 0.05
 

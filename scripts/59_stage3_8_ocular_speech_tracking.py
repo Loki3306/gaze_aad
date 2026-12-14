@@ -194,6 +194,8 @@ def run_trf_analysis(
         oof_r2_nuis, oof_r2_att = [], []
         oof_win_att_r = np.zeros(n_win, dtype=np.float64)
         oof_win_spk_r = np.zeros((n_win, 4), dtype=np.float64)
+        oof_win_att_pred = np.zeros((n_win, t_len), dtype=np.float64)
+        oof_win_resid = np.zeros((n_win, t_len), dtype=np.float64)
         oof_evaluated = np.zeros(n_win, dtype=bool)
 
         for f in folds:
@@ -227,6 +229,15 @@ def run_trf_analysis(
             y_va_z = (y_va - mu_y) / sd_y
             y_te_z = (y_te - mu_y) / sd_y
 
+            # Standardize acoustic predictors on train_gidx only so env and onset share Ridge scale
+            X_att_tr = X_att[tr_f]
+            mu_x = np.mean(X_att_tr, axis=0, keepdims=True)
+            sd_x = np.std(X_att_tr, axis=0, keepdims=True)
+            sd_x = np.where(sd_x > 1e-8, sd_x, 1.0)
+            X_att_tr_z = (X_att_tr - mu_x) / sd_x
+            X_att_va_z = (X_att[va_f] - mu_x) / sd_x
+            X_att_te_z = (X_att[te_f] - mu_x) / sd_x
+
             # Nuisance-only fit
             w_nuis = _fit_ridge_closed_form(X_nuis_all[tr_f], y_tr_z, alpha=10.0)
             pred_nuis_te = X_nuis_all[te_f] @ w_nuis
@@ -234,9 +245,9 @@ def run_trf_analysis(
             oof_r2_nuis.append(_r2_score(y_te_z, pred_nuis_te))
 
             # Full model (nuisance + attended acoustic) with alpha tuned on inner_val
-            X_tr_full = np.hstack([X_nuis_all[tr_f], X_att[tr_f]])
-            X_va_full = np.hstack([X_nuis_all[va_f], X_att[va_f]])
-            X_te_full = np.hstack([X_nuis_all[te_f], X_att[te_f]])
+            X_tr_full = np.hstack([X_nuis_all[tr_f], X_att_tr_z])
+            X_va_full = np.hstack([X_nuis_all[va_f], X_att_va_z])
+            X_te_full = np.hstack([X_nuis_all[te_f], X_att_te_z])
 
             best_w = None
             best_va_r = -1e9
@@ -254,10 +265,14 @@ def run_trf_analysis(
             # Evaluate acoustic-only component against each of the 4 speakers per test window
             w_ac = best_w[X_nuis_all.shape[1]:]
             y_te_resid = (y_te_z - pred_nuis_te).reshape(len(te_w), t_len)
+            oof_win_resid[te_w] = y_te_resid
             for k in range(4):
-                pred_k = (X_spk[k][te_f] @ w_ac).reshape(len(te_w), t_len)
+                X_spk_te_z = (X_spk[k][te_f] - mu_x) / sd_x
+                pred_k = (X_spk_te_z @ w_ac).reshape(len(te_w), t_len)
                 for j, wi in enumerate(te_w):
                     oof_win_spk_r[wi, k] = _pearson_r(y_te_resid[j], pred_k[j])
+                    if k == int(y_all[wi]):
+                        oof_win_att_pred[wi] = pred_k[j]
             for j, wi in enumerate(te_w):
                 oof_win_att_r[wi] = oof_win_spk_r[wi, y_all[wi]]
                 oof_evaluated[wi] = True
@@ -293,17 +308,22 @@ def run_trf_analysis(
         else:
             p_val = 1.0
 
-        # 2. Time-reversal & circular shift & window shuffle quick check (subset)
-        y_rev = y_sig[:, ::-1]
-        y_circ = np.roll(y_sig, shift=t_len // 2, axis=1)
-        y_shuf = y_sig[rng.permutation(n_win)]
+        # 2. Time-reversal, circular shift, and window-shuffle negative controls on TRF predictions
         ctrl_stats = {}
-        for cname, y_c in [("time_reversal", y_rev), ("circular_shift", y_circ), ("window_shuffle", y_shuf)]:
-            # Compute mean window correlation with attended envelope-lagged pred proxy
-            c_rs = []
-            for wi in np.where(ev)[0][:min(200, n_ev)]:
-                c_rs.append(_pearson_r(y_c[wi], att_env[wi]))
-            ctrl_stats[cname] = float(np.mean(c_rs)) if c_rs else 0.0
+        if n_ev > 0:
+            res_ev = oof_win_resid[ev]
+            pred_ev = oof_win_att_pred[ev]
+            shuf_order = rng.permutation(n_ev)
+            ctrl_map = {
+                "time_reversal": res_ev[:, ::-1],
+                "circular_shift": np.roll(res_ev, shift=t_len // 2, axis=1),
+                "window_shuffle": res_ev[shuf_order],
+            }
+            for cname, y_c in ctrl_map.items():
+                c_rs = [_pearson_r(y_c[j], pred_ev[j]) for j in range(n_ev)]
+                ctrl_stats[cname] = float(np.mean(c_rs))
+        else:
+            ctrl_stats = {"time_reversal": 0.0, "circular_shift": 0.0, "window_shuffle": 0.0}
 
         target_results[t_name] = {
             "r_nuisance_mean": float(np.mean(oof_r_nuis)) if oof_r_nuis else 0.0,
@@ -316,7 +336,7 @@ def run_trf_analysis(
             "perm_p_value": p_val,
             "n_perm": int(n_perm),
             "trf_4way_acc": trf_4way_acc,
-            "negative_controls_raw_env_r": ctrl_stats,
+            "negative_controls_trf_r": ctrl_stats,
         }
 
     return {

@@ -701,7 +701,9 @@ def run_ocular_baselines(
     seq_c = np.asarray(data["seq_causal"], dtype=np.float32)
     win_sweep = {}
     for w_sec in (5, 10, 15, 30):
-        if w_sec <= 10:
+        if w_sec == 10:
+            win_sweep["10s"] = {"acc_valid": _acc(y_all, saved_oof["probs_O6_causal_G1_G5__logreg"], has_gaze)}
+        elif w_sec < 10:
             n_sub = int(round(w_sec * TARGET_FS))
             sub_seq = seq_c[:, :n_sub, :]
             X_sub = extract_trial_gaze_features(sub_seq)
@@ -769,10 +771,21 @@ def run_ocular_baselines(
         }
 
     np.savez_compressed(out_dir / "stage3_8_ocular_oof_predictions.npz", **saved_oof)
+    cls_all = {f"speaker_{k + 1}": int(np.sum(y_all == k)) for k in range(4)}
+    cls_val = {f"speaker_{k + 1}": int(np.sum(y_all[has_gaze] == k)) for k in range(4)}
+    n_miss_win = int(np.sum(~has_gaze))
     summary = {
         "protocol": "Stage3_8_Ocular_Baselines_52_12_16_20",
         "n_windows_total": int(len(y_all)),
         "n_windows_valid": int(np.sum(has_gaze)),
+        "missing_modality_coverage": {
+            "n_missing_windows": n_miss_win,
+            "missing_window_frac": float(n_miss_win / max(len(y_all), 1)),
+        },
+        "speaker_class_distribution": {
+            "all_windows": cls_all,
+            "valid_gaze_windows": cls_val,
+        },
         "results": results,
         "window_sweep": win_sweep,
         "loso_secondary": loso_secondary,
