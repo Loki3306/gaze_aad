@@ -289,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    selector = DynamicCandidateAADNet(rel_dim=14, use_imu_dual_path=False)
+    selector = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=False)
     sd = torch.load(args.selector_ckpt, map_location="cpu", weights_only=True)
     selector.load_state_dict(sd, strict=False)
     selector.eval()
