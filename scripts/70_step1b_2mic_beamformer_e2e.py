@@ -80,7 +80,7 @@ def run_step1b_2mic_e2e(
 
     arr = VirtualHeadsetArray(k_src, VirtualArrayConfig(sample_rate_hz=16000))
     doa = CausalGCCPhatDOA()
-    out_bf = CausalDualMicBeamformer(BeamformerConfig(postfilter_strength=postfilter_strength))
+    out_bf = CausalDualMicBeamformer(BeamformerConfig(postfilter_strength=max(0.85, postfilter_strength), postfilter_floor=0.08))
     cand_bfs = [CausalDualMicBeamformer(BeamformerConfig(postfilter_strength=0.35)) for _ in range(k_src)]
 
     ctrl_overrides = s67._RISK_AWARE_CONTROLLER_OVERRIDES if controller_profile == "risk_aware" else None
@@ -192,15 +192,16 @@ def run_step1b_2mic_e2e(
             if res.get("warmed_up"):
                 hop_timeline.append(res)
                 chosen = res.get("chosen_speaker")
-                if chosen is not None and len(cand_azs_est) == k_src:
-                    # Map chosen track direction from source_manager if available, else est slot
+                chosen_tr = runtime.source_manager.get_by_source_id(chosen) if chosen is not None else None
+                if chosen_tr is not None:
                     probs = np.asarray(res["probs"][:k_src], dtype=np.float64)
                     sp = np.sort(probs)
                     margin = float(sp[-1] - sp[-2]) if len(sp) >= 2 else float(sp[-1])
-                    top_k = int(np.argmax(probs))
-                    current_target_az = float(cand_azs_est[top_k])
-                    current_comp_azs = [float(cand_azs_est[j]) for j in range(k_src) if j != top_k]
-                    current_beam_strength = float(np.clip((margin - 0.15) / 0.35, 0.25, 1.0))
+                    current_target_az = _dir_to_az_deg(chosen_tr.direction)
+                    current_comp_azs = [
+                        _dir_to_az_deg(tr.direction) for tr in runtime.source_manager.tracks() if tr.source_id != chosen
+                    ]
+                    current_beam_strength = float(np.clip((margin - 0.10) / 0.30, 0.35, 1.0))
                 else:
                     current_target_az = None
                     current_comp_azs = []
