@@ -356,8 +356,19 @@ def main(argv: list[str] | None = None) -> int:
     import importlib
 
     s64 = importlib.import_module("scripts.64_extract_pure_h1b_couple_logits")
-    ref = s64.build_h1b_model(n_eeg_ch=6, n_segments=1, audio_n_bands=8)
-    s64.load_h1b_state(ref, args.h1b_ckpt, torch.device("cpu"))
+    h1b_raw = torch.load(str(args.h1b_ckpt), map_location="cpu", weights_only=False)
+    h1b_sd = h1b_raw
+    if isinstance(h1b_sd, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            if key in h1b_sd and isinstance(h1b_sd[key], dict):
+                h1b_sd = h1b_sd[key]
+                break
+    n_seg = 1
+    if isinstance(h1b_sd, dict) and "head.seg_w.weight" in h1b_sd:
+        d_common = int(h1b_sd["head.w.weight"].shape[1]) if "head.w.weight" in h1b_sd else 16
+        n_seg = max(1, int(h1b_sd["head.seg_w.weight"].shape[1]) // max(1, d_common))
+    ref = s64.build_h1b_model(n_eeg_ch=6, n_segments=n_seg, audio_n_bands=8)
+    ref.load_state_dict(h1b_sd)
     ref.eval()
 
     sd = torch.load(args.selector_ckpt, map_location="cpu", weights_only=True)
