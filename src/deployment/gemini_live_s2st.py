@@ -107,6 +107,11 @@ class GeminiLiveS2STClient:
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                 )
             ),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=False),
+                activity_handling=types.ActivityHandling.NO_INTERRUPTION,
+            ),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
         )
         return client.aio.live.connect(model=self.cfg.model, config=config)
 
@@ -172,6 +177,11 @@ class GeminiLiveS2STClient:
                             sc = getattr(resp, "server_content", None)
                             if sc is None:
                                 continue
+                            if getattr(sc, "interrupted", False):
+                                print("[gemini_live] interrupted")
+                            out_tr = getattr(sc, "output_transcription", None)
+                            if out_tr and getattr(out_tr, "text", None):
+                                transcript_parts.append(str(out_tr.text))
                             mt = getattr(sc, "model_turn", None)
                             if mt and getattr(mt, "parts", None):
                                 for part in mt.parts:
@@ -203,6 +213,7 @@ class GeminiLiveS2STClient:
                 except asyncio.CancelledError:
                     pass
                 except Exception as exc:
+                    print(f"[gemini_live] receiver error: {exc!r}")
                     logger.warning("Gemini Live receiver error: %s", exc)
 
             send_task = asyncio.create_task(_sender())
