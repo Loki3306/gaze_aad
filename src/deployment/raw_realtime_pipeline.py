@@ -325,6 +325,10 @@ class RawDynamicAADPipeline:
                 for k in range(4)
             ],
             "fallback_active": str(ctrl.get("confidence_level", "neutral")) == "neutral",
+            "confidence_level": float(ctrl.get("confidence_level", 0.0)) if not isinstance(ctrl.get("confidence_level"), str) else 0.0,
+            "target_gains_lin": {str(k): float(v) for k, v in gains_lin.items()},
+            "target_gain_db": float(ctrl.get("target_gain_db", 0.0)),
+            "competitor_gain_db": float(ctrl.get("competitor_gain_db", 0.0)),
             "eeg_dsp_ms": round(eeg_dsp_ms, 3),
             "audio_env_ms": round(audio_env_ms, 3),
             "gaze_imu_dsp_ms": round(gaze_imu_dsp_ms, 3),

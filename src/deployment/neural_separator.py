@@ -12,6 +12,7 @@ into a strictly causal streaming front-end implementing `CausalSourceSeparatorPr
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 import numpy as np
@@ -49,6 +50,12 @@ class CausalOverlapNeuralSeparator:
         self._prev_tail_k: np.ndarray | None = None  # (K, overlap_in)
         self._out_buf = np.zeros((c.n_sources, 0), dtype=np.float64)
         self._pending_in = np.zeros(0, dtype=np.float64)
+        self.step_ms_log: list[float] = []
+
+    @property
+    def algorithmic_latency_ms(self) -> float:
+        """Minimum input->output delay: a step's samples are only emitted once the whole step has arrived."""
+        return 1000.0 * float(self._step_in) / float(self.cfg.input_sr_hz)
 
     @staticmethod
     def _resample(x: np.ndarray, orig_sr: int, new_sr: int) -> np.ndarray:
@@ -106,7 +113,9 @@ class CausalOverlapNeuralSeparator:
         while len(self._pending_in) >= self._step_in:
             step_chunk = self._pending_in[: self._step_in]
             self._pending_in = self._pending_in[self._step_in :]
+            t_step0 = time.perf_counter()
             sep_step = self._run_step(step_chunk)
+            self.step_ms_log.append((time.perf_counter() - t_step0) * 1000.0)
             self._out_buf = np.concatenate([self._out_buf, sep_step], axis=1)
 
         if self._out_buf.shape[1] >= n:

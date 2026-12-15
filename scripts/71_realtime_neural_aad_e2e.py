@@ -73,6 +73,11 @@ def run_realtime_neural_aad_e2e(
     imu_acc = np.asarray(trial_data["imu_acc"], dtype=np.float32)
     imu_gyro = np.asarray(trial_data["imu_gyro"], dtype=np.float32)
     target_idx = int(trial_data.get("target_idx", 0))
+    if target_idx >= n_sources:
+        raise ValueError(
+            f"target_idx={target_idx} is not among the first n_sources={n_sources} mixed tracks; "
+            "the attended speaker would be absent from the mixture."
+        )
 
     # Stronger neural-separation controller gains (+4 dB target / -14 dB competitors)
     ctrl_overrides = {
@@ -127,6 +132,7 @@ def run_realtime_neural_aad_e2e(
     tgt_chunks: list[np.ndarray] = []
     sep_ms_list: list[float] = []
     hop_timeline: list[dict[str, Any]] = []
+    gain_trace: list[dict[str, Any]] = []
     cur_gains = {f"sep_{k}": 1.0 for k in range(n_sources)}
 
     for tk in range(n_ticks):
@@ -181,7 +187,8 @@ def run_realtime_neural_aad_e2e(
                 if tg:
                     cur_gains = {f"sep_{k}": float(tg.get(f"sep_{k}", 1.0)) for k in range(n_sources)}
                 else:
-                    cur_gains = {f"sep_{k}": 1.0 for k in range(n_sources)}
+                    raise RuntimeError("step_if_ready returned no target_gains_lin: controller gains would never reach the renderer")
+                gain_trace.append({"t_ms": float(res["t_ms"]), "top": int(np.argmax(np.asarray(res["probs"][:n_sources]))), "gains_db": {k: round(20.0 * float(np.log10(max(v, 1e-6))), 2) for k, v in cur_gains.items()}, "margin": float(res["margin"]), "conf": float(res.get("confidence_level", 0.0))})
 
     runtime.end_session()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -195,6 +202,7 @@ def run_realtime_neural_aad_e2e(
     tgt_act = np.concatenate(tgt_chunks[act_tk:])
     si_raw = s70._lag_aligned_si_sdr_db(raw_act, tgt_act)
     si_enh = s70._lag_aligned_si_sdr_db(enh_act, tgt_act)
+    delay_smp = s70.estimate_output_delay_samples(enh_act, tgt_act)
 
     if save_wav:
         import soundfile as sf
@@ -212,6 +220,20 @@ def run_realtime_neural_aad_e2e(
         "si_sdr_raw_active_db": float(si_raw),
         "si_sdr_enhanced_active_db": float(si_enh),
         "si_sdr_gain_active_db": float(si_enh - si_raw),
+        "enhanced_output_delay_ms": float(1000.0 * delay_smp / 16000.0),
+        "separator_algorithmic_latency_ms": float(separator.algorithmic_latency_ms),
+        "separator_step_ms_p50": float(np.percentile(separator.step_ms_log, 50)) if separator.step_ms_log else 0.0,
+        "separator_step_ms_p99": float(np.percentile(separator.step_ms_log, 99)) if separator.step_ms_log else 0.0,
+        "separator_step_budget_ms": float(1000.0 * separator.cfg.step_sec),
+        "separator_realtime_ok": bool(
+            separator.step_ms_log and float(np.percentile(separator.step_ms_log, 99)) < 1000.0 * separator.cfg.step_sec
+        ),
+        "hop_acc_vs_target": float(np.mean([g["top"] == target_idx for g in gain_trace])) if gain_trace else float("nan"),
+        "first_boost_t_ms": next((g["t_ms"] for g in gain_trace if max(g["gains_db"].values()) > 0.1), None),
+        "max_target_gain_db": float(max((max(g["gains_db"].values()) for g in gain_trace), default=0.0)),
+        "gaze_imu_informative": False,
+        "gaze_imu_note": "All candidates share one dummy direction (no DOA for separated streams): gaze/IMU relative features cannot discriminate candidates. This run is effectively EEG-audio only.",
+        "gain_trace": gain_trace,
         "sep_frame_p50_ms": float(np.percentile(sep_ms_list, 50)) if sep_ms_list else 0.0,
         "sep_frame_p99_ms": float(np.percentile(sep_ms_list, 99)) if sep_ms_list else 0.0,
     }

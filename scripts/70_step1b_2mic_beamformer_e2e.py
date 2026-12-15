@@ -45,25 +45,41 @@ def _dir_to_az_deg(direction: np.ndarray) -> float:
     return float(math.degrees(math.atan2(float(direction[0]), float(direction[2]))))
 
 
-def _lag_aligned_si_sdr_db(est: np.ndarray, ref: np.ndarray, max_lag: int = 512) -> float:
-    """Compute SI-SDR after compensating causal array + STFT group delay (<= max_lag)."""
+def _lag_aligned_si_sdr_db(est: np.ndarray, ref: np.ndarray, max_lag: int = 12000) -> float:
+    """SI-SDR after compensating a causal output delay d in [0, max_lag] samples (default 0.75 s).
+
+    The delay is found by FFT cross-correlation on a <= 8 s slice; est[d:] is compared with ref[:n-d].
+    Returned value is for the best single integer delay (no look-ahead into the system: only the
+    *metric* is delay-compensated; the audible latency is reported separately).
+    """
+    from scipy.signal import fftconvolve
+
     e = np.asarray(est, dtype=np.float64)
     r = np.asarray(ref, dtype=np.float64)
     n = min(len(e), len(r))
-    if n <= max_lag * 2:
+    if n <= 2 * 512:
         return compute_si_sdr_db(e[:n], r[:n])
-    # Cross-correlate a 4 s slice to find exact causal integer delay d >= 0 where e[d:] ~ r[:-d]
-    s_len = min(n - max_lag, 64000)
+    max_lag = int(min(max_lag, n // 4))
+    s_len = int(min(n - max_lag, 128000))
     r_sl = r[:s_len] - np.mean(r[:s_len])
-    best_lag = 0
-    best_corr = -1e18
-    for lag in range(0, max_lag + 1):
-        e_sl = e[lag : lag + s_len] - np.mean(e[lag : lag + s_len])
-        c = float(np.dot(e_sl, r_sl))
-        if abs(c) > best_corr:
-            best_corr = abs(c)
-            best_lag = lag
+    e_sl = e[: s_len + max_lag] - np.mean(e[: s_len + max_lag])
+    xc = fftconvolve(e_sl, r_sl[::-1], mode="valid")  # xc[d] = sum_t e[d + t] * r[t]
+    best_lag = int(np.argmax(np.abs(xc[: max_lag + 1])))
     return compute_si_sdr_db(e[best_lag:n], r[: n - best_lag])
+
+
+def estimate_output_delay_samples(est: np.ndarray, ref: np.ndarray, max_lag: int = 12000) -> int:
+    from scipy.signal import fftconvolve
+
+    e = np.asarray(est, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    n = min(len(e), len(r))
+    max_lag = int(min(max_lag, n // 4))
+    s_len = int(min(n - max_lag, 128000))
+    r_sl = r[:s_len] - np.mean(r[:s_len])
+    e_sl = e[: s_len + max_lag] - np.mean(e[: s_len + max_lag])
+    xc = fftconvolve(e_sl, r_sl[::-1], mode="valid")
+    return int(np.argmax(np.abs(xc[: max_lag + 1])))
 
 
 def run_step1b_2mic_e2e(
@@ -137,7 +153,10 @@ def run_step1b_2mic_e2e(
     current_target_az: float | None = None
     current_comp_azs: list[float] = []
     current_beam_strength: float = 0.0
-    cand_azs_est: list[float] = list(azimuths_deg)  # initialized before first GCC-PHAT lock
+    # NO ORACLE INITIALISATION: slot azimuths stay None until GCC-PHAT has detected >= k_src sources.
+    # Before the lock the candidate bank is not formed (AAD windows are not filled with fake streams).
+    cand_azs_est: list[float] | None = None
+    doa_lock_t_ms: float | None = None
 
     for tk in range(n_ticks):
         t_sec = (tk + 1) * (frame_ms / 1000.0)
@@ -163,19 +182,24 @@ def run_step1b_2mic_e2e(
         raw_omni_chunks.append((0.5 * (mic_chunk[0] + mic_chunk[1])).astype(np.float32))
         tgt_chunks.append(src_chunk[target_idx].astype(np.float32))
 
-        # 3. Extract K candidate streams from 2-mic mixture for causal gammatone DSP
-        sep_cands = np.stack(
-            [
-                cand_bfs[k].render_chunk(
-                    mic_chunk,
-                    target_az_deg=cand_azs_est[k],
-                    competitor_azs_deg=[cand_azs_est[j] for j in range(k_src) if j != k],
-                    beam_strength=1.0,
-                )
-                for k in range(k_src)
-            ],
-            axis=0,
-        )
+        # 3. Candidate streams: only once GCC-PHAT has locked >= k_src sources (no oracle azimuths).
+        #    Before the lock, nothing is pushed to the AAD audio rings, so no window can be built.
+        if cand_azs_est is not None:
+            sep_cands = np.stack(
+                [
+                    cand_bfs[k].render_chunk(
+                        mic_chunk,
+                        target_az_deg=cand_azs_est[k],
+                        competitor_azs_deg=[cand_azs_est[j] for j in range(k_src) if j != k],
+                        beam_strength=1.0,
+                    )
+                    for k in range(k_src)
+                ],
+                axis=0,
+            )
+        else:
+            om = (0.5 * (mic_chunk[0] + mic_chunk[1])).astype(np.float32)
+            sep_cands = np.tile(om[None, :], (k_src, 1))
         pipe.push_audio_chunk(sep_cands)
 
         e0, e1 = tk * frame_eeg, (tk + 1) * frame_eeg
@@ -195,9 +219,13 @@ def run_step1b_2mic_e2e(
 
         if (tk + 1) % hops_every_ticks == 0:
             dets = doa.detect_sources()
-            if len(dets) >= 2:
-                # Match each new detection to its closest existing slot to prevent duplicate angles
-                new_azs = [_dir_to_az_deg(d.direction) for d in dets]
+            new_azs = sorted(_dir_to_az_deg(d.direction) for d in dets)
+            if cand_azs_est is None:
+                if len(new_azs) >= k_src:
+                    # Slot order = ascending azimuth (derived from audio only).
+                    cand_azs_est = new_azs[:k_src]
+                    doa_lock_t_ms = float(t_ms)
+            elif len(new_azs) >= 2:
                 updated = list(cand_azs_est)
                 used: set[int] = set()
                 for k in range(k_src):
@@ -263,7 +291,9 @@ def run_step1b_2mic_e2e(
         "doa_source": "CAUSAL_GCC_PHAT_2MIC (zero ORACLE_DOA_PROXY)",
         "renderer": "Topology_B_CausalDualMicBeamformer_MVDR_Wiener",
         "true_azimuths_deg": list(azimuths_deg),
-        "final_gcc_phat_azimuths_deg": [round(a, 2) for a in cand_azs_est],
+        "final_gcc_phat_azimuths_deg": [round(a, 2) for a in cand_azs_est] if cand_azs_est is not None else None,
+        "doa_lock_t_ms": doa_lock_t_ms,
+        "oracle_init": False,
         "n_active_hops": len(hop_timeline),
         "si_sdr_raw_active_db": float(si_raw),
         "si_sdr_beamformed_active_db": float(si_enh),
@@ -298,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"[STEP1B_SMOKE] hops={summary['n_active_hops']} "
-            f"gcc_az={summary['final_gcc_phat_azimuths_deg']} "
+            f"gcc_az={summary['final_gcc_phat_azimuths_deg']} lock_ms={summary['doa_lock_t_ms']} "
             f"cb_p99_ms={summary['cb_p99_ms']:.3f}"
         )
         return 0
