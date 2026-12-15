@@ -2743,7 +2743,59 @@ def replay_multimodal_trial_packets(
     return all_decisions[before_count:]
 
 
+class DynamicCandidateRollingAdapter:
+    """Decoupled rolling-hop product adapter pairing `DynamicCandidateAADNet` with `ConfidenceAwareAudioController`.
+
+    Maintains a multi-second rolling context (`context_sec`, e.g. 4-10s) updated at
+    frequent hops (`hop_sec`, e.g. 0.5-1.0s) while steering audio playback via
+    `ConfidenceAwareAudioController` without blocking frame-level mixing.
+    """
+
+    def __init__(
+        self,
+        selector: Any,
+        controller: Any,
+        *,
+        context_sec: float = 10.0,
+        hop_sec: float = 1.0,
+        device: torch.device | None = None,
+    ) -> None:
+        self.selector = selector
+        self.controller = controller
+        self.context_sec = float(context_sec)
+        self.hop_sec = float(hop_sec)
+        self.device = device or torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+    def step_selector(
+        self,
+        *,
+        rel_feats: torch.Tensor,
+        ea_logits: torch.Tensor | None = None,
+        eeg: torch.Tensor | None = None,
+        audio: list[torch.Tensor] | None = None,
+        imu_seq: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        self.selector.eval()
+        with torch.no_grad():
+            out = self.selector(
+                rel_feats=rel_feats.to(self.device),
+                ea_logits=ea_logits.to(self.device) if ea_logits is not None else None,
+                eeg=eeg.to(self.device) if eeg is not None else None,
+                audio=[a.to(self.device) for a in audio] if audio is not None else None,
+                imu_seq=imu_seq.to(self.device) if imu_seq is not None else None,
+            )
+            probs = out["probs"][0].detach().cpu().numpy()
+            alpha = out["alpha"][0].detach().cpu().numpy()
+        ctrl_state = self.controller.update_attention(probs)
+        return {
+            "probs": probs,
+            "alpha": alpha,
+            "controller": ctrl_state,
+        }
+
+
 __all__ = [
+    "DynamicCandidateRollingAdapter",
     "ECC_OF_SPK",
     "EXPECTED_H1B_SEEDS",
     "EXPECTED_JOINT_SEEDS",

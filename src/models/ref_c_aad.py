@@ -700,18 +700,21 @@ class RefCAADModel(nn.Module):
         spk_of_slot: torch.Tensor | None = None,
         adv_lam: float = 1.0,
         brain_override: torch.Tensor | None = None,
+        include_spatial_head: bool = True,
     ) -> dict[str, Any]:
         enc = self.encode({"eeg": eeg})
         brain_enc = brain_override if brain_override is not None else enc["eeg"]
-        spk_logits = {"eeg": self.spatial_heads["eeg"](brain_enc)}
-
         out: dict[str, Any] = {
-            "spk_logits": spk_logits,
             "brain_enc": brain_enc,
             "receptive_field": self.receptive_field,
             "cropped_seq_len": int(brain_enc.shape[1]),
         }
+        if include_spatial_head:
+            spk_logits = {"eeg": self.spatial_heads["eeg"](brain_enc)}
+            out["spk_logits"] = spk_logits
         if audio is None:
+            if not include_spatial_head:
+                raise ValueError("audio candidates are required when include_spatial_head=False")
             out["logits"] = spk_logits["eeg"]
             return out
 
@@ -736,12 +739,23 @@ class RefCAADModel(nn.Module):
         out["couple_logits"] = couple_logits
         out["audio_encs"] = audio_encs
 
-        if spk_of_slot is not None:
-            slot_sp = torch.gather(spk_logits["eeg"], 1, spk_of_slot)
+        if include_spatial_head:
+            if spk_of_slot is not None:
+                slot_sp = torch.gather(spk_logits["eeg"], 1, spk_of_slot)
+            else:
+                slot_sp = spk_logits["eeg"]
+            out["logits"] = couple_logits + slot_sp
         else:
-            slot_sp = spk_logits["eeg"]
-        out["logits"] = couple_logits + slot_sp
+            out["logits"] = couple_logits
 
         if self.adversary is not None and self.training:
             out["adv_logits"] = self.adversary(audio_encs, lam=adv_lam)
         return out
+
+    def forward_candidate_coupling(
+        self,
+        eeg: torch.Tensor,
+        audio: list[torch.Tensor],
+    ) -> torch.Tensor:
+        """Pure location-independent EEG-to-audio compatibility logits `(B, K)` for K candidates."""
+        return self.forward(eeg=eeg, audio=audio, include_spatial_head=False)["couple_logits"]
