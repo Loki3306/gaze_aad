@@ -135,8 +135,46 @@ class SileroCausalVAD:
 # Production ASR / MT / TTS Backends (lazy imports)
 # ---------------------------------------------------------------------------
 
+class TransformersWhisperASR:
+    """Fast greedy PyTorch Whisper ASR (`fp16` on CUDA, zero CTranslate2/libcublas12 deps)."""
+
+    def __init__(
+        self,
+        model_size: str = "base.en",
+        device: str = "cuda",
+        language: str = "en",
+    ) -> None:
+        import torch
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        model_id = model_size if "/" in model_size else f"openai/whisper-{model_size}"
+        self.device = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+        self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, torch_dtype=self.dtype).to(self.device)
+        self.model.eval()
+        self.language = language
+
+    def transcribe(self, audio_16k: np.ndarray, prompt: str = "") -> str:
+        import torch
+
+        x = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+        if x.size < 1600:
+            return ""
+        inputs = self.processor(x, sampling_rate=16000, return_tensors="pt")
+        feats = inputs.input_features.to(self.device, dtype=self.dtype)
+        with torch.no_grad():
+            ids = self.model.generate(
+                feats,
+                num_beams=1,
+                do_sample=False,
+                max_new_tokens=64,
+            )
+        return self.processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
+
+
 class FasterWhisperStreamingASR:
-    """Low-latency CTranslate2 Whisper ASR (`beam_size=1`, `int8_float16`)."""
+    """Low-latency CTranslate2 Whisper ASR (`beam_size=1`, `int8_float16`) with PyTorch GPU fallback."""
 
     def __init__(
         self,
@@ -145,29 +183,48 @@ class FasterWhisperStreamingASR:
         compute_type: Optional[str] = None,
         language: str = "en",
     ) -> None:
-        from faster_whisper import WhisperModel
-
-        if compute_type is None:
-            compute_type = "int8_float16" if device.startswith("cuda") else "int8"
+        self.model_size = model_size
+        self.device = device
         self.language = language
-        self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        self._fallback_asr: Optional[TransformersWhisperASR] = None
+        try:
+            from faster_whisper import WhisperModel
+
+            if compute_type is None:
+                compute_type = "int8_float16" if device.startswith("cuda") else "int8"
+            self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        except Exception as exc:
+            logger.warning("faster-whisper init failed (%s); using TransformersWhisperASR on %s", exc, device)
+            self.model = None
+            self._fallback_asr = TransformersWhisperASR(model_size=model_size, device=device, language=language)
 
     def transcribe(self, audio_16k: np.ndarray, prompt: str = "") -> str:
+        if self._fallback_asr is not None:
+            return self._fallback_asr.transcribe(audio_16k, prompt=prompt)
         x = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
         if x.size < 1600:  # < 100 ms
             return ""
-        segments, _ = self.model.transcribe(
-            x,
-            language=self.language,
-            beam_size=1,
-            best_of=1,
-            temperature=0.0,
-            vad_filter=False,
-            condition_on_previous_text=False,
-            initial_prompt=(prompt or None),
-            without_timestamps=True,
-        )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        try:
+            segments, _ = self.model.transcribe(
+                x,
+                language=self.language,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                initial_prompt=(prompt or None),
+                without_timestamps=True,
+            )
+            return " ".join(seg.text.strip() for seg in segments).strip()
+        except RuntimeError as exc:
+            if "libcublas" in str(exc).lower() or "cudnn" in str(exc).lower():
+                logger.warning("CTranslate2 CUDA runtime error (%s); switching to TransformersWhisperASR", exc)
+                self._fallback_asr = TransformersWhisperASR(
+                    model_size=self.model_size, device=self.device, language=self.language
+                )
+                return self._fallback_asr.transcribe(audio_16k, prompt=prompt)
+            raise
 
 
 class MarianTransformersMT:
