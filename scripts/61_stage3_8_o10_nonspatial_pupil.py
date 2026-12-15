@@ -14,10 +14,12 @@ non-spatial event model (O11) on the locked Stage 3.6 52/12/16/20 split, plus:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import importlib.util
 import json
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +30,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -163,12 +164,14 @@ def _train_o10_single_fold(
     epochs: int,
     seed: int,
     device: torch.device,
-    batch_size: int = 256,
+    batch_size: int = 512,
 ) -> tuple[np.ndarray, np.ndarray | None, float, float, int]:
-    """Train one StrictNonSpatialPupilTCN on one fold and return `(te_lg, cal_lg, val_acc, val_ce, best_ep)`."""
+    """Train one StrictNonSpatialPupilTCN using VRAM-resident tensors + FP16 autocast."""
     torch.manual_seed(int(seed))
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(int(seed))
+    use_cuda = device.type == "cuda"
+    if use_cuda:
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed_all(int(seed))
 
     model = StrictNonSpatialPupilTCN(
         in_channels=len(O10_DERIVED_CHANNELS),
@@ -178,12 +181,15 @@ def _train_o10_single_fold(
         dropout=0.2,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-3)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
 
-    ds = TensorDataset(torch.from_numpy(x_tr), torch.from_numpy(y_tr))
-    dl = DataLoader(ds, batch_size=min(batch_size, max(len(ds), 1)), shuffle=True)
-
-    xv = torch.from_numpy(x_va).to(device)
-    yv = torch.from_numpy(y_va).to(device)
+    # Keep entire fold training/val tensors resident in VRAM (zero CPU DataLoader overhead)
+    x_tr_t = torch.from_numpy(x_tr).to(device, non_blocking=use_cuda)
+    y_tr_t = torch.from_numpy(y_tr).to(device, non_blocking=use_cuda)
+    xv = torch.from_numpy(x_va).to(device, non_blocking=use_cuda)
+    yv = torch.from_numpy(y_va).to(device, non_blocking=use_cuda)
+    n_tr = len(x_tr_t)
+    bs = min(int(batch_size), max(n_tr, 1))
 
     best_score = (-1.0, -1e9)
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -193,19 +199,23 @@ def _train_o10_single_fold(
 
     for ep in range(1, int(epochs) + 1):
         model.train()
-        for xb, yb in dl:
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
+        perm = torch.randperm(n_tr, device=device)
+        for s in range(0, n_tr, bs):
+            idx = perm[s:s + bs]
+            xb = x_tr_t[idx]
+            yb = y_tr_t[idx]
             opt.zero_grad(set_to_none=True)
-            lg = model(xb)
-            loss = F.cross_entropy(lg, yb)
-            loss.backward()
-            opt.step()
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                lg = model(xb)
+                loss = F.cross_entropy(lg, yb)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
 
         model.eval()
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
             if len(xv) > 0:
-                v_lg = model(xv)
+                v_lg = model(xv).float()
                 v_acc = float((torch.argmax(v_lg, dim=1) == yv).float().mean().item())
                 v_ce = float(F.cross_entropy(v_lg, yv).item())
             else:
@@ -225,10 +235,10 @@ def _train_o10_single_fold(
         if len(arr) == 0:
             return np.zeros((0, 4), dtype=np.float64)
         outs = []
-        with torch.no_grad():
-            for s in range(0, len(arr), 512):
-                xb = torch.from_numpy(arr[s:s + 512]).to(device)
-                outs.append(model(xb).cpu().numpy())
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+            for s in range(0, len(arr), 1024):
+                xb = torch.from_numpy(arr[s:s + 1024]).to(device)
+                outs.append(model(xb).float().cpu().numpy())
         return np.concatenate(outs, axis=0).astype(np.float64)
 
     te_lg = _infer(x_te)
@@ -247,19 +257,22 @@ def fit_o10_oof(
     seed: int = 42,
     dilation_candidates: tuple[tuple[int, ...], ...] = DILATION_CANDIDATES,
     device: torch.device | None = None,
+    multi_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Strictly zero-leakage OOF fit for O10 with train-only norm & inner-val dilation selection."""
+    """Strictly zero-leakage OOF fit for O10 with multi-GPU fold parallelism."""
     if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     n = len(y_all)
     oof_logits = np.zeros((n, 4), dtype=np.float64)
     oof_probs = np.full((n, 4), 0.25, dtype=np.float64)
     cal_logits_by_fold: dict[str, np.ndarray] = {}
-    fold_rows: list[dict[str, Any]] = []
-    norm_provenance: list[dict[str, Any]] = []
 
-    for fi, f in enumerate(folds):
+    n_gpus = torch.cuda.device_count() if (multi_gpu and device.type == "cuda") else 0
+
+    def _run_fold(fi_f: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+        fi, f = fi_f
+        fold_dev = torch.device(f"cuda:{fi % n_gpus}") if n_gpus > 1 else device
         fnum = int(f.get("fold", fi))
         tr = np.asarray(f["train_gidx"], dtype=np.int64)
         va = np.asarray(f["inner_val_gidx"], dtype=np.int64)
@@ -278,7 +291,11 @@ def fit_o10_oof(
         x_tr = apply_o10_norm(x_raw[tr_m], valid_mask[tr_m], mu, sd)
         x_va = apply_o10_norm(x_raw[va_m], valid_mask[va_m], mu, sd)
         x_te = apply_o10_norm(x_raw[te_m], valid_mask[te_m], mu, sd)
-        x_cal = apply_o10_norm(x_raw[cal], valid_mask[cal], mu, sd) if len(cal) > 0 else np.zeros((0, x_raw.shape[1], x_raw.shape[2]), dtype=np.float32)
+        x_cal = (
+            apply_o10_norm(x_raw[cal], valid_mask[cal], mu, sd)
+            if len(cal) > 0
+            else np.zeros((0, x_raw.shape[1], x_raw.shape[2]), dtype=np.float32)
+        )
 
         best_cand: tuple[Any, ...] | None = None
         for d_idx, dilations in enumerate(dilation_candidates):
@@ -292,7 +309,7 @@ def fit_o10_oof(
                 dilations=dilations,
                 epochs=epochs,
                 seed=seed + fnum * 100 + d_idx,
-                device=device,
+                device=fold_dev,
             )
             key = (round(v_acc, 6), -v_ce)
             if best_cand is None or key > best_cand[0]:
@@ -300,41 +317,67 @@ def fit_o10_oof(
 
         assert best_cand is not None
         _, sel_dilations, te_lg, cal_lg, v_acc, v_ce, best_ep = best_cand
+        return {
+            "fnum": fnum,
+            "te": te,
+            "te_m": te_m,
+            "cal": cal,
+            "te_lg": te_lg,
+            "cal_lg": cal_lg,
+            "n_train_eligible": int(len(tr_m)),
+            "n_val_eligible": int(len(va_m)),
+            "sel_dilations": sel_dilations,
+            "best_ep": int(best_ep),
+            "v_acc": float(v_acc),
+            "v_ce": float(v_ce),
+            "mu": mu,
+            "sd": sd,
+        }
 
+    if n_gpus > 1 and len(folds) > 1:
+        with ThreadPoolExecutor(max_workers=n_gpus) as ex:
+            fold_outputs = list(ex.map(_run_fold, enumerate(folds)))
+    else:
+        fold_outputs = [_run_fold(item) for item in enumerate(folds)]
+
+    fold_rows: list[dict[str, Any]] = []
+    norm_provenance: list[dict[str, Any]] = []
+    for out in fold_outputs:
+        fnum = out["fnum"]
+        te = out["te"]
+        te_m = out["te_m"]
+        cal = out["cal"]
         if len(te_m) > 0:
-            oof_logits[te_m] = te_lg
-            oof_probs[te_m] = _softmax_np(te_lg)
-
-        if len(cal) > 0 and cal_lg is not None:
-            cal_safe = cal_lg.copy()
+            oof_logits[te_m] = out["te_lg"]
+            oof_probs[te_m] = _softmax_np(out["te_lg"])
+        if len(cal) > 0 and out["cal_lg"] is not None:
+            cal_safe = out["cal_lg"].copy()
             cal_safe[~has_pupil[cal]] = 0.0
             cal_logits_by_fold[f"f{fnum}"] = cal_safe
 
-        acc_te_valid = _acc(y_all, oof_probs, te_m)
-        acc_te_all = _acc(y_all, oof_probs, te)
         fold_rows.append(
             {
                 "fold": fnum,
-                "n_train_eligible": int(len(tr_m)),
-                "n_val_eligible": int(len(va_m)),
+                "n_train_eligible": out["n_train_eligible"],
+                "n_val_eligible": out["n_val_eligible"],
                 "n_test_total": int(len(te)),
                 "n_test_eligible": int(len(te_m)),
-                "selected_dilations": str(list(sel_dilations)),
-                "best_epoch": int(best_ep),
-                "inner_val_acc": float(v_acc),
-                "inner_val_ce": float(v_ce),
-                "outer_test_acc_eligible": float(acc_te_valid),
-                "outer_test_acc_all": float(acc_te_all),
+                "selected_dilations": str(list(out["sel_dilations"])),
+                "best_epoch": out["best_ep"],
+                "inner_val_acc": out["v_acc"],
+                "inner_val_ce": out["v_ce"],
+                "outer_test_acc_eligible": _acc(y_all, oof_probs, te_m),
+                "outer_test_acc_all": _acc(y_all, oof_probs, te),
             }
         )
         norm_provenance.append(
             {
                 "fold": fnum,
-                "n_train_eligible": int(len(tr_m)),
-                "mu": [float(v) for v in mu.reshape(-1)],
-                "sd": [float(v) for v in sd.reshape(-1)],
-                "selected_dilations": list(sel_dilations),
-                "best_epoch": int(best_ep),
+                "n_train_eligible": out["n_train_eligible"],
+                "mu": [float(v) for v in out["mu"].reshape(-1)],
+                "sd": [float(v) for v in out["sd"].reshape(-1)],
+                "selected_dilations": list(out["sel_dilations"]),
+                "best_epoch": out["best_ep"],
             }
         )
 
@@ -426,14 +469,21 @@ def _whole_trial_permutation_test(
         orig_labels = np.array([int(y_all[g[0]]) for g in win_groups], dtype=np.int64)
         subj_trials.append((win_groups, orig_labels))
 
-    perm_accs: list[float] = []
-    # Use single representative dilation (1,2,4,8) for fast GPU permutation battery
-    for p in range(int(n_perm)):
+    # Pre-generate all permutations deterministically, then run across all GPUs in parallel
+    y_perms: list[np.ndarray] = []
+    for _ in range(int(n_perm)):
         y_perm = y_all.copy()
         for win_groups, orig_labels in subj_trials:
             shuf_labels = rng.permutation(orig_labels)
             for g, nl in zip(win_groups, shuf_labels):
                 y_perm[g] = nl
+        y_perms.append(y_perm)
+
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
+
+    def _run_perm(p_item: tuple[int, np.ndarray]) -> float:
+        p, y_perm = p_item
+        perm_dev = torch.device(f"cuda:{p % n_gpus}") if n_gpus > 1 else device
         res_p = fit_o10_oof(
             x_raw,
             valid_mask,
@@ -443,9 +493,16 @@ def _whole_trial_permutation_test(
             epochs=max(6, epochs // 2),
             seed=seed + 1000 + p,
             dilation_candidates=((1, 2, 4, 8),),
-            device=device,
+            device=perm_dev,
+            multi_gpu=False,
         )
-        perm_accs.append(_acc(y_perm, res_p["probs"], has_pupil))
+        return _acc(y_perm, res_p["probs"], has_pupil)
+
+    if n_gpus > 1 and int(n_perm) > 1:
+        with ThreadPoolExecutor(max_workers=n_gpus) as ex:
+            perm_accs = list(ex.map(_run_perm, enumerate(y_perms)))
+    else:
+        perm_accs = [_run_perm(item) for item in enumerate(y_perms)]
 
     arr = np.asarray(perm_accs, dtype=np.float64)
     p_emp = float((1 + np.sum(arr >= obs_acc_eligible)) / (len(arr) + 1))
@@ -475,8 +532,17 @@ def run_o10_study(
     seed: int = 42,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info("Running O10 Strict Non-Spatial Pupil Study on device=%s", device)
+    torch.set_num_threads(max(1, os.cpu_count() or 4))
+    if torch.cuda.is_available():
+        torch.backends.cudnn.benchmark = True
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    logger.info(
+        "Running O10 Strict Non-Spatial Pupil Study on device=%s (n_gpus=%d, cpu_threads=%d)",
+        device,
+        n_gpus,
+        torch.get_num_threads(),
+    )
 
     m58 = _load_script_module("stage3_8_b58", "scripts/58_stage3_8_ocular_baselines.py")
     m60 = _load_script_module("stage3_8_f60", "scripts/60_stage3_8_ocular_fusion.py")
