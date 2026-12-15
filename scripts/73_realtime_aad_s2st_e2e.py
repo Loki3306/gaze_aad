@@ -103,10 +103,11 @@ def main() -> int:
     td["aud_16khz"] = td["aud_16khz"][order]
     td["target_idx"] = order.index(args.target_idx)
 
+    sb_device = "cuda:0" if args.device == "cuda" else args.device
     sep_fn = make_speechbrain_sepformer_fn(
-        source="speechbrain/sepformer-libri2mix",
+        model_id="speechbrain/sepformer-libri2mix",
         savedir=str(args.sep_dir),
-        device=args.device,
+        device=sb_device,
     )
     sep = CausalOverlapNeuralSeparator(
         sep_fn,
