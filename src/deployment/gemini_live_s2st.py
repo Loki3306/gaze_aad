@@ -40,10 +40,10 @@ class GeminiLiveS2STConfig:
     orig_duck_gain: float = 0.08
     target_tts_rms: float = 0.10
     drain_timeout_sec: float = 8.0
-    min_turn_sec: float = 1.2  # allow early VAD pause flush after 1.2s
-    max_turn_sec: float = 2.2  # hard cap so latency never exceeds ~2.2s + RTT
-    vad_pause_ms: float = 180.0
-    thinking_budget: int = 0  # disable internal thinking monologue for lowest latency
+    min_turn_sec: float = 2.5  # wait for coherent phrase before pause flush
+    max_turn_sec: float = 3.5  # safety cap so turns stay well-structured
+    vad_pause_ms: float = 220.0
+    thinking_budget: int = 256  # light semantic planning for SVO->SOV grammar
 
 
 def float32_to_pcm16_bytes(x: np.ndarray) -> bytes:

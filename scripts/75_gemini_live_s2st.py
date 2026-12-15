@@ -26,7 +26,7 @@ def main() -> int:
     ap.add_argument("--model", default="gemini-2.5-flash-native-audio-preview-12-2025")
     ap.add_argument("--voice", default="auto", help="'auto' (pitch-locked), 'male', 'female', or Gemini voice name")
     ap.add_argument("--duck-gain", type=float, default=0.08)
-    ap.add_argument("--max-turn-sec", type=float, default=2.2)
+    ap.add_argument("--max-turn-sec", type=float, default=3.5)
     ap.add_argument("--duration-sec", type=float, default=25.0)
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/gemini_live_s2st"))
     ap.add_argument("--api-key", default=None)
