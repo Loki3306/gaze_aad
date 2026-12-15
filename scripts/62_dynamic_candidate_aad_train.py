@@ -459,8 +459,8 @@ def main() -> None:
     imu_slow = imu_fast = has_imu = imu_gyro_rad = imu_acc_mps2 = imu_valid = None
     if args.imu_seq_npz is not None and args.imu_seq_npz.exists():
         with np.load(args.imu_seq_npz, allow_pickle=False) as zi:
-            imu_slow = zi["slow_w"].astype(np.float32)
-            imu_fast = zi["fast_w"].astype(np.float32)
+            imu_slow = zi["slow" if "slow" in zi.files else "slow_w"].astype(np.float32)
+            imu_fast = zi["fast" if "fast" in zi.files else "fast_w"].astype(np.float32)
             has_imu = zi["has_imu"].astype(bool)
         imu_gyro_rad = np.deg2rad(
             imu_fast[:, :, [_F_IDX["gx_corr_s"], _F_IDX["gy_corr_s"], _F_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
