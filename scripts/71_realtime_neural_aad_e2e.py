@@ -87,7 +87,7 @@ def run_realtime_neural_aad_e2e(
     }
     melt = MELTCollector(run_id="step1b_neural_aad")
     cfg = DynamicAADRuntimeConfig(
-        k_max=n_sources,
+        k_max=4,
         hop_sec=hop_sec,
         filter_mode="ema",
         controller_mode="A_conf",
@@ -144,7 +144,12 @@ def run_realtime_neural_aad_e2e(
         tgt_chunks.append(aud_16k[target_idx, s0:s1].astype(np.float32))
 
         sep_arr = np.stack([streams[f"sep_{k}"] for k in range(n_sources)], axis=0)
-        pipe.push_audio_chunk(sep_arr)
+        if n_sources < 4:
+            sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
+            sep_4[:n_sources] = sep_arr
+        else:
+            sep_4 = sep_arr[:4]
+        pipe.push_audio_chunk(sep_4)
 
         e0, e1 = tk * frame_eeg, (tk + 1) * frame_eeg
         pipe.push_eeg_chunk(eeg_500[e0:e1])
