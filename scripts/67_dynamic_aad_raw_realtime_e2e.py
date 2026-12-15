@@ -158,8 +158,8 @@ def run_raw_realtime_e2e(
     include_gaze_free_yaw: bool = False,
     quiet: bool = False,
 ) -> dict[str, Any]:
-    if speedup <= 0:
-        raise ValueError(f"speedup must be > 0, got {speedup}")
+    if speedup < 0:
+        raise ValueError(f"speedup must be >= 0 (0 = unpaced fast-forward), got {speedup}")
 
     melt = MELTCollector(run_id=f"stage6_raw_{filter_mode}_{controller_mode}")
     cfg = DynamicAADRuntimeConfig(
@@ -204,7 +204,7 @@ def run_raw_realtime_e2e(
     int_chunks: list[np.ndarray] = []
 
     def _audio_cb_thread() -> None:
-        period = (frame_ms / 1000.0) / float(speedup)
+        period = 0.0 if float(speedup) <= 0.0 else (frame_ms / 1000.0) / float(speedup)
         next_t = time.perf_counter()
         for tk in range(n_ticks):
             if stop_audio.is_set():
