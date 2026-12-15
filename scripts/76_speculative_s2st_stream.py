@@ -38,7 +38,7 @@ def main() -> int:
     ap.add_argument("--whisper-model", default="base.en")
     ap.add_argument("--llm-model", default="gemini-3.5-flash-lite")
     ap.add_argument("--tts-backend", choices=["edge", "kokoro"], default="kokoro")
-    ap.add_argument("--min-commit-words", type=int, default=3)
+    ap.add_argument("--min-commit-words", type=int, default=6)
     ap.add_argument("--duck-gain", type=float, default=0.08)
     ap.add_argument("--duration-sec", type=float, default=25.0)
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/speculative_s2st_hi"))

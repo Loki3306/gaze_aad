@@ -90,15 +90,20 @@ class GeminiIncrementalTranslator:
             f"Do NOT repeat anything already spoken. Output ONLY the new {self.target_language} words (or WAIT)."
         )
         client = self._get_client()
-        resp = client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=48,
-            ),
-        )
-        out = (getattr(resp, "text", None) or "").strip()
+        try:
+            resp = client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    max_output_tokens=48,
+                ),
+            )
+            out = (getattr(resp, "text", None) or "").strip()
+        except Exception as exc:
+            if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                return ""  # skip this step gracefully; pending words remain in eng_history
+            raise
         if not out or out.upper() == "WAIT":
             return ""
         return out
