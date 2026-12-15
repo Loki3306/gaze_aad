@@ -196,7 +196,7 @@ def run_raw_realtime_e2e(
     n_ticks = min(n_aud_total // frame_aud, len(eeg_500) // frame_eeg)
     hops_every_ticks = max(1, int(round((hop_sec * 1000.0) / frame_ms)))
 
-    aud_q: queue.Queue[np.ndarray] = queue.Queue()
+    aud_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=1 if float(speedup) <= 0.0 else 0)
     stop_audio = threading.Event()
     enh_chunks: list[np.ndarray] = []
     raw_chunks: list[np.ndarray] = []
