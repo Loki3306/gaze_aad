@@ -36,7 +36,7 @@ def main() -> int:
     ap.add_argument("--target-language", default="Hindi")
     ap.add_argument("--tgt-lang-code", default="hi")
     ap.add_argument("--whisper-model", default="base.en")
-    ap.add_argument("--llm-model", default="gemini-2.5-flash")
+    ap.add_argument("--llm-model", default="gemini-3.5-flash-lite")
     ap.add_argument("--tts-backend", choices=["edge", "kokoro"], default="kokoro")
     ap.add_argument("--min-commit-words", type=int, default=3)
     ap.add_argument("--duck-gain", type=float, default=0.08)

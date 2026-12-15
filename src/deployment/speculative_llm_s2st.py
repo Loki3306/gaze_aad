@@ -50,7 +50,7 @@ class GeminiIncrementalTranslator:
     def __init__(
         self,
         target_language: str = "Hindi",
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         api_key: Optional[str] = None,
         client: Any = None,
     ) -> None:
