@@ -10,6 +10,7 @@ Combines:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import importlib
 import json
 import math
@@ -100,6 +101,48 @@ def _match_sep_streams_to_doa(
     return out
 
 
+def _compute_segmental_and_post_boost_gains(
+    *,
+    enh_act: np.ndarray,
+    raw_act: np.ndarray,
+    tgt_act: np.ndarray,
+    enh_delay_smp: int,
+    first_boost_t_ms: float | None,
+    active_start_t_ms: float,
+    sr_hz: int = 16000,
+) -> tuple[float, float]:
+    """Return `(seg_si_sdr_gain_1s_db, post_boost_si_sdr_gain_db)` using causal delay alignment."""
+    raw_delay_smp = s70.estimate_output_delay_samples(raw_act, tgt_act, max_lag=512)
+    e_al = np.asarray(enh_act[enh_delay_smp:], dtype=np.float64)
+    r_al = np.asarray(raw_act[raw_delay_smp:], dtype=np.float64)
+    n_c = min(len(e_al), len(r_al), len(tgt_act) - max(enh_delay_smp, raw_delay_smp))
+    if n_c < sr_hz:
+        return float("nan"), float("nan")
+    e_al = e_al[:n_c]
+    r_al = r_al[:n_c]
+    t_al = np.asarray(tgt_act[:n_c], dtype=np.float64)
+
+    # 1. 1-second segmental SI-SDR gain (immune to global constant-scale penalty on smooth gain ramps)
+    seg_gains: list[float] = []
+    for s0 in range(0, n_c - sr_hz + 1, sr_hz):
+        t_seg = t_al[s0 : s0 + sr_hz]
+        if float(np.sqrt(np.mean(t_seg ** 2))) < 1e-3:
+            continue
+        g_seg = compute_si_sdr_db(e_al[s0 : s0 + sr_hz], t_seg) - compute_si_sdr_db(r_al[s0 : s0 + sr_hz], t_seg)
+        seg_gains.append(float(g_seg))
+    seg_gain_db = float(np.mean(seg_gains)) if seg_gains else float("nan")
+
+    # 2. Steady-state post-boost SI-SDR gain over [first_boost_t_ms, end]
+    post_boost_db = float("nan")
+    if first_boost_t_ms is not None:
+        off = max(0, int(round(((float(first_boost_t_ms) - float(active_start_t_ms)) / 1000.0) * sr_hz)))
+        if n_c - off >= sr_hz:
+            post_boost_db = float(
+                compute_si_sdr_db(e_al[off:], t_al[off:]) - compute_si_sdr_db(r_al[off:], t_al[off:])
+            )
+    return seg_gain_db, post_boost_db
+
+
 def run_realtime_neural_aad_e2e(
     *,
     ref_model: RefCAADModel,
@@ -112,6 +155,7 @@ def run_realtime_neural_aad_e2e(
     hop_sec: float = 0.5,
     frame_ms: float = 20.0,
     equal_rms: bool = True,
+    align_sensors_to_separator: bool = True,
     device: str = "cpu",
     save_wav: bool = True,
     data_label: str = "REALTIME_NEURAL_AAD_TOPOLOGY_C",
@@ -190,6 +234,8 @@ def run_realtime_neural_aad_e2e(
 
     g_cur = 0
     i_cur = 0
+    delay_ticks = max(0, math.ceil(int(separator._step_in) / float(frame_aud)) - 1) if align_sensors_to_separator else 0
+    eeg_fifo: deque[np.ndarray] = deque()
     enh_chunks: list[np.ndarray] = []
     raw_chunks: list[np.ndarray] = []
     tgt_chunks: list[np.ndarray] = []
@@ -223,29 +269,39 @@ def run_realtime_neural_aad_e2e(
         sep_arr = np.stack([streams[f"sep_{k}"] for k in range(n_sources)], axis=0)
         sep_chunks.append(sep_arr.astype(np.float32))
         sep_ring = np.concatenate([sep_ring[:, frame_aud:], sep_arr], axis=1)
+
+        e0, e1 = tk * frame_eeg, (tk + 1) * frame_eeg
+        eeg_fifo.append(eeg_500[e0:e1])
+
+        # Wait until separator finishes its initial step fill (`delay_ticks`, e.g. 240 ms) so
+        # `sep_arr` and delayed `(eeg, gaze, imu)` enter RawDynamicAADPipeline at exact 0 ms skew.
+        if tk < delay_ticks:
+            continue
+
+        tk_phys = tk - delay_ticks
+        t_phys_sec = (tk_phys + 1) * (frame_ms / 1000.0)
+
         if n_sources < 4:
             sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
             sep_4[:n_sources] = sep_arr
         else:
             sep_4 = sep_arr[:4]
         pipe.push_audio_chunk(sep_4)
+        pipe.push_eeg_chunk(eeg_fifo.popleft())
 
-        e0, e1 = tk * frame_eeg, (tk + 1) * frame_eeg
-        pipe.push_eeg_chunk(eeg_500[e0:e1])
-
-        g_next = int(np.searchsorted(gaze_t, t_sec, side="right"))
+        g_next = int(np.searchsorted(gaze_t, t_phys_sec, side="right"))
         if g_next > g_cur:
             pipe.push_gaze_samples(gaze_t[g_cur:g_next], gaze_xyz[g_cur:g_next], gaze_valid[g_cur:g_next])
             g_cur = g_next
 
-        i_next = int(np.searchsorted(imu_t, t_sec, side="right"))
+        i_next = int(np.searchsorted(imu_t, t_phys_sec, side="right"))
         if i_next > i_cur:
-            pipe.push_imu_samples(imu_t[i_cur:i_next], imu_acc[i_cur:i_next], imu_gyro[i_cur:i_next], covered_until_rel_sec=t_sec)
+            pipe.push_imu_samples(imu_t[i_cur:i_next], imu_acc[i_cur:i_next], imu_gyro[i_cur:i_next], covered_until_rel_sec=t_phys_sec)
             i_cur = i_next
         else:
-            pipe.imu_prep.advance_clock_to(t_sec)
+            pipe.imu_prep.advance_clock_to(t_phys_sec)
 
-        if (tk + 1) % hops_every_ticks == 0:
+        if (tk_phys + 1) % hops_every_ticks == 0:
             step_dets = dummy_dets
             step_has_doa = False
             if doa is not None:
@@ -309,6 +365,17 @@ def run_realtime_neural_aad_e2e(
     enh_oracle_act = np.sum(sep_act * oracle_gains[:, None], axis=0)
     si_oracle = s70._lag_aligned_si_sdr_db(enh_oracle_act, tgt_act)
 
+    first_boost_ms = next((g["t_ms"] for g in gain_trace if max(g["gains_db"].values()) > 0.1), None)
+    active_start_ms = float(hop_timeline[0]["t_ms"]) if hop_timeline else 10000.0
+    seg_gain_db, post_boost_gain_db = _compute_segmental_and_post_boost_gains(
+        enh_act=enh_act,
+        raw_act=raw_act,
+        tgt_act=tgt_act,
+        enh_delay_smp=delay_smp,
+        first_boost_t_ms=first_boost_ms,
+        active_start_t_ms=active_start_ms,
+    )
+
     if save_wav:
         import soundfile as sf
 
@@ -322,9 +389,12 @@ def run_realtime_neural_aad_e2e(
         "data_label": data_label,
         "n_sources": int(n_sources),
         "n_active_hops": len(hop_timeline),
+        "sensor_delay_aligned_ms": float(delay_ticks * frame_ms),
         "si_sdr_raw_active_db": float(si_raw),
         "si_sdr_enhanced_active_db": float(si_enh),
         "si_sdr_gain_active_db": float(si_enh - si_raw),
+        "seg_si_sdr_gain_active_db": seg_gain_db,
+        "si_sdr_gain_post_boost_db": post_boost_gain_db,
         "enhanced_output_delay_ms": float(1000.0 * delay_smp / 16000.0),
         "separator_algorithmic_latency_ms": float(separator.algorithmic_latency_ms),
         "separator_step_ms_p50": float(np.percentile(separator.step_ms_log, 50)) if separator.step_ms_log else 0.0,
@@ -336,7 +406,7 @@ def run_realtime_neural_aad_e2e(
         "true_sep_idx": true_sep_idx,
         "oracle_sep_gain_active_db": float(si_oracle - si_raw),
         "hop_acc_vs_target": float(np.mean([g["top"] == true_sep_idx for g in gain_trace])) if gain_trace else float("nan"),
-        "first_boost_t_ms": next((g["t_ms"] for g in gain_trace if max(g["gains_db"].values()) > 0.1), None),
+        "first_boost_t_ms": first_boost_ms,
         "max_target_gain_db": float(max((max(g["gains_db"].values()) for g in gain_trace), default=0.0)),
         "gaze_imu_informative": bool(gaze_imu_active),
         "matched_sep_azimuths_deg": [round(a, 1) for a in last_matched_azs] if last_matched_azs is not None else None,

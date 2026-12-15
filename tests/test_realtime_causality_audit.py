@@ -137,3 +137,130 @@ def test_pipeline_forwards_controller_gains_to_caller() -> None:
     mod = importlib.import_module("src.deployment.raw_realtime_pipeline")
     src = inspect.getsource(mod.RawDynamicAADPipeline.step_if_ready)
     assert '"target_gains_lin"' in src, "step_if_ready must forward controller gains; otherwise renderers stay at unity gain"
+
+
+def test_neural_separator_polarity_flip_and_scale_invariance() -> None:
+    """Mock separator randomly flips +/- sign, rescales by 3..12x, and swaps slots every step."""
+    from src.deployment.audio_controller import compute_si_sdr_db
+
+    sr = 16000
+    n = sr * 4
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    s0 = 0.08 * np.sin(2.0 * np.pi * 220.0 * t)
+    s1 = 0.06 * np.sin(2.0 * np.pi * 610.0 * t)
+    mix = s0 + s1
+    rng = np.random.default_rng(7)
+
+    def _flipping_sep(xw: np.ndarray) -> np.ndarray:
+        spec = np.fft.rfft(xw)
+        freqs = np.fft.rfftfreq(len(xw), d=1.0 / sr)
+        c0 = np.fft.irfft(spec * (freqs < 400.0), n=len(xw))
+        c1 = np.fft.irfft(spec * (freqs >= 400.0), n=len(xw))
+        # Random sign flip + arbitrary SepFormer-like amplitude rescale + random slot permutation
+        c0 = c0 * float(rng.choice([-1.0, 1.0])) * float(rng.uniform(3.0, 12.0))
+        c1 = c1 * float(rng.choice([-1.0, 1.0])) * float(rng.uniform(3.0, 12.0))
+        pair = np.stack([c0, c1], axis=0)
+        if rng.random() < 0.5:
+            pair = pair[::-1]
+        return pair
+
+    sep = CausalOverlapNeuralSeparator(
+        _flipping_sep,
+        CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=sr, model_sr_hz=sr, context_sec=1.0, step_sec=0.25),
+    )
+    o0, o1 = [], []
+    for i in range(0, n, 320):
+        fr = sep.process_frame(mix[i : i + 320])
+        o0.append(fr["sep_0"])
+        o1.append(fr["sep_1"])
+    y0 = np.concatenate(o0)
+    y1 = np.concatenate(o1)
+
+    # Steady-state window after 1.25 s; delay = 3840 samples (240 ms)
+    d = 3840
+    sl = slice(sr * 2, sr * 3 + sr // 2)
+    ref0 = s0[sl.start - d : sl.stop - d]
+    ref1 = s1[sl.start - d : sl.stop - d]
+    # Either (y0->s0, y1->s1) or (y0->s1, y1->s0), locked consistently across all steps with true RMS
+    sdr_direct = min(compute_si_sdr_db(y0[sl], ref0), compute_si_sdr_db(y1[sl], ref1))
+    sdr_swapped = min(compute_si_sdr_db(y0[sl], ref1), compute_si_sdr_db(y1[sl], ref0))
+    assert max(sdr_direct, sdr_swapped) > 20.0, f"Polarity/scale instability: direct={sdr_direct:.2f}, swapped={sdr_swapped:.2f}"
+    # Sum of separated streams must match physical mixture amplitude (no 10x SepFormer jump)
+    recon = y0[sl] + y1[sl]
+    orig = mix[sl.start - d : sl.stop - d]
+    rms_ratio = float(np.sqrt(np.mean(recon ** 2)) / (np.sqrt(np.mean(orig ** 2)) + 1e-12))
+    assert 0.85 <= rms_ratio <= 1.15, f"Physical RMS scale not preserved: ratio={rms_ratio:.3f}"
+
+
+def test_streaming_runtime_passes_rel_seq_to_temporal_tcn() -> None:
+    import torch
+    from src.deployment.audio_source_manager import SourceDetection
+    from src.deployment.stage3_6_streaming_runtime import DynamicAADRuntimeConfig, DynamicAADStreamingRuntime
+    from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+
+    torch.manual_seed(11)
+    sel_tcn = DynamicCandidateAADNet(
+        rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8, use_imu_rel_tcn=True, imu_rel_seq_ch=6
+    ).eval()
+    sel_static = DynamicCandidateAADNet(
+        rel_dim=16, use_imu_encoder=True, use_rel_tcn=False, use_imu_rel_tcn=False
+    ).eval()
+    shared = {k: v for k, v in sel_tcn.state_dict().items() if k in sel_static.state_dict()}
+    sel_static.load_state_dict(shared, strict=True)
+
+    dets = [
+        SourceDetection(direction=np.array([-0.7, 0.0, 0.7]), confidence=0.9, stream_id="s0", source_id="s0"),
+        SourceDetection(direction=np.array([0.7, 0.0, 0.7]), confidence=0.9, stream_id="s1", source_id="s1"),
+    ]
+    g_dir = torch.zeros(640, 3)
+    g_dir[:, 0] = -0.65
+    g_dir[:, 2] = 0.75
+    g_val = torch.ones(640)
+    ig = 0.15 * torch.randn(640, 3)
+    ia = 0.05 * torch.randn(640, 3)
+    iv = torch.ones(640)
+    imu_slow = torch.zeros(1, 640, 8)
+    imu_fast = torch.zeros(1, 640, 10)
+    has_imu = torch.tensor([True])
+    ea = torch.tensor([[0.1, -0.1, 0.0, 0.0]])
+
+    def _run_one(sel):
+        rt = DynamicAADStreamingRuntime(sel, cfg=DynamicAADRuntimeConfig(k_max=4, confirm_hits=1), device="cpu")
+        rt.start_session("tcn_check")
+        return rt.step_hop(
+            t_rel_sec=10.5, detections=dets, ea_logits=ea,
+            imu_slow=imu_slow, imu_fast=imu_fast, has_imu=has_imu,
+            gaze_dir_head=g_dir, gaze_valid=g_val,
+            imu_gyro_head=ig, imu_acc_head=ia, imu_valid=iv,
+        )
+
+    r_tcn = _run_one(sel_tcn)
+    r_sta = _run_one(sel_static)
+    assert not np.allclose(r_tcn["probs"][:2], r_sta["probs"][:2], atol=1e-5), "rel_tcn / imu_rel_tcn had zero effect in step_hop"
+
+
+def test_sensor_separator_delay_alignment_and_segmental_metrics(tmp_path: Path) -> None:
+    import torch
+    from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+    from src.models.ref_c_aad import RefCAADModel
+
+    s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
+    s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+
+    torch.manual_seed(5)
+    ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
+    sel = DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=8).eval()
+    sep = CausalOverlapNeuralSeparator(
+        lambda x: np.stack([0.65 * x, 0.35 * x], axis=0),
+        CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=16000, context_sec=1.0, step_sec=0.25),
+    )
+    trial = s67._make_synthetic_raw_trial(duration_sec=13.0, target_idx=0, seed=5)
+    res = s71.run_realtime_neural_aad_e2e(
+        ref_model=ref, selector=sel, separator=sep, trial_data=trial,
+        out_dir=tmp_path / "s71_aligned", n_sources=2, azimuths_deg=[-45.0, 45.0],
+        align_sensors_to_separator=True, device="cpu", save_wav=False,
+    )
+    assert res["sensor_delay_aligned_ms"] == 240.0
+    assert res["n_active_hops"] >= 4
+    assert np.isfinite(res["seg_si_sdr_gain_active_db"])
+    assert res["first_boost_t_ms"] is None or res["first_boost_t_ms"] >= 10000.0

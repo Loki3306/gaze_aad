@@ -87,20 +87,45 @@ class CausalOverlapNeuralSeparator:
             est_in = np.pad(est_in, ((0, 0), (0, self._ctx_in - est_in.shape[1])))
         est_in = est_in[:, -self._ctx_in :]
 
+        # Mixture-consistent ridge projection onto causal _in_ring: locks +/- polarity & physical RMS scale
+        in_energy = float(np.dot(self._in_ring, self._in_ring))
+        norms = np.linalg.norm(est_in, axis=1)
+        active = norms > 1e-8
+        if in_energy > 1e-12 and np.any(active):
+            u_act = est_in[active] / norms[active, None]
+            k_act = int(u_act.shape[0])
+            gram = u_act @ u_act.T + 1e-5 * np.eye(k_act, dtype=np.float64)
+            alpha = np.linalg.solve(gram, u_act @ self._in_ring)
+            proj = np.zeros_like(est_in)
+            proj[active] = alpha[:, None] * u_act
+            est_in = proj
+        elif in_energy <= 1e-12:
+            est_in = np.zeros_like(est_in)
+
         # Align stream permutation against previous step's overlap tail
         ov_len = self._ctx_in - n_new
+        prev_last_sample: np.ndarray | None = None
         if self._prev_tail_k is not None and ov_len > 64:
             cur_ov = est_in[:, :ov_len]
             prev = self._prev_tail_k
-            # Cosine similarity matrix (K_prev, K_cur)
+            prev_last_sample = prev[:, -1].copy()
+            # Signed cosine similarity (polarity is already locked to _in_ring)
             p_n = prev / (np.linalg.norm(prev, axis=1, keepdims=True) + 1e-12)
             c_n = cur_ov / (np.linalg.norm(cur_ov, axis=1, keepdims=True) + 1e-12)
             sim = p_n @ c_n.T
             _, col_ind = linear_sum_assignment(-sim)
             est_in = est_in[col_ind]
 
+        out_step = est_in[:, -n_new:].copy()
+        # Causal C0 boundary crossfade (10 ms) to remove 250 ms chunk-edge clicks
+        if prev_last_sample is not None and ov_len >= 1 and n_new >= 16:
+            n_xf = min(160, n_new // 4)
+            delta_edge = prev_last_sample - est_in[:, ov_len - 1]
+            ramp = np.linspace(1.0, 0.0, n_xf, endpoint=False, dtype=np.float64)[None, :]
+            out_step[:, :n_xf] = out_step[:, :n_xf] + delta_edge[:, None] * ramp
+
         self._prev_tail_k = est_in[:, n_new:].copy()
-        return est_in[:, -n_new:]
+        return out_step
 
     def process_frame(self, x_mono: np.ndarray) -> dict[Any, np.ndarray]:
         """Causal frame-synchronous contract: `(N,)` -> `{ 'sep_0': (N,), ... }`."""

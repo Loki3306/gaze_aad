@@ -3124,16 +3124,26 @@ class DynamicAADStreamingRuntime:
                     details={"source_id": report.active_source_disappeared},
                 )
 
-            # 3. DynamicCandidateAADNet selector with cand_mask (compute rel_feats live if omitted)
+            # 3. DynamicCandidateAADNet selector with cand_mask (compute rel_feats & temporal rel_seq live if omitted)
             t0 = time.perf_counter()
             cand_mask_t = torch.from_numpy(cand_mask_np).unsqueeze(0).to(self.device)
-            if rel_feats is None:
+            rs_t: torch.Tensor | None = None
+            irs_t: torch.Tensor | None = None
+            need_rel_tcn = getattr(self.selector, "rel_tcn", None) is not None
+            need_imu_tcn = getattr(self.selector, "imu_rel_tcn", None) is not None
+
+            if rel_feats is None or ((need_rel_tcn or need_imu_tcn) and gaze_dir_head is not None and gaze_valid is not None):
                 if gaze_dir_head is None or gaze_valid is None:
                     raise ValueError("Provide either `rel_feats` or (`gaze_dir_head`, `gaze_valid`).")
-                from src.preprocessing.candidate_relative_geometry import compute_candidate_relative_features
+                from src.preprocessing.candidate_relative_geometry import (
+                    compute_candidate_relative_features,
+                    compute_candidate_relative_sequence,
+                    compute_imu_candidate_relative_sequence,
+                )
 
                 c_dirs = torch.from_numpy(np.asarray(cand_batch["cand_dir"], dtype=np.float32)).unsqueeze(0).to(self.device)
-                d_conf = torch.from_numpy(doa_conf_np.astype(np.float32)).unsqueeze(0).to(self.device)
+                eff_doa_np = doa_conf_np.astype(np.float32) if has_doa else np.zeros_like(doa_conf_np, dtype=np.float32)
+                d_conf = torch.from_numpy(eff_doa_np).unsqueeze(0).to(self.device)
                 g_d = gaze_dir_head.to(self.device)
                 g_v = gaze_valid.to(self.device)
                 if g_d.ndim == 2:
@@ -3143,17 +3153,60 @@ class DynamicAADStreamingRuntime:
                 ig_h = imu_gyro_head.to(self.device).unsqueeze(0) if (imu_gyro_head is not None and imu_gyro_head.ndim == 2) else (imu_gyro_head.to(self.device) if imu_gyro_head is not None else None)
                 ia_h = imu_acc_head.to(self.device).unsqueeze(0) if (imu_acc_head is not None and imu_acc_head.ndim == 2) else (imu_acc_head.to(self.device) if imu_acc_head is not None else None)
                 iv_h = imu_valid.to(self.device).unsqueeze(0) if (imu_valid is not None and imu_valid.ndim == 1) else (imu_valid.to(self.device) if imu_valid is not None else None)
-                rf_t = compute_candidate_relative_features(
-                    g_d,
-                    g_v,
-                    c_dirs,
-                    d_conf,
-                    imu_gyro_head=ig_h,
-                    imu_acc_head=ia_h,
-                    imu_valid=iv_h,
-                    cand_mask=cand_mask_t,
-                    include_gaze_free_yaw=include_gaze_free_yaw,
-                )
+                if rel_feats is None:
+                    use_gf_yaw = bool(include_gaze_free_yaw) or (int(getattr(self.selector, "rel_dim", 14)) >= 16)
+                    rf_t = compute_candidate_relative_features(
+                        g_d,
+                        g_v,
+                        c_dirs,
+                        d_conf,
+                        imu_gyro_head=ig_h,
+                        imu_acc_head=ia_h,
+                        imu_valid=iv_h,
+                        cand_mask=cand_mask_t,
+                        include_gaze_free_yaw=use_gf_yaw,
+                    )
+                else:
+                    rf_t = rel_feats.to(self.device)
+                    if rf_t.ndim == 2:
+                        rf_t = rf_t.unsqueeze(0)
+
+                if need_rel_tcn:
+                    req_ch = int(self.selector.rel_tcn.stem.weight.shape[1])
+                    rs_t = compute_candidate_relative_sequence(
+                        g_d,
+                        g_v,
+                        c_dirs,
+                        d_conf,
+                        imu_gyro_head=ig_h,
+                        imu_acc_head=ia_h,
+                        imu_valid=iv_h,
+                        include_gaze_speed=(req_ch >= 9),
+                        stride=4,
+                        cand_mask=cand_mask_t,
+                    )
+                    if rs_t.shape[2] < req_ch:
+                        rs_t = torch.nn.functional.pad(rs_t, (0, 0, 0, req_ch - rs_t.shape[2]))
+                if need_imu_tcn and ig_h is not None and ia_h is not None and iv_h is not None:
+                    req_ich = int(self.selector.imu_rel_tcn.stem.weight.shape[1])
+                    rel_yaw_t = None
+                    if req_ich >= 8 and imu_slow is not None and imu_slow.shape[-1] > 5:
+                        s_t = imu_slow.to(self.device)
+                        if s_t.ndim == 2:
+                            s_t = s_t.unsqueeze(0)
+                        rel_yaw_t = s_t[:, :, 5]
+                    irs_t = compute_imu_candidate_relative_sequence(
+                        ig_h,
+                        ia_h,
+                        iv_h,
+                        c_dirs,
+                        d_conf,
+                        imu_rel_yaw=rel_yaw_t,
+                        stride=4,
+                        cand_mask=cand_mask_t,
+                    )
+                    if irs_t.shape[2] < req_ich:
+                        irs_t = torch.nn.functional.pad(irs_t, (0, 0, 0, req_ich - irs_t.shape[2]))
             else:
                 rf_t = rel_feats.to(self.device)
                 if rf_t.ndim == 2:
@@ -3171,6 +3224,8 @@ class DynamicAADStreamingRuntime:
                     imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
                     has_imu=has_imu.to(self.device) if has_imu is not None else None,
                     cand_mask=cand_mask_t,
+                    rel_seq=rs_t,
+                    imu_rel_seq=irs_t,
                 )
             probs_full = sel_out["probs"][0].detach().cpu().numpy().astype(np.float64)
             logits_full = sel_out["logits"][0].detach().cpu().numpy().astype(np.float64)

@@ -454,8 +454,19 @@ def main(argv: list[str] | None = None) -> int:
         sd = sd["state_dict"]
     imu_w = sd.get("imu_scorer.0.weight") if isinstance(sd, dict) else None
     in_imu = int(imu_w.shape[1]) if imu_w is not None else 7
-    sel = DynamicCandidateAADNet(rel_dim=(16 if in_imu in (9, 25) else 14), use_imu_encoder=bool(in_imu in (23, 25)))
-    sel.load_state_dict(sd, strict=False)
+    has_rel_tcn = isinstance(sd, dict) and "rel_tcn.stem.weight" in sd
+    rel_seq_ch = int(sd["rel_tcn.stem.weight"].shape[1]) if has_rel_tcn else 8
+    has_imu_tcn = isinstance(sd, dict) and "imu_rel_tcn.stem.weight" in sd
+    imu_seq_ch = int(sd["imu_rel_tcn.stem.weight"].shape[1]) if has_imu_tcn else 6
+    sel = DynamicCandidateAADNet(
+        rel_dim=(16 if in_imu in (9, 25) else 14),
+        use_imu_encoder=bool(in_imu in (23, 25)),
+        use_rel_tcn=has_rel_tcn,
+        rel_seq_ch=rel_seq_ch,
+        use_imu_rel_tcn=has_imu_tcn,
+        imu_rel_seq_ch=imu_seq_ch,
+    )
+    sel.load_state_dict(sd, strict=True)
     sel.eval()
 
     z = np.load(args.raw_trial_npz, allow_pickle=False)
