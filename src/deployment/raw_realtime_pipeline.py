@@ -136,6 +136,17 @@ class RawDynamicAADPipeline:
         self._aud_dsp_ms_accum = 0.0
         self._gaze_imu_dsp_ms_accum = 0.0
         self.runtime.start_session(session_id=session_id)
+        self.warmup()
+
+    def warmup(self) -> None:
+        """Warm up CUDA/cuDNN kernels once before real-time pacing begins."""
+        if self.device.type != "cuda":
+            return
+        with torch.no_grad():
+            e = torch.zeros((1, self.window_samples, 6), dtype=torch.float32, device=self.device)
+            a = [torch.zeros((1, self.window_samples, 8), dtype=torch.float32, device=self.device) for _ in range(4)]
+            _ = self.ref_model.forward_candidate_coupling(e, a)
+            torch.cuda.synchronize(self.device)
 
     def push_eeg_chunk(self, raw_eeg_500hz_tc: np.ndarray) -> float:
         t0 = time.perf_counter()

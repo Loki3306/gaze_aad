@@ -133,3 +133,18 @@ def test_real_cli_mode_with_nsegments5_h1b_ckpt_and_flacs(tmp_path: Path) -> Non
     assert summary["data_label"] == "REAL_RAW_MAESTRO_REPLAY"
     assert summary["n_active_hops"] >= 2
     assert summary["real_audio_metrics"] is not None
+
+
+def test_timing_json_alignment_anchors_eeg_gaze_imu() -> None:
+    s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
+    trial = s67._make_synthetic_raw_trial(duration_sec=10.0, target_idx=0, seed=3)
+    timing = {
+        "align": {"anchor_unix": 1005.0, "end_unix": 1015.0, "overlap_sec": 10.0},
+        "eeg": {"first_sample_unix": 1003.0, "t0_internal_sec": 0.0},
+        "audio": {"t0_unix": 1005.0, "devices": []},
+        "tobii": {"recording_start_unix": 1002.0, "gaze_t_first": 0.0, "imu_t_first": 0.0},
+    }
+    aligned = s67.align_raw_trial_with_timing_json(trial, timing, eeg_fs_hz=500.0)
+    assert len(aligned["eeg_500hz"]) == len(trial["eeg_500hz"]) - 1000  # 2.0s * 500 Hz trimmed
+    assert float(aligned["gaze_t"][0]) >= 0.0
+    assert float(aligned["imu_t"][0]) >= 0.0

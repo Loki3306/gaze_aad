@@ -38,6 +38,7 @@ from src.deployment.stage3_6_streaming_runtime import (
 from src.evaluation.melt_telemetry import MELTCollector
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.ref_c_aad import RefCAADModel
+from src.synchronization.timing_parser import parse_timing_json
 
 _MAESTRO_AZ_DEG = (-67.5, -22.5, 22.5, 67.5)
 
@@ -66,6 +67,40 @@ def _load_flac_4ch(flac_dir: Path, *, sample_rate_hz: int = 16000, duration_sec:
             wav = np.pad(wav, (0, n_target - len(wav)))
         tracks.append(wav[:n_target].astype(np.float64))
     return np.stack(tracks, axis=0)  # (4, N)
+
+
+def align_raw_trial_with_timing_json(
+    trial_data: dict[str, Any],
+    timing_dict: dict[str, Any],
+    *,
+    eeg_fs_hz: float = 500.0,
+) -> dict[str, Any]:
+    """Align raw EEG, Gaze, and IMU arrays to stimulus onset (`anchor_unix`) using `parse_timing_json`."""
+    tinfo = parse_timing_json(timing_dict)
+    out = dict(trial_data)
+
+    # 1. EEG: eeg_t_sec starts at `eeg_first_sample_unix`
+    eeg_offset_sec = float(tinfo.anchor_unix - tinfo.eeg_first_sample_unix)
+    if eeg_offset_sec > 0.0:
+        eeg_start_idx = max(0, int(round(eeg_offset_sec * float(eeg_fs_hz))))
+        out["eeg_500hz"] = np.asarray(trial_data["eeg_500hz"])[eeg_start_idx:]
+
+    # 2. Tobii Gaze & IMU: Tobii `t = 0` corresponds to `tobii_recording_start_unix`
+    if tinfo.tobii_recording_start_unix is not None:
+        tobii_offset_sec = float(tinfo.anchor_unix - tinfo.tobii_recording_start_unix)
+        g_t = np.asarray(trial_data["gaze_t"], dtype=np.float64) - tobii_offset_sec
+        g_keep = g_t >= 0.0
+        out["gaze_t"] = g_t[g_keep]
+        out["gaze_xyz"] = np.asarray(trial_data["gaze_xyz"])[g_keep]
+        out["gaze_valid"] = np.asarray(trial_data["gaze_valid"])[g_keep]
+
+        i_t = np.asarray(trial_data["imu_t"], dtype=np.float64) - tobii_offset_sec
+        i_keep = i_t >= 0.0
+        out["imu_t"] = i_t[i_keep]
+        out["imu_acc"] = np.asarray(trial_data["imu_acc"])[i_keep]
+        out["imu_gyro"] = np.asarray(trial_data["imu_gyro"])[i_keep]
+
+    return out
 
 
 def _make_synthetic_raw_trial(
@@ -304,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Step 1A-Full: Raw-to-Output 1.0x Real-Time E2E Pipeline.")
     p.add_argument("--synthetic-smoke", action="store_true")
     p.add_argument("--raw-trial-npz", type=Path, default=None)
+    p.add_argument("--timing-json", type=Path, default=None, help="MAESTRO media/timing/*.json to align raw EEG/Gaze/IMU to anchor_unix.")
     p.add_argument("--flac-dir", type=Path, default=None)
     p.add_argument("--h1b-ckpt", type=Path, default=None)
     p.add_argument("--selector-ckpt", type=Path, default=None)
@@ -393,6 +429,10 @@ def main(argv: list[str] | None = None) -> int:
         "imu_gyro": z["imu_gyro"],
         "target_idx": int(z["target_idx"]) if "target_idx" in z else 0,
     }
+    if args.timing_json is not None:
+        if not args.timing_json.exists():
+            raise FileNotFoundError(f"Missing timing JSON: {args.timing_json}")
+        trial = align_raw_trial_with_timing_json(trial, json.loads(args.timing_json.read_text(encoding="utf-8")))
     summary = run_raw_realtime_e2e(
         ref_model=ref,
         selector=sel,
