@@ -1,10 +1,21 @@
-"""Train & distill DynamicCandidateAADNet with EEG-Audio + Gaze + Dual-Path IMU.
+"""Train DynamicCandidateAADNet with pure EEG-Audio coupling + Gaze + Dual-Path IMU.
 
-Trains on the locked 52/12/16/20 split (+ optional 16-fold LOSO) with:
+Trains on the locked 52/12/16/20 split (inner_val selects checkpoints, `calibration_16`
+fits the temperature T, `outer_test_20` is evaluated once) with:
   - Random candidate stream permutation per batch
+  - Variable candidate count K_t in {2,3,4,5,6} via `cand_mask` (padded to K_max = 6;
+    K_t > 4 uses SYNTHETIC distractor slots cloned from real non-target slots, because
+    MAESTRO only has 4 real loudspeakers)
   - Modality dropout (no_gaze, no_doa, no_imu) so every fallback path is calibrated
-  - Optional KL distillation from Stage 3.6 teacher logits
-  - VRAM-resident batching, FP16 autocast, and multi-GPU fold parallelism
+  - Pure `couple_logits` ONLY (`include_spatial_head=False`, extracted by Stage 1 /
+    scripts/64). NO distillation teacher: `probs_stage3_6_full` is spatial-head
+    contaminated (fixed-layout logits) and is intentionally not read here.
+  - Temperature T > 0 fit strictly on `calibration_gidx` (never on test/val/train)
+  - Content- AND subject-clustered bootstrap 95% CIs + has_gaze/has_imu missingness audit
+
+DOA caveat: `MAESTRO_SPEAKER_AZIMUTH_DEG` supplies candidate directions from the known
+loudspeaker layout. This is an ORACLE-DOA PROXY (perfect, fixed-room DOA), not an
+estimated DOA; reported numbers must be labelled accordingly.
 """
 
 from __future__ import annotations
@@ -46,21 +57,83 @@ logger = logging.getLogger("dynamic_candidate_train")
 _F_IDX = {name: i for i, name in enumerate(FAST_CHANNELS)}
 _S_IDX = {name: i for i, name in enumerate(SLOW_CHANNELS)}
 
+K_T_CHOICES: tuple[int, ...] = (2, 3, 4, 5, 6)
+K_MAX_TRAIN: int = 6
+DOA_SOURCE_LABEL = "ORACLE_DOA_PROXY: MAESTRO_SPEAKER_AZIMUTH_DEG (known loudspeaker layout, not estimated DOA)"
+TEACHER_POLICY = "none: probs_stage3_6_full KL teacher dropped (spatial-head contaminated); pure couple_logits only"
+
+
+def _variable_k_mask_and_pad(
+    ea_lg: torch.Tensor,
+    rel_feats: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    k_max: int = K_MAX_TRAIN,
+    k_choices: tuple[int, ...] = K_T_CHOICES,
+    full_k_prob: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pad K real slots to `k_max` and activate a random K_t per window (target always active).
+
+    Slots beyond the real K are SYNTHETIC distractors cloned (EA logit + features) from a
+    random real non-target slot. They are only activated when K_t exceeds K.
+    Returns `(ea, rel, y, cand_mask)` with shapes `(B, k_max)`, `(B, k_max, D)`, `(B,)`, `(B, k_max)`.
+    """
+    bsz, n_real, d = rel_feats.shape
+    device = rel_feats.device
+    k_max = max(int(k_max), n_real)
+    ar = torch.arange(bsz, device=device)
+
+    ea_p = torch.zeros(bsz, k_max, device=device, dtype=ea_lg.dtype)
+    rel_p = torch.zeros(bsz, k_max, d, device=device, dtype=rel_feats.dtype)
+    ea_p[:, :n_real] = ea_lg
+    rel_p[:, :n_real] = rel_feats
+
+    # Synthetic distractors cloned from random non-target real slots.
+    if k_max > n_real:
+        pick = torch.randint(0, max(n_real - 1, 1), (bsz, k_max - n_real), device=device)
+        pick = pick + (pick >= y.unsqueeze(1)).long()  # skip the target slot
+        pick = pick.clamp(max=n_real - 1)
+        ea_p[:, n_real:] = torch.gather(ea_lg, 1, pick) + 0.1 * torch.randn_like(pick, dtype=ea_lg.dtype)
+        rel_p[:, n_real:] = torch.gather(rel_feats, 1, pick.unsqueeze(-1).expand(bsz, k_max - n_real, d))
+
+    # Rank slots: target first, then real non-targets, then synthetic distractors.
+    prio = torch.rand(bsz, k_max, device=device)
+    prio[:, n_real:] += 1.0
+    prio[ar, y] = -1.0
+    rank = torch.argsort(torch.argsort(prio, dim=1), dim=1)
+    choices = torch.tensor(k_choices, device=device)
+    k_t = choices[torch.randint(0, len(k_choices), (bsz,), device=device)]
+    full = torch.rand(bsz, device=device) < float(full_k_prob)
+    k_t = torch.where(full, torch.full_like(k_t, n_real), k_t)
+    mask = rank < k_t.unsqueeze(1)
+    rel_p = rel_p * mask.unsqueeze(-1).to(rel_p.dtype)
+    ea_p = ea_p * mask.to(ea_p.dtype)
+    return ea_p, rel_p, y, mask
+
 
 def _permute_and_augment_batch(
     ea_lg: torch.Tensor,
     rel_feats: torch.Tensor,
     y: torch.Tensor,
-    teacher_lg: torch.Tensor | None,
     *,
     imu_slow: torch.Tensor | None = None,
     imu_fast: torch.Tensor | None = None,
     has_imu: torch.Tensor | None = None,
     dropout_prob: float = 0.25,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Randomly permute K candidate slots and apply independent modality dropout."""
+    variable_k: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Variable-K_t masking, random slot permutation and independent modality dropout.
+
+    Returns `(ea, rel, y, cand_mask, imu_slow, imu_fast, has_imu)`.
+    """
     bsz, n_cand, _ = rel_feats.shape
     device = rel_feats.device
+
+    if variable_k:
+        ea_lg, rel_feats, y, mask = _variable_k_mask_and_pad(ea_lg, rel_feats, y)
+        n_cand = rel_feats.shape[1]
+    else:
+        mask = torch.ones(bsz, n_cand, dtype=torch.bool, device=device)
 
     noise = torch.rand(bsz, n_cand, device=device)
     perm = torch.argsort(noise, dim=1)
@@ -68,8 +141,8 @@ def _permute_and_augment_batch(
 
     ea_p = torch.gather(ea_lg, 1, perm)
     rel_p = torch.gather(rel_feats, 1, perm.unsqueeze(-1).expand(bsz, n_cand, rel_feats.shape[-1])).clone()
+    m_p = torch.gather(mask, 1, perm)
     y_p = inv_perm[torch.arange(bsz, device=device), y]
-    t_p = torch.gather(teacher_lg, 1, perm) if teacher_lg is not None else None
 
     s_p = imu_slow.clone() if imu_slow is not None else None
     f_p = imu_fast.clone() if imu_fast is not None else None
@@ -98,7 +171,7 @@ def _permute_and_augment_batch(
             f_p *= keep_imu_b
             hi_p = hi_p & (drop_imu.view(bsz) < 0.5)
 
-    return ea_p, rel_p, y_p, t_p, s_p, f_p, hi_p
+    return ea_p, rel_p, y_p, m_p, s_p, f_p, hi_p
 
 
 def _mask_rel_modality(rel: torch.Tensor, *, keep_gaze: bool, keep_imu: bool, keep_doa: bool) -> torch.Tensor:
@@ -119,7 +192,6 @@ def _train_single_fold(
     ea_all: np.ndarray,
     rel_all: np.ndarray,
     y_all: np.ndarray,
-    teacher_all: np.ndarray | None,
     imu_slow_all: np.ndarray | None,
     imu_fast_all: np.ndarray | None,
     has_imu_all: np.ndarray | None,
@@ -129,8 +201,7 @@ def _train_single_fold(
     seed: int,
     device: torch.device,
     batch_size: int = 512,
-    distill_alpha: float = 0.3,
-    distill_temp: float = 2.0,
+    variable_k: bool = True,
 ) -> dict[str, Any]:
     torch.manual_seed(int(seed))
     use_cuda = device.type == "cuda"
@@ -141,6 +212,9 @@ def _train_single_fold(
     tr = np.asarray(f["train_gidx"], dtype=np.int64)
     va = np.asarray(f["inner_val_gidx"], dtype=np.int64)
     te = np.asarray(f["outer_test_gidx"], dtype=np.int64)
+    cal = np.asarray(f.get("calibration_gidx", []), dtype=np.int64)
+    if cal.size and (set(cal.tolist()) & (set(tr.tolist()) | set(va.tolist()) | set(te.tolist()))):
+        raise ValueError("calibration_gidx must be disjoint from train / inner_val / outer_test")
 
     use_imu = imu_slow_all is not None and imu_fast_all is not None and has_imu_all is not None
     model = DynamicCandidateAADNet(
@@ -155,31 +229,20 @@ def _train_single_fold(
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-3)
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
 
-    ea_tr = torch.from_numpy(ea_all[tr]).to(device, non_blocking=use_cuda)
-    rel_tr = torch.from_numpy(rel_all[tr]).to(device, non_blocking=use_cuda)
-    y_tr = torch.from_numpy(y_all[tr]).to(device, non_blocking=use_cuda)
-    t_tr = torch.from_numpy(teacher_all[tr]).to(device, non_blocking=use_cuda) if teacher_all is not None else None
+    def _to(a: np.ndarray | None, idx: np.ndarray) -> torch.Tensor | None:
+        return torch.from_numpy(a[idx]).to(device, non_blocking=use_cuda) if a is not None else None
 
-    ea_va = torch.from_numpy(ea_all[va]).to(device, non_blocking=use_cuda)
-    rel_va = torch.from_numpy(rel_all[va]).to(device, non_blocking=use_cuda)
-    y_va = torch.from_numpy(y_all[va]).to(device, non_blocking=use_cuda)
-
-    ea_te = torch.from_numpy(ea_all[te]).to(device, non_blocking=use_cuda)
-    rel_te = torch.from_numpy(rel_all[te]).to(device, non_blocking=use_cuda)
-
+    ea_tr, rel_tr, y_tr = _to(ea_all, tr), _to(rel_all, tr), _to(y_all, tr)
+    ea_va, rel_va, y_va = _to(ea_all, va), _to(rel_all, va), _to(y_all, va)
+    ea_te, rel_te = _to(ea_all, te), _to(rel_all, te)
+    ea_ca, rel_ca, y_ca = (_to(ea_all, cal), _to(rel_all, cal), _to(y_all, cal)) if cal.size else (None, None, None)
     if use_imu:
-        assert imu_slow_all is not None and imu_fast_all is not None and has_imu_all is not None
-        s_tr = torch.from_numpy(imu_slow_all[tr]).to(device, non_blocking=use_cuda)
-        f_tr = torch.from_numpy(imu_fast_all[tr]).to(device, non_blocking=use_cuda)
-        hi_tr = torch.from_numpy(has_imu_all[tr]).to(device, non_blocking=use_cuda)
-        s_va = torch.from_numpy(imu_slow_all[va]).to(device, non_blocking=use_cuda)
-        f_va = torch.from_numpy(imu_fast_all[va]).to(device, non_blocking=use_cuda)
-        hi_va = torch.from_numpy(has_imu_all[va]).to(device, non_blocking=use_cuda)
-        s_te = torch.from_numpy(imu_slow_all[te]).to(device, non_blocking=use_cuda)
-        f_te = torch.from_numpy(imu_fast_all[te]).to(device, non_blocking=use_cuda)
-        hi_te = torch.from_numpy(has_imu_all[te]).to(device, non_blocking=use_cuda)
+        s_tr, f_tr, hi_tr = _to(imu_slow_all, tr), _to(imu_fast_all, tr), _to(has_imu_all, tr)
+        s_va, f_va, hi_va = _to(imu_slow_all, va), _to(imu_fast_all, va), _to(has_imu_all, va)
+        s_te, f_te, hi_te = _to(imu_slow_all, te), _to(imu_fast_all, te), _to(has_imu_all, te)
+        s_ca, f_ca, hi_ca = (_to(imu_slow_all, cal), _to(imu_fast_all, cal), _to(has_imu_all, cal)) if cal.size else (None, None, None)
     else:
-        s_tr = f_tr = hi_tr = s_va = f_va = hi_va = s_te = f_te = hi_te = None
+        s_tr = f_tr = hi_tr = s_va = f_va = hi_va = s_te = f_te = hi_te = s_ca = f_ca = hi_ca = None
 
     n_tr = len(ea_tr)
     bs = min(int(batch_size), max(n_tr, 1))
@@ -191,28 +254,19 @@ def _train_single_fold(
         perm = torch.randperm(n_tr, device=device)
         for s in range(0, n_tr, bs):
             idx = perm[s:s + bs]
-            eb, rb, yb, tb, sb, fb, hib = _permute_and_augment_batch(
+            eb, rb, yb, mb, sb, fb, hib = _permute_and_augment_batch(
                 ea_tr[idx],
                 rel_tr[idx],
                 y_tr[idx],
-                t_tr[idx] if t_tr is not None else None,
                 imu_slow=s_tr[idx] if s_tr is not None else None,
                 imu_fast=f_tr[idx] if f_tr is not None else None,
                 has_imu=hi_tr[idx] if hi_tr is not None else None,
+                variable_k=variable_k,
             )
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                out = model(rel_feats=rb, ea_logits=eb, imu_slow=sb, imu_fast=fb, has_imu=hib)
-                ce = F.cross_entropy(out["logits"], yb)
-                if tb is not None:
-                    kl = F.kl_div(
-                        F.log_softmax(out["logits"] / distill_temp, dim=-1),
-                        F.softmax(tb / distill_temp, dim=-1),
-                        reduction="batchmean",
-                    ) * (distill_temp ** 2)
-                    loss = (1.0 - distill_alpha) * ce + distill_alpha * kl
-                else:
-                    loss = ce
+                out = model(rel_feats=rb, ea_logits=eb, imu_slow=sb, imu_fast=fb, has_imu=hib, cand_mask=mb)
+                loss = F.cross_entropy(out["logits"].float(), yb)  # pure CE on couple_logits path; no KL teacher
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
@@ -230,6 +284,16 @@ def _train_single_fold(
 
     model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
     model.eval()
+
+    # Temperature T fit STRICTLY on calibration_16 (never on train / inner_val / outer_test).
+    t_fit, t_split = 1.0, "none (no calibration_gidx supplied; T=1)"
+    if ea_ca is not None:
+        with torch.no_grad():
+            c_out = model(rel_feats=rel_ca, ea_logits=ea_ca, imu_slow=s_ca, imu_fast=f_ca, has_imu=hi_ca)
+        t_fit = model.fit_temperature(c_out["logits"], y_ca)
+        t_split = "calibration_gidx"
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
     with torch.no_grad():
         te_full = model(rel_feats=rel_te, ea_logits=ea_te, imu_slow=s_te, imu_fast=f_te, has_imu=hi_te)
         te_ea_gaze = model(
@@ -254,6 +318,8 @@ def _train_single_fold(
     return {
         "fold": int(f.get("fold", 0)),
         "te_idx": te,
+        "temperature": float(t_fit),
+        "temperature_fit_split": t_split,
         "probs_full": te_full["probs"].cpu().numpy(),
         "logits_full": te_full["logits"].cpu().numpy(),
         "alpha_full": te_full["alpha"].cpu().numpy(),
@@ -266,6 +332,79 @@ def _train_single_fold(
     }
 
 
+# ----------------------------------------------------------------------------------------
+# Statistics: content- AND subject-clustered bootstrap + missingness audit (GEMINI.md §3)
+# ----------------------------------------------------------------------------------------
+def clustered_bootstrap_ci(
+    values: np.ndarray,
+    groups: np.ndarray,
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, float | int]:
+    """Percentile 95% CI of the mean, resampling whole clusters (`groups`) with replacement."""
+    v = np.asarray(values, dtype=np.float64)
+    g = np.asarray(groups)
+    uniq, inv = np.unique(g, return_inverse=True)
+    n_g = len(uniq)
+    sums = np.bincount(inv, weights=v, minlength=n_g)
+    cnts = np.bincount(inv, minlength=n_g).astype(np.float64)
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, n_g, size=(int(n_boot), n_g))
+    means = sums[draws].sum(axis=1) / np.maximum(cnts[draws].sum(axis=1), 1.0)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return {"mean": float(v.mean()), "ci95_lo": float(lo), "ci95_hi": float(hi), "n_clusters": int(n_g), "n_windows": int(len(v))}
+
+
+def bootstrap_report(
+    correct: np.ndarray,
+    *,
+    content_ids: np.ndarray | None,
+    subject_ids: np.ndarray | None,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Content-clustered AND subject-clustered CIs (window-level p-values are nominal only)."""
+    rep: dict[str, Any] = {"note": "overlapping windows share content/subjects: window-level CIs/p-values are nominal only"}
+    for name, ids in (("content_clustered", content_ids), ("subject_clustered", subject_ids)):
+        rep[name] = (
+            clustered_bootstrap_ci(correct, ids, n_boot=n_boot, seed=seed) if ids is not None else "unavailable: cluster ids not provided"
+        )
+    return rep
+
+
+def missingness_audit(
+    has_gaze_w: np.ndarray,
+    has_imu: np.ndarray,
+    *,
+    subject_ids: np.ndarray | None = None,
+    trial_ids: np.ndarray | None = None,
+    window_idx: np.ndarray | None = None,
+    attended: np.ndarray | None = None,
+    split: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Window-validity (not file-presence) coverage stratified by subject/trial/window/speaker/split."""
+    gz = np.asarray(has_gaze_w, dtype=bool)
+    im = np.asarray(has_imu, dtype=bool)
+    out: dict[str, Any] = {
+        "n_windows": int(len(gz)),
+        "has_gaze_w_frac": float(gz.mean()),
+        "has_imu_frac": float(im.mean()),
+        "has_both_frac": float((gz & im).mean()),
+    }
+    strata = {"subject": subject_ids, "trial": trial_ids, "window_idx": window_idx, "attended_speaker": attended, "split": split}
+    for name, ids in strata.items():
+        if ids is None:
+            out[f"by_{name}"] = "unavailable: ids not provided"
+            continue
+        ids = np.asarray(ids)
+        out[f"by_{name}"] = {
+            str(u): {"n": int((ids == u).sum()), "has_gaze_w": float(gz[ids == u].mean()), "has_imu": float(im[ids == u].mean())}
+            for u in np.unique(ids)
+        }
+    return out
+
+
 def run_dynamic_candidate_training(
     *,
     ea_logits: np.ndarray,
@@ -273,13 +412,19 @@ def run_dynamic_candidate_training(
     y_all: np.ndarray,
     folds: list[dict[str, Any]],
     out_dir: Path,
-    teacher_logits: np.ndarray | None = None,
     imu_slow: np.ndarray | None = None,
     imu_fast: np.ndarray | None = None,
     has_imu: np.ndarray | None = None,
     epochs: int = 25,
     seed: int = 42,
+    content_ids: np.ndarray | None = None,
+    subject_ids: np.ndarray | None = None,
+    audit_meta: dict[str, np.ndarray] | None = None,
+    has_gaze_w: np.ndarray | None = None,
+    n_boot: int = 2000,
+    doa_source_label: str = DOA_SOURCE_LABEL,
 ) -> dict[str, Any]:
+    """Train per-fold models on pure `couple_logits` (ea_logits) with no KL teacher."""
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(max(1, os.cpu_count() or 4))
     use_cuda = torch.cuda.is_available()
@@ -291,17 +436,8 @@ def run_dynamic_candidate_training(
         fi, f = fi_f
         dev = torch.device(f"cuda:{fi % n_gpus}") if n_gpus > 1 else torch.device("cuda:0" if use_cuda else "cpu")
         return _train_single_fold(
-            ea_logits,
-            rel_feats,
-            y_all,
-            teacher_logits,
-            imu_slow,
-            imu_fast,
-            has_imu,
-            f,
-            epochs=epochs,
-            seed=seed + fi * 17,
-            device=dev,
+            ea_logits, rel_feats, y_all, imu_slow, imu_fast, has_imu, f,
+            epochs=epochs, seed=seed + fi * 17, device=dev,
         )
 
     if n_gpus > 1 and len(folds) > 1:
@@ -319,9 +455,11 @@ def run_dynamic_candidate_training(
     oof_probs_ea_gaze = np.full((n_total, n_cand), 1.0 / n_cand, dtype=np.float64)
     oof_probs_ea_imu = np.full((n_total, n_cand), 1.0 / n_cand, dtype=np.float64)
     oof_probs_fallback = np.full((n_total, n_cand), 1.0 / n_cand, dtype=np.float64)
+    covered = np.zeros(n_total, dtype=bool)
 
     for fo in fold_outs:
         te = fo["te_idx"]
+        covered[te] = True
         oof_probs_full[te] = fo["probs_full"]
         oof_logits_full[te] = fo["logits_full"]
         oof_alpha[te] = fo["alpha_full"]
@@ -336,7 +474,8 @@ def run_dynamic_candidate_training(
     acc_fallback = float(np.mean(np.argmax(oof_probs_fallback, axis=-1) == y_all))
     acc_ea_gaze = float(np.mean(np.argmax(oof_probs_ea_gaze, axis=-1) == y_all))
     acc_ea_imu = float(np.mean(np.argmax(oof_probs_ea_imu, axis=-1) == y_all))
-    acc_full = float(np.mean(np.argmax(oof_probs_full, axis=-1) == y_all))
+    correct_full = (np.argmax(oof_probs_full, axis=-1) == y_all)
+    acc_full = float(correct_full.mean())
 
     np.savez_compressed(
         out_dir / "dynamic_candidate_oof.npz",
@@ -350,9 +489,26 @@ def run_dynamic_candidate_training(
         probs_ea_imu=oof_probs_ea_imu,
         probs_ea_fallback=oof_probs_fallback,
         ea_logits_raw=ea_logits,
+        covered=covered,
     )
+
+    cov = covered if covered.any() else np.ones(n_total, dtype=bool)
+    boot = bootstrap_report(
+        correct_full[cov],
+        content_ids=None if content_ids is None else np.asarray(content_ids)[cov],
+        subject_ids=None if subject_ids is None else np.asarray(subject_ids)[cov],
+        n_boot=n_boot,
+        seed=seed,
+    )
+    miss = None
+    if has_gaze_w is not None or has_imu is not None:
+        gz = np.ones(n_total, dtype=bool) if has_gaze_w is None else np.asarray(has_gaze_w, dtype=bool)
+        im = np.ones(n_total, dtype=bool) if has_imu is None else np.asarray(has_imu, dtype=bool)
+        miss = missingness_audit(gz, im, **(audit_meta or {}))
+
     summary = {
         "n_windows": int(n_total),
+        "n_windows_evaluated_outer_test": int(cov.sum()),
         "n_candidates": int(n_cand),
         "imu_integrated": bool(imu_slow is not None),
         "acc_ea_raw": acc_ea_raw,
@@ -364,14 +520,19 @@ def run_dynamic_candidate_training(
         "mean_gate_alpha_imu": float(np.mean(oof_alpha_imu)),
         "epochs": int(epochs),
         "n_gpus_used": int(n_gpus),
+        "doa_source": doa_source_label,
+        "teacher_policy": TEACHER_POLICY,
+        "training_k_t_choices": list(K_T_CHOICES),
+        "training_k_max": K_MAX_TRAIN,
+        "temperature_per_fold": {int(fo["fold"]): fo["temperature"] for fo in fold_outs},
+        "temperature_fit_split": sorted({fo["temperature_fit_split"] for fo in fold_outs}),
+        "bootstrap_acc_ea_plus_gaze_plus_imu": boot,
+        "missingness_audit": miss,
     }
     (out_dir / "dynamic_candidate_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     logger.info(
-        "DynamicCandidateAAD complete: ea=%.4f | ea+gaze=%.4f | ea+imu=%.4f | ea+gaze+imu=%.4f",
-        acc_fallback,
-        acc_ea_gaze,
-        acc_ea_imu,
-        acc_full,
+        "DynamicCandidateAAD complete [%s]: ea=%.4f | ea+gaze=%.4f | ea+imu=%.4f | ea+gaze+imu=%.4f",
+        "oracle-DOA proxy", acc_fallback, acc_ea_gaze, acc_ea_imu, acc_full,
     )
     return summary
 
@@ -420,19 +581,41 @@ def _build_synthetic_inputs(
         te = np.arange(k * fsz, (k + 1) * fsz)
         rem = np.setdiff1d(np.arange(n_win), te)
         va = rem[:fsz]
-        tr = rem[fsz:]
-        folds.append({"fold": k, "train_gidx": tr.tolist(), "inner_val_gidx": va.tolist(), "outer_test_gidx": te.tolist()})
+        cal = rem[fsz:2 * fsz]
+        tr = rem[2 * fsz:]
+        folds.append({
+            "fold": k, "train_gidx": tr.tolist(), "inner_val_gidx": va.tolist(),
+            "calibration_gidx": cal.tolist(), "outer_test_gidx": te.tolist(),
+        })
     return ea, rel, y, imu_slow, imu_fast, has_imu, folds
 
 
+def _load_cluster_meta(path: Path | None, n_win: int) -> dict[str, np.ndarray]:
+    """Optional per-window ids: subject_id, content_id, trial_id, window_idx, (has_gaze_w)."""
+    if path is None:
+        return {}
+    with np.load(path, allow_pickle=False) as z:
+        meta = {k: np.asarray(z[k]) for k in z.files}
+    for k, v in meta.items():
+        if len(v) != n_win:
+            raise ValueError(f"meta array {k!r} has length {len(v)} != n_windows {n_win}")
+    return meta
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train DynamicCandidateAADNet with Gaze + IMU")
+    parser = argparse.ArgumentParser(description="Train DynamicCandidateAADNet with Gaze + IMU (pure couple_logits, no KL teacher)")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "dynamic_candidate_aad")
     parser.add_argument("--gaze-cache-npz", type=Path, default=None)
     parser.add_argument("--imu-seq-npz", type=Path, default=None)
-    parser.add_argument("--stage3-6-oof", type=Path, default=None)
+    parser.add_argument(
+        "--pure-couple-logits-npz", type=Path, default=None,
+        help="Stage-1 output (scripts/64): keys `couple_logits` (N,4) from include_spatial_head=False and `y_all`.",
+    )
+    parser.add_argument("--meta-npz", type=Path, default=None,
+                        help="per-window ids: subject_id, content_id (required for clustered CIs), trial_id, window_idx, attended")
     parser.add_argument("--split-manifest", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--n-boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--synthetic-smoke", action="store_true")
     args = parser.parse_args()
@@ -442,19 +625,29 @@ def main() -> None:
         run_dynamic_candidate_training(
             ea_logits=ea, rel_feats=rel, y_all=y, folds=folds, out_dir=args.out_dir,
             imu_slow=s_w, imu_fast=f_w, has_imu=hi, epochs=5, seed=args.seed,
+            doa_source_label="SYNTHETIC_SMOKE (not MAESTRO; CI plumbing only)",
         )
         return
 
-    if args.gaze_cache_npz is None or args.stage3_6_oof is None or args.split_manifest is None:
-        raise ValueError("--gaze-cache-npz, --stage3-6-oof, and --split-manifest are required")
+    if args.gaze_cache_npz is None or args.pure_couple_logits_npz is None or args.split_manifest is None:
+        raise ValueError("--gaze-cache-npz, --pure-couple-logits-npz, and --split-manifest are required")
 
     manifest = json.loads(args.split_manifest.read_text(encoding="utf-8"))
+    for fo in manifest["folds"]:
+        if "calibration_gidx" not in fo:
+            raise ValueError("split manifest folds must contain `calibration_gidx` (calibration_16) for temperature fitting")
     with np.load(args.gaze_cache_npz, allow_pickle=False) as zg:
         seq_causal = zg["seq_causal"].astype(np.float32)
-    with np.load(args.stage3_6_oof, allow_pickle=False) as z36:
-        y_all = z36["y_all"].astype(np.int64)
-        ea_logits = z36["h1b_3seed_logits"].astype(np.float32)
-        teacher_lg = np.log(np.clip(z36["probs_stage3_6_full"].astype(np.float32), 1e-7, 1.0)).astype(np.float32)
+    with np.load(args.pure_couple_logits_npz, allow_pickle=False) as zp:
+        key = "couple_logits" if "couple_logits" in zp.files else "pure_couple_logits"
+        if key not in zp.files:
+            raise ValueError("pure-couple-logits npz must contain `couple_logits` (include_spatial_head=False)")
+        ea_logits = zp[key].astype(np.float32)
+        y_all = zp["y_all"].astype(np.int64)
+
+    meta = _load_cluster_meta(args.meta_npz, len(y_all))
+    if "subject_id" not in meta or "content_id" not in meta:
+        raise ValueError("--meta-npz with `subject_id` and `content_id` is required for clustered bootstrap CIs")
 
     imu_slow = imu_fast = has_imu = imu_gyro_rad = imu_acc_mps2 = imu_valid = None
     if args.imu_seq_npz is not None and args.imu_seq_npz.exists():
@@ -465,6 +658,7 @@ def main() -> None:
         imu_gyro_rad = np.deg2rad(
             imu_fast[:, :, [_F_IDX["gx_corr_s"], _F_IDX["gy_corr_s"], _F_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
         ).astype(np.float32)
+        # acc_dyn_* = gravity-removed linear acceleration (validated by compute_candidate_relative_features)
         imu_acc_mps2 = (
             imu_fast[:, :, [_F_IDX["acc_dyn_x_s"], _F_IDX["acc_dyn_y_s"], _F_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)
         ).astype(np.float32)
@@ -472,6 +666,7 @@ def main() -> None:
         imu_valid[~has_imu] = 0.0
 
     g_unit, g_val = extract_headset_gaze_unit_vectors(seq_causal)
+    # ORACLE-DOA PROXY: perfect known loudspeaker azimuths, not an estimated DOA.
     cand_dirs = azimuth_deg_to_head_unit_vec(np.array(MAESTRO_SPEAKER_AZIMUTH_DEG, dtype=np.float32))
     n_win = len(y_all)
     c_dirs_b = np.broadcast_to(cand_dirs[None, :, :], (n_win, 4, 3)).copy()
@@ -488,19 +683,36 @@ def main() -> None:
         fs=TARGET_FS,
     ).numpy()
 
+    split = np.full(n_win, "unassigned", dtype=object)
+    f0 = manifest["folds"][0]
+    for name, key in (("train_52", "train_gidx"), ("inner_val_12", "inner_val_gidx"),
+                      ("calibration_16", "calibration_gidx"), ("outer_test_20", "outer_test_gidx")):
+        split[np.asarray(f0[key], dtype=np.int64)] = name  # fold-0 labels (contents are partitioned per fold)
+
     run_dynamic_candidate_training(
         ea_logits=ea_logits,
         rel_feats=rel_feats,
         y_all=y_all,
         folds=manifest["folds"],
         out_dir=args.out_dir,
-        teacher_logits=teacher_lg,
         imu_slow=imu_slow,
         imu_fast=imu_fast,
         has_imu=has_imu,
         epochs=args.epochs,
         seed=args.seed,
+        content_ids=meta["content_id"],
+        subject_ids=meta["subject_id"],
+        has_gaze_w=(g_val.any(axis=1)),
+        audit_meta={
+            "subject_ids": meta.get("subject_id"),
+            "trial_ids": meta.get("trial_id"),
+            "window_idx": meta.get("window_idx"),
+            "attended": y_all,
+            "split": split.astype(str),
+        },
+        n_boot=args.n_boot,
     )
+    # has_imu is passed to the audit through run_dynamic_candidate_training(has_imu=...)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Stateful, strictly causal incremental Tobii IMU streaming preprocessor for Stage 3.6.
+﻿"""Stateful, strictly causal incremental Tobii IMU streaming preprocessor for Stage 3.6.
 
 Ingests raw recorded IMU packets (`['t', 'ax', 'ay', 'az', 'gx', 'gy', 'gz']` at ~120.6 Hz)
 chronologically and produces trial-continuous 64 Hz causal slow orientation (`9` channels:
@@ -49,6 +49,214 @@ FAST_V2_CHANNELS: tuple[str, ...] = (*FAST_CHANNELS, "omega_up_s", "cum_abs_yaw_
 NOMINAL_TOBII_IMU_FS_HZ = 120.612
 
 
+# Sensor -> VQF body frame. Assumption (documented, configurable): the Tobii IMU "up" axis is sensor +y
+# (yaw is integrated about gyro y above) and the accelerometer reads +up at rest. Cyclic permutation
+# (x_b, y_b, z_b) = (z, x, y) is right-handed (det = +1) and maps sensor +y to body +z (up).
+TOBII_SENSOR_TO_BODY = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+GRAVITY_MPS2_VQF = 9.80665
+
+
+def _qmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return np.array(
+        [
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ]
+    )
+
+
+def _rotvec_to_q(v: np.ndarray) -> np.ndarray:
+    ang = float(np.linalg.norm(v))
+    if ang < 1e-12:
+        return np.array([1.0, 0.5 * v[0], 0.5 * v[1], 0.5 * v[2]]) / np.sqrt(1.0 + 0.25 * ang * ang)
+    ax = v / ang
+    return np.concatenate(([np.cos(0.5 * ang)], np.sin(0.5 * ang) * ax))
+
+
+def _q_to_R(q: np.ndarray) -> np.ndarray:
+    w, x, y, z = q
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def _q_between(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Minimal rotation quaternion taking unit vector a onto unit vector b."""
+    c = np.cross(a, b)
+    d = float(np.dot(a, b))
+    if d < -1.0 + 1e-9:
+        perp = np.cross(a, [1.0, 0.0, 0.0])
+        if np.linalg.norm(perp) < 1e-6:
+            perp = np.cross(a, [0.0, 1.0, 0.0])
+        perp /= np.linalg.norm(perp)
+        return np.concatenate(([0.0], perp))
+    q = np.concatenate(([1.0 + d], c))
+    return q / np.linalg.norm(q)
+
+
+class CausalVQF6D:
+    """Strictly causal 6D (gyro + accelerometer) orientation filter, VQF-style.
+
+    * Strapdown quaternion integration of bias-corrected gyro (body -> world, world z = up).
+    * Accelerometer inclination correction: the specific force is rotated into the world frame,
+      low-passed there (`tau_acc_sec`), and the residual tilt is removed by a rotation about a
+      *horizontal* world axis only, so yaw is never altered by the accelerometer.
+      Motion gate: the LP is frozen whenever ``| |a| - g | > acc_norm_gate_mps2``.
+    * Online gyro bias: updated only during detected rest (low gyro scatter, |a| ~ g, small
+      acceleration change) with a clip on |bias| change (`bias_clip_dps`).
+    * Relative yaw: heading increments (world-vertical component of angular velocity) are
+      accumulated; `relative_yaw_rad(horizon_sec<=10)` returns the heading change over the last
+      <= 10 s.
+
+    NO MAGNETOMETER: absolute/world heading is unobservable. Yaw is only a *short-horizon relative*
+    quantity (gyro-integrated, drifts with residual bias); it must never be used as compass heading.
+    """
+
+    MAX_YAW_HORIZON_SEC = 10.0
+
+    def __init__(
+        self,
+        *,
+        tau_acc_sec: float = 1.5,
+        acc_norm_gate_mps2: float = 1.0,
+        rest_gyro_dev_dps: float = 1.0,
+        rest_acc_dev_mps2: float = 0.5,
+        rest_min_sec: float = 1.0,
+        bias_tau_sec: float = 5.0,
+        bias_clip_dps: float = 4.0,
+        sensor_to_body: np.ndarray = TOBII_SENSOR_TO_BODY,
+        max_dt_sec: float = 0.1,
+        bias_motion_tau_sec: float = 6.0,
+    ) -> None:
+        self.tau_acc = float(tau_acc_sec)
+        self.bias_motion_tau = float(bias_motion_tau_sec)
+        self.acc_gate = float(acc_norm_gate_mps2)
+        self.rest_gyro_dev = float(rest_gyro_dev_dps)
+        self.rest_acc_dev = float(rest_acc_dev_mps2)
+        self.rest_min = float(rest_min_sec)
+        self.bias_tau = float(bias_tau_sec)
+        self.bias_clip = float(bias_clip_dps)
+        self.S = np.asarray(sensor_to_body, dtype=np.float64)
+        self.max_dt = float(max_dt_sec)
+        self.reset()
+
+    def reset(self) -> None:
+        self.q = np.array([1.0, 0.0, 0.0, 0.0])
+        self.bias_dps = np.zeros(3)  # body frame
+        self._t_prev: float | None = None
+        self._acc_lp_w = np.array([0.0, 0.0, GRAVITY_MPS2_VQF])
+        self._gyro_lp = np.zeros(3)
+        self._acc_lp_fast = np.zeros(3)
+        self._rest_time = 0.0
+        self._yaw_cum = 0.0
+        self._yaw_hist: list[tuple[float, float]] = []
+        self.n_updates = 0
+        self.n_acc_gated = 0
+
+    def update(self, t: float, acc_sensor: np.ndarray, gyro_dps_sensor: np.ndarray) -> None:
+        a = self.S @ np.asarray(acc_sensor, dtype=np.float64)
+        g = self.S @ np.asarray(gyro_dps_sensor, dtype=np.float64)
+        anorm = float(np.linalg.norm(a))
+        if self._t_prev is None:
+            if anorm > 1e-6:
+                self.q = _q_between(a / anorm, np.array([0.0, 0.0, 1.0]))  # tilt only, yaw := 0
+                self._acc_lp_w = _q_to_R(self.q) @ a
+            self._gyro_lp = g.copy()
+            self._acc_lp_fast = a.copy()
+            self._t_prev = float(t)
+            self._yaw_hist.append((float(t), 0.0))
+            self.n_updates += 1
+            return
+        dt = float(np.clip(t - self._t_prev, 0.0, self.max_dt))
+        self._t_prev = float(t)
+        if dt <= 0.0:
+            return
+
+        # ---- rest detection & bias (uses only current/past samples) ----
+        k_fast = dt / (0.5 + dt)
+        self._gyro_lp += k_fast * (g - self._gyro_lp)
+        self._acc_lp_fast += k_fast * (a - self._acc_lp_fast)
+        at_rest = (
+            float(np.linalg.norm(g - self._gyro_lp)) < self.rest_gyro_dev
+            and float(np.linalg.norm(a - self._acc_lp_fast)) < self.rest_acc_dev
+            and abs(anorm - GRAVITY_MPS2_VQF) < self.acc_gate
+            and float(np.linalg.norm(self._gyro_lp - self.bias_dps)) < self.bias_clip
+        )
+        self._rest_time = self._rest_time + dt if at_rest else 0.0
+        if self._rest_time >= self.rest_min:
+            self.bias_dps += (dt / (self.bias_tau + dt)) * (self._gyro_lp - self.bias_dps)
+
+        # ---- strapdown ----
+        w = np.radians(g - self.bias_dps)
+        self.q = _qmul(self.q, _rotvec_to_q(w * dt))
+        self.q /= np.linalg.norm(self.q)
+        R = _q_to_R(self.q)
+        self._yaw_cum += float((R @ w)[2]) * dt
+        self._yaw_hist.append((float(t), self._yaw_cum))
+        while self._yaw_hist and self._yaw_hist[0][0] < t - self.MAX_YAW_HORIZON_SEC - 1.0:
+            self._yaw_hist.pop(0)
+
+        # ---- motion-gated inclination correction ----
+        a_w = R @ a
+        if abs(anorm - GRAVITY_MPS2_VQF) <= self.acc_gate:
+            kk = dt / (self.tau_acc + dt)
+            self._acc_lp_w += kk * (a_w - self._acc_lp_w)
+            n = float(np.linalg.norm(self._acc_lp_w))
+            up_est = self._acc_lp_w / n
+            axis = np.cross(up_est, [0.0, 0.0, 1.0])  # horizontal by construction
+            s = float(np.linalg.norm(axis))
+            if s > 1e-9:
+                angle = float(np.arctan2(s, up_est[2]))
+                rv = axis / s * (angle * kk)
+                dq = _rotvec_to_q(rv)
+                self.q = _qmul(dq, self.q)
+                self.q /= np.linalg.norm(self.q)
+                self._acc_lp_w = _q_to_R(dq) @ self._acc_lp_w
+                # In-motion bias observability (horizontal axes only, PI integral term):
+                # steady-state tilt correction rate rv/dt tracks -R(b_true - b_est)_h.
+                if self.bias_motion_tau > 0.0:
+                    self.bias_dps -= (dt / self.bias_motion_tau) * np.degrees(R.T @ (rv / dt))
+                    bn = float(np.linalg.norm(self.bias_dps))
+                    if bn > self.bias_clip:
+                        self.bias_dps *= self.bias_clip / bn
+        else:
+            self.n_acc_gated += 1
+        self.n_updates += 1
+
+    # ---- outputs ----
+    def rotation_body_to_world(self) -> np.ndarray:
+        return _q_to_R(self.q)
+
+    def up_in_body(self) -> np.ndarray:
+        """Unit world-up expressed in VQF body frame."""
+        return _q_to_R(self.q).T @ np.array([0.0, 0.0, 1.0])
+
+    def tilt_deg(self) -> tuple[float, float]:
+        """(roll, pitch) in degrees from the up vector (body x forward, y left, z up)."""
+        u = self.up_in_body()
+        return float(np.degrees(np.arctan2(u[1], u[2]))), float(np.degrees(np.arcsin(np.clip(-u[0], -1, 1))))
+
+    def relative_yaw_rad(self, horizon_sec: float = 10.0) -> float:
+        """Heading change over the last `horizon_sec` (<= 10 s). NOT a world heading (no magnetometer)."""
+        h = min(float(horizon_sec), self.MAX_YAW_HORIZON_SEC)
+        if not self._yaw_hist:
+            return 0.0
+        t_now, y_now = self._yaw_hist[-1]
+        y_ref = self._yaw_hist[0][1]
+        for tt, yy in self._yaw_hist:
+            if tt >= t_now - h:
+                y_ref = yy
+                break
+        return float(y_now - y_ref)
+
 class StatefulCausalIMUPreprocessor:
     """Incremental packet-by-packet causal IMU preprocessor producing `slow_v2 (9ch)` & `fast_v2 (12ch)`."""
 
@@ -70,6 +278,7 @@ class StatefulCausalIMUPreprocessor:
         out_of_order_policy: str = "drop_late",
         gap_policy: str = "record",
         max_zoh_hold_sec: float | None = None,
+        enable_vqf: bool = True,
     ) -> None:
         if out_of_order_policy not in ("drop_late", "raise"):
             raise ValueError(f"Unsupported IMU out_of_order_policy '{out_of_order_policy}'")
@@ -91,6 +300,7 @@ class StatefulCausalIMUPreprocessor:
         self.out_of_order_policy = out_of_order_policy
         self.gap_policy = gap_policy
         self.max_zoh_hold_sec = float(max_zoh_hold_sec) if max_zoh_hold_sec is not None else None
+        self.vqf: CausalVQF6D | None = CausalVQF6D() if enable_vqf else None
         self._max_init_buf = max(self.min_init_samples, int(round(max(0.1, self.warmup_sec) * 125.0)))
 
         cap_64 = max(WINDOW_SAMPLES_64HZ * 2, int(round(float(ring_capacity_sec) * self.fs_out)))
@@ -174,6 +384,8 @@ class StatefulCausalIMUPreprocessor:
         self._accdyn_aa_zi = None
         self._accmag_aa_zi = None
 
+        if self.vqf is not None:
+            self.vqf.reset()
         self._bias.fill(0.0)
         self._bias_initialized = False
         self._quiet_buf.clear()
@@ -274,6 +486,10 @@ class StatefulCausalIMUPreprocessor:
         # Before overwriting `_last_*` with `t_rel`, emit all 64 Hz grid points strictly `< t_rel`
         while (self._next_k_64 * self.dt_out) < t_rel:
             self._emit_64hz_tick(self._next_k_64 * self.dt_out)
+
+        # 0. Additive 6D VQF orientation (does not feed any ring channel; read via self.vqf)
+        if self.vqf is not None:
+            self.vqf.update(t_rel, acc_i, gyro_i)
 
         # 1. Causal kinematics (quiet-only median bias init + dual-gate EWMA + relative yaw integration)
         if self._prev_kin_t_rel is None:
@@ -600,6 +816,7 @@ class StatefulCausalIMUPreprocessor:
 
 
 __all__ = [
+    "CausalVQF6D",
     "FAST_V2_CHANNELS",
     "HOP_SAMPLES_64HZ",
     "NOMINAL_TOBII_IMU_FS_HZ",

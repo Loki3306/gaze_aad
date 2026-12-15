@@ -65,6 +65,32 @@ STAGE3_6_SUMMARY_LATENCY_KEYS: tuple[str, ...] = (
     "end_to_end_window_latency_ms",
 )
 
+DYNAMIC_AAD_METRIC_KEYS: tuple[str, ...] = (
+    "active_k",
+    "track_births",
+    "track_deaths",
+    "id_switches",
+    "has_doa",
+    "mean_doa_conf",
+    "gaze_fresh_frac",
+    "imu_valid_frac",
+    "alpha_gaze_mean",
+    "alpha_imu_mean",
+    "calibrated_temp_T",
+    "filter_type",
+    "controller_mode",
+    "active_source_id",
+    "confidence_level",
+    "margin",
+    "norm_certainty",
+    "target_gain_db",
+    "competitor_gain_db",
+    "safety_limiter_frac",
+    "clipping_rate",
+    "audio_callback_ms",
+    "deadline_missed",
+)
+
 VALID_MELT_EVENT_TYPES: frozenset[str] = frozenset({
     "session_start",
     "session_end",
@@ -84,6 +110,13 @@ VALID_MELT_EVENT_TYPES: frozenset[str] = frozenset({
     "runtime_warning",
     "runtime_error",
     "session_reset",
+    # Dynamic AAD (Module J) events
+    "track_birth",
+    "track_death",
+    "id_switch",
+    "source_disappeared",
+    "controller_mode_change",
+    "audio_callback_overrun",
 })
 
 
@@ -125,9 +158,22 @@ class MELTCollector:
         self.traces: list[dict[str, Any]] = []
 
         self.packet_counts_by_kind: dict[str, int] = {"eeg": 0, "audio_sync": 0, "audio_single": 0, "imu": 0}
+        self.packet_counts_by_phase: dict[str, dict[str, int]] = {}
+        self.current_phase: str = self.run_id
+        self._phase_seq_counter: int = 0
         self._total_packets_seen = 0
         self._span_seq = 0
         self._traced_window_count = 0
+
+    def set_phase(self, phase_name: str) -> str:
+        """Switch active benchmark phase so `run_id`, `trace_id`, and packet counts never collide across phases."""
+        with self._lock:
+            self._phase_seq_counter += 1
+            self.current_phase = f"{self.run_id}:{phase_name}"
+            self.packet_counts_by_phase.setdefault(
+                self.current_phase, {"eeg": 0, "audio_sync": 0, "audio_single": 0, "imu": 0}
+            )
+            return self.current_phase
 
     def perf_to_epoch(self, perf_ts: float) -> float:
         """Map a `time.perf_counter()` timestamp onto wall-clock Unix epoch seconds."""
@@ -150,10 +196,15 @@ class MELTCollector:
 
         now_perf = time.perf_counter() if perf_ts is None else float(perf_ts)
         with self._lock:
+            active_run_id = self.current_phase
             if event_type == "packet_received":
                 self._total_packets_seen += 1
                 kind = str((details or {}).get("kind", "unknown"))
                 self.packet_counts_by_kind[kind] = self.packet_counts_by_kind.get(kind, 0) + 1
+                ph_map = self.packet_counts_by_phase.setdefault(
+                    active_run_id, {"eeg": 0, "audio_sync": 0, "audio_single": 0, "imu": 0}
+                )
+                ph_map[kind] = ph_map.get(kind, 0) + 1
                 if self.packet_event_mode == "anomalies_only":
                     return
                 if self.packet_event_mode == "sampled" and (self._total_packets_seen % self.packet_sample_stride != 1):
@@ -164,7 +215,7 @@ class MELTCollector:
                     timespec="milliseconds"
                 ),
                 "ts_epoch": round(self.perf_to_epoch(now_perf), 6),
-                "run_id": self.run_id,
+                "run_id": active_run_id,
                 "event_type": event_type,
                 "component": component,
                 "session_id": session_id,
@@ -192,7 +243,7 @@ class MELTCollector:
             sev = "INFO"
         rec = {
             "ts_utc": utc_now_iso(),
-            "run_id": self.run_id,
+            "run_id": self.current_phase,
             "severity": sev,
             "component": str(component),
             "message": str(message),
@@ -241,10 +292,14 @@ class MELTCollector:
         latest_resource_sample: dict[str, Any] | None = None,
     ) -> str:
         """Record correlated per-window metric row and hierarchical 25-span W3C-style trace."""
-        trace_id = f"{self.run_id}-g{int(global_window_index):05d}-s{int(window_seq_id):05d}"
+        with self._lock:
+            active_run_id = self.current_phase
+            self._span_seq += 1
+            trace_seq = self._span_seq
+        trace_id = f"{active_run_id}-g{int(global_window_index):05d}-s{int(window_seq_id):05d}-t{trace_seq:05d}"
 
         metric_row: dict[str, Any] = {
-            "run_id": self.run_id,
+            "run_id": active_run_id,
             "trace_id": trace_id,
             "window_seq_id": int(window_seq_id),
             "global_window_index": int(global_window_index),
@@ -454,6 +509,145 @@ class MELTCollector:
             self.traces.extend(spans)
         return trace_id
 
+    def append_metric_row(self, row: dict[str, Any]) -> None:
+        """Thread-safe append of a raw metric row (preserves existing Stage 3.6 rows)."""
+        with self._lock:
+            self.metric_rows.append(dict(row))
+
+    def record_dynamic_aad_hop_metrics(
+        self,
+        *,
+        hop_seq_id: int,
+        session_id: str,
+        t_rel_sec: float,
+        device: str,
+        active_k: int,
+        track_births: int = 0,
+        track_deaths: int = 0,
+        id_switches: int = 0,
+        has_doa: bool = False,
+        mean_doa_conf: float = 0.0,
+        gaze_fresh_frac: float = 0.0,
+        imu_valid_frac: float = 0.0,
+        alpha_gaze_mean: float = 0.0,
+        alpha_imu_mean: float = 0.0,
+        calibrated_temp_T: float = 1.0,
+        filter_type: str = "hmm",
+        controller_mode: str = "A_conf",
+        active_source_id: str | None = None,
+        confidence_level: str = "neutral",
+        margin: float = 0.0,
+        norm_certainty: float = 0.0,
+        target_gain_db: float = 0.0,
+        competitor_gain_db: float = 0.0,
+        safety_limiter_frac: float = 0.0,
+        clipping_rate: float = 0.0,
+        audio_callback_ms: float = 0.0,
+        hop_compute_ms: float = 0.0,
+        deadline_budget_ms: float = 1000.0,
+        deadline_missed: bool = False,
+        stage_durations_ms: dict[str, float] | None = None,
+        start_perf_ts: float | None = None,
+        end_perf_ts: float | None = None,
+    ) -> str:
+        """Record a Dynamic AAD Module-J metric row and hierarchical W3C-style trace."""
+        now_perf = time.perf_counter()
+        end_p = now_perf if end_perf_ts is None else float(end_perf_ts)
+        start_p = (end_p - max(float(hop_compute_ms), 0.0) / 1000.0) if start_perf_ts is None else float(start_perf_ts)
+
+        with self._lock:
+            active_run_id = self.current_phase
+            self._span_seq += 1
+            trace_seq = self._span_seq
+        trace_id = f"{active_run_id}-dyn-h{int(hop_seq_id):05d}-t{trace_seq:05d}"
+
+        metric_row: dict[str, Any] = {
+            "run_id": active_run_id,
+            "trace_id": trace_id,
+            "window_seq_id": int(hop_seq_id),
+            "global_window_index": int(hop_seq_id),
+            "session_id": str(session_id),
+            "device": str(device),
+            "t_rel_sec": round(float(t_rel_sec), 4),
+            "active_k": int(active_k),
+            "track_births": int(track_births),
+            "track_deaths": int(track_deaths),
+            "id_switches": int(id_switches),
+            "has_doa": int(bool(has_doa)),
+            "mean_doa_conf": round(float(mean_doa_conf), 4),
+            "gaze_fresh_frac": round(float(gaze_fresh_frac), 4),
+            "imu_valid_frac": round(float(imu_valid_frac), 4),
+            "alpha_gaze_mean": round(float(alpha_gaze_mean), 4),
+            "alpha_imu_mean": round(float(alpha_imu_mean), 4),
+            "calibrated_temp_T": round(float(calibrated_temp_T), 4),
+            "filter_type": str(filter_type),
+            "controller_mode": str(controller_mode),
+            "active_source_id": "" if active_source_id is None else str(active_source_id),
+            "confidence_level": str(confidence_level),
+            "margin": round(float(margin), 4),
+            "norm_certainty": round(float(norm_certainty), 4),
+            "target_gain_db": round(float(target_gain_db), 3),
+            "competitor_gain_db": round(float(competitor_gain_db), 3),
+            "safety_limiter_frac": round(float(safety_limiter_frac), 6),
+            "clipping_rate": round(float(clipping_rate), 6),
+            "audio_callback_ms": round(float(audio_callback_ms), 4),
+            "total_window_compute_ms": round(float(hop_compute_ms), 4),
+            "deadline_budget_ms": round(float(deadline_budget_ms), 3),
+            "deadline_missed": int(bool(deadline_missed)),
+        }
+
+        with self._lock:
+            self.metric_rows.append(metric_row)
+            if self.max_traced_windows is not None and self._traced_window_count >= self.max_traced_windows:
+                return trace_id
+            self._traced_window_count += 1
+
+            self._span_seq += 1
+            root_span_id = _make_span_id(trace_id, "dynamic_aad_hop", self._span_seq)
+            start_ep = self.perf_to_epoch(start_p)
+            end_ep = self.perf_to_epoch(end_p)
+            status_root = "DEADLINE_MISSED" if deadline_missed else "OK"
+            spans: list[dict[str, Any]] = [
+                {
+                    "trace_id": trace_id,
+                    "span_id": root_span_id,
+                    "parent_span_id": None,
+                    "name": "dynamic_aad_hop",
+                    "start_ts": round(start_ep, 6),
+                    "end_ts": round(end_ep, 6),
+                    "duration_ms": round(float(hop_compute_ms), 4),
+                    "device": str(device),
+                    "component": "dynamic_aad_runtime",
+                    "status": status_root,
+                    "session_id": str(session_id),
+                    "window_seq_id": int(hop_seq_id),
+                    "active_k": int(active_k),
+                }
+            ]
+            cursor_ep = start_ep
+            for sname, sdur in (stage_durations_ms or {}).items():
+                dur = max(float(sdur), 0.0)
+                end_s = cursor_ep + dur / 1000.0
+                self._span_seq += 1
+                spans.append({
+                    "trace_id": trace_id,
+                    "span_id": _make_span_id(trace_id, sname, self._span_seq),
+                    "parent_span_id": root_span_id,
+                    "name": str(sname),
+                    "start_ts": round(cursor_ep, 6),
+                    "end_ts": round(end_s, 6),
+                    "duration_ms": round(dur, 4),
+                    "device": str(device) if "selector" in sname or "infer" in sname else "cpu",
+                    "component": "dynamic_aad_runtime",
+                    "status": "OK",
+                    "session_id": str(session_id),
+                    "window_seq_id": int(hop_seq_id),
+                    "active_k": int(active_k),
+                })
+                cursor_ep = end_s
+            self.traces.extend(spans)
+        return trace_id
+
     def format_window_trace_walkthrough(self, trace_id: str | None = None) -> str:
         """Render a human-readable hierarchical single-window trace tree from `self.traces`."""
         with self._lock:
@@ -502,14 +696,18 @@ class MELTCollector:
             "traces_jsonl": d / "traces.jsonl",
         }
 
-        # Atomic CSV write
+        # Atomic CSV write (union of keys supports mixed Stage 3.6 & Dynamic AAD rows)
         tmp_m = d / f".tmp_{os.getpid()}_metrics.csv"
         if m_rows:
-            fieldnames = list(m_rows[0].keys())
+            fieldnames_map: dict[str, None] = {}
+            for r in m_rows:
+                for k in r.keys():
+                    fieldnames_map.setdefault(k, None)
+            fieldnames = list(fieldnames_map.keys())
         else:
             fieldnames = ["run_id", "trace_id", "window_seq_id", "global_window_index", *STAGE3_6_SUMMARY_LATENCY_KEYS]
         with open(tmp_m, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             for r in m_rows:
                 writer.writerow(r)
@@ -528,6 +726,7 @@ class MELTCollector:
 
 
 __all__ = [
+    "DYNAMIC_AAD_METRIC_KEYS",
     "MELTCollector",
     "STAGE3_6_LATENCY_SPAN_KEYS",
     "STAGE3_6_SUMMARY_LATENCY_KEYS",

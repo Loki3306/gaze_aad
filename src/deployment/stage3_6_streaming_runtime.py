@@ -2776,20 +2776,24 @@ class DynamicCandidateRollingAdapter:
         imu_slow: torch.Tensor | None = None,
         imu_fast: torch.Tensor | None = None,
         has_imu: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None,
         source_ids: Sequence[Any] | None = None,
         has_doa: bool = True,
     ) -> dict[str, Any]:
         self.selector.eval()
+        fwd_kwargs: dict[str, Any] = dict(
+            rel_feats=rel_feats.to(self.device),
+            ea_logits=ea_logits.to(self.device) if ea_logits is not None else None,
+            eeg=eeg.to(self.device) if eeg is not None else None,
+            audio=[a.to(self.device) for a in audio] if audio is not None else None,
+            imu_slow=imu_slow.to(self.device) if imu_slow is not None else None,
+            imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
+            has_imu=has_imu.to(self.device) if has_imu is not None else None,
+        )
+        if cand_mask is not None:
+            fwd_kwargs["cand_mask"] = cand_mask.to(self.device)
         with torch.no_grad():
-            out = self.selector(
-                rel_feats=rel_feats.to(self.device),
-                ea_logits=ea_logits.to(self.device) if ea_logits is not None else None,
-                eeg=eeg.to(self.device) if eeg is not None else None,
-                audio=[a.to(self.device) for a in audio] if audio is not None else None,
-                imu_slow=imu_slow.to(self.device) if imu_slow is not None else None,
-                imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
-                has_imu=has_imu.to(self.device) if has_imu is not None else None,
-            )
+            out = self.selector(**fwd_kwargs)
             probs = out["probs"][0].detach().cpu().numpy()
             alpha = out["alpha"][0].detach().cpu().numpy()
         ctrl_state = self.controller.update_attention(
@@ -2807,7 +2811,488 @@ class DynamicCandidateRollingAdapter:
         }
 
 
+@dataclass
+class DynamicAADRuntimeConfig:
+    """Configuration for `DynamicAADStreamingRuntime` (Modules C–J integration)."""
+
+    k_max: int = 6
+    hop_sec: float = 1.0
+    context_sec: float = 10.0
+    filter_mode: str = "hmm"             # 'ema' | 'hmm'
+    controller_mode: str = "A_conf"      # 'A_conf' | 'B_heintz' | 'C_hybrid'
+    sample_rate_hz: int = 16000
+    mix_reference_k: float = 4.0
+    safety_peak: float = 0.95
+    gain_ramp_sec: float = 0.25
+    confirm_hits: int = 1
+    max_coast_sec: float = 2.0
+    audio_callback_budget_ms: float = 5.0
+    ema_tau_sec: float = 5.0
+    switch_hazard: float = 0.02
+    onset_hazard_boost: float = 0.3
+    onset_hold_sec: float = 3.0
+    enable_vqf: bool = True
+    run_id: str = "dynamic_aad_streaming"
+
+
+class DynamicAADStreamingRuntime:
+    """End-to-end streaming runtime integrating Modules C–J with a decoupled audio callback path.
+
+    Integrates:
+      - `AudioSourceManager` (Stage 2: identity separation, Hungarian tracking, lifecycle)
+      - `DynamicCandidateAADNet` (Stage 2: `cand_mask`, continuous gates, calibrated temp `T`)
+      - `StatefulCausalIMUPreprocessor` with `CausalVQF6D` (Stage 3: 6D short-horizon orientation)
+      - `CausalTemporalAttentionFilter` (Stage 3: `ema` | `hmm` switch-aware filter)
+      - `make_audio_controller` (Stage 4: `A_conf` | `B_heintz` | `C_hybrid`)
+      - `StreamMixerRenderer` (Stage 4: Topology A fixed-headroom mixer + soft limiter)
+      - `MELTCollector` (Module J: `metrics.csv`, `events.jsonl`, `logs.jsonl`, `traces.jsonl`)
+
+    Concurrency invariant:
+      `render_audio_frame(streams)` NEVER acquires `_inference_lock` and NEVER calls the
+      neural selector, tracker, or temporal filter. It only reads the latest atomically
+      swapped `target_gains_lin` dict snapshot and runs the lightweight Topology-A mixer.
+    """
+
+    def __init__(
+        self,
+        selector: Any,
+        cfg: DynamicAADRuntimeConfig | None = None,
+        *,
+        melt: MELTCollector | None = None,
+        device: torch.device | str | None = None,
+    ) -> None:
+        from src.deployment.audio_controller import AudioControllerConfig, make_audio_controller
+        from src.deployment.audio_renderer import RendererConfig, StreamMixerRenderer
+        from src.deployment.audio_source_manager import AudioSourceManager, AudioSourceManagerConfig
+        from src.deployment.temporal_attention_filter import CausalTemporalAttentionFilter
+
+        self.cfg = cfg or DynamicAADRuntimeConfig()
+        if device is None:
+            self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+
+        self.selector = selector
+        self.selector.to(self.device).eval()
+
+        self.source_manager = AudioSourceManager(
+            AudioSourceManagerConfig(
+                k_max=self.cfg.k_max,
+                confirm_hits=self.cfg.confirm_hits,
+                max_coast_sec=self.cfg.max_coast_sec,
+            )
+        )
+        self.imu_preprocessor = StatefulCausalIMUPreprocessor(
+            enable_vqf=self.cfg.enable_vqf,
+        )
+        self.temporal_filter = CausalTemporalAttentionFilter(
+            k_max=self.cfg.k_max,
+            mode=self.cfg.filter_mode,
+            dt_sec=self.cfg.hop_sec,
+            ema_tau_sec=self.cfg.ema_tau_sec,
+            switch_hazard=self.cfg.switch_hazard,
+            onset_hazard_boost=self.cfg.onset_hazard_boost,
+            onset_hold_sec=self.cfg.onset_hold_sec,
+        )
+        temp_val = 1.0
+        if hasattr(self.selector, "get_temperature"):
+            temp_val = float(self.selector.get_temperature())
+        self.controller = make_audio_controller(
+            self.cfg.controller_mode,
+            AudioControllerConfig(
+                n_candidates=self.cfg.k_max,
+                sample_rate_hz=self.cfg.sample_rate_hz,
+                gain_ramp_sec=self.cfg.gain_ramp_sec,
+                mix_reference_k=self.cfg.mix_reference_k,
+                safety_peak=self.cfg.safety_peak,
+                temperature=temp_val,
+            ),
+        )
+        self.renderer = StreamMixerRenderer(
+            RendererConfig(
+                sample_rate_hz=self.cfg.sample_rate_hz,
+                gain_ramp_sec=self.cfg.gain_ramp_sec,
+                mix_reference_k=self.cfg.mix_reference_k,
+                safety_peak=self.cfg.safety_peak,
+            )
+        )
+        self.melt = melt or MELTCollector(run_id=self.cfg.run_id)
+
+        # Strict lock separation: audio callback path touches ONLY `_gains_lock` & `_cb_lock`
+        self._inference_lock = threading.Lock()
+        self._gains_lock = threading.Lock()
+        self._cb_lock = threading.Lock()
+        self._target_gains_snapshot: dict[str, float] = {}
+        self._callback_latencies_ms: list[float] = []
+        self._callback_overruns: int = 0
+
+        self._session_id: str = "default"
+        self._hop_seq: int = 0
+        self._deadline_misses: int = 0
+        self._total_births: int = 0
+        self._total_deaths: int = 0
+        self._prev_active_source: str | None = None
+
+    def start_session(self, session_id: str) -> None:
+        from src.deployment.audio_source_manager import AudioSourceManager, AudioSourceManagerConfig
+        with self._inference_lock:
+            self._session_id = str(session_id)
+            self._hop_seq = 0
+            self._deadline_misses = 0
+            self._total_births = 0
+            self._total_deaths = 0
+            self._prev_active_source = None
+            self.source_manager = AudioSourceManager(
+                AudioSourceManagerConfig(
+                    k_max=self.cfg.k_max,
+                    confirm_hits=self.cfg.confirm_hits,
+                    max_coast_sec=self.cfg.max_coast_sec,
+                )
+            )
+            self.temporal_filter.reset()
+            self.controller.reset(self.cfg.k_max)
+            self.renderer.reset()
+            if getattr(self.imu_preprocessor, "vqf", None) is not None:
+                self.imu_preprocessor.vqf.reset()
+        with self._gains_lock:
+            self._target_gains_snapshot = {}
+        with self._cb_lock:
+            self._callback_latencies_ms = []
+            self._callback_overruns = 0
+        self.melt.record_event(
+            "session_start",
+            session_id=self._session_id,
+            device=str(self.device),
+            component="dynamic_aad_runtime",
+            details={
+                "filter_mode": self.cfg.filter_mode,
+                "controller_mode": self.cfg.controller_mode,
+                "k_max": self.cfg.k_max,
+                "hop_sec": self.cfg.hop_sec,
+            },
+        )
+        self.melt.record_log(
+            "INFO",
+            "dynamic_aad_runtime",
+            f"Session started (filter={self.cfg.filter_mode}, controller={self.cfg.controller_mode})",
+            session_id=self._session_id,
+            device=str(self.device),
+        )
+
+    def end_session(self) -> None:
+        self.melt.record_event(
+            "session_end",
+            session_id=self._session_id,
+            device=str(self.device),
+            component="dynamic_aad_runtime",
+            details={
+                "hops": self._hop_seq,
+                "deadline_misses": self._deadline_misses,
+                "callback_overruns": self._callback_overruns,
+                "track_births": self._total_births,
+                "track_deaths": self._total_deaths,
+            },
+        )
+        self.melt.record_log(
+            "INFO",
+            "dynamic_aad_runtime",
+            f"Session ended: hops={self._hop_seq}, deadline_misses={self._deadline_misses}, overruns={self._callback_overruns}",
+            session_id=self._session_id,
+            device=str(self.device),
+        )
+
+    def render_audio_frame(self, streams: dict[str, np.ndarray]) -> np.ndarray:
+        """Decoupled real-time audio callback path. NEVER blocks on neural inference."""
+        t0 = time.perf_counter()
+        with self._gains_lock:
+            gains = self._target_gains_snapshot
+        out = self.renderer.render(streams, gains)
+        cb_ms = (time.perf_counter() - t0) * 1000.0
+        with self._cb_lock:
+            self._callback_latencies_ms.append(cb_ms)
+            if cb_ms > self.cfg.audio_callback_budget_ms:
+                self._callback_overruns += 1
+        if cb_ms > self.cfg.audio_callback_budget_ms:
+            self.melt.record_event(
+                "audio_callback_overrun",
+                session_id=self._session_id,
+                device="cpu",
+                component="audio_renderer",
+                details={"audio_callback_ms": round(cb_ms, 4), "budget_ms": self.cfg.audio_callback_budget_ms},
+            )
+        return out
+
+    def get_audio_callback_stats(self) -> dict[str, Any]:
+        with self._cb_lock:
+            lats = np.asarray(self._callback_latencies_ms, dtype=np.float64)
+            overruns = self._callback_overruns
+        if lats.size == 0:
+            return {"count": 0, "p50_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0, "overruns": 0}
+        return {
+            "count": int(lats.size),
+            "p50_ms": float(np.percentile(lats, 50)),
+            "p99_ms": float(np.percentile(lats, 99)),
+            "max_ms": float(np.max(lats)),
+            "overruns": int(overruns),
+        }
+
+    def step_hop(
+        self,
+        *,
+        t_rel_sec: float,
+        detections: Sequence[Any],
+        rel_feats: torch.Tensor,
+        ea_logits: torch.Tensor | None = None,
+        eeg: torch.Tensor | None = None,
+        audio: list[torch.Tensor] | None = None,
+        imu_slow: torch.Tensor | None = None,
+        imu_fast: torch.Tensor | None = None,
+        has_imu: torch.Tensor | None = None,
+        imu_raw_samples: Sequence[tuple[float, np.ndarray, np.ndarray]] | None = None,
+        omega_head: np.ndarray | None = None,
+        onset: float = 0.0,
+        onset_prior: np.ndarray | None = None,
+        has_doa: bool = True,
+        gaze_fresh_frac: float = 0.0,
+        imu_valid_frac: float = 0.0,
+        deadline_budget_ms: float | None = None,
+    ) -> dict[str, Any]:
+        """Run one slow inference/tracking/filtering/controller hop (decoupled from audio callback)."""
+        with self._inference_lock:
+            t_hop0 = time.perf_counter()
+            self._hop_seq += 1
+            hop_id = self._hop_seq
+            budget_ms = float(deadline_budget_ms) if deadline_budget_ms is not None else float(self.cfg.hop_sec * 1000.0)
+            stage_ms: dict[str, float] = {}
+
+            # 1. Optional 6D VQF orientation update
+            t0 = time.perf_counter()
+            vqf = getattr(self.imu_preprocessor, "vqf", None)
+            if vqf is not None and imu_raw_samples:
+                for ts, acc_s, gyro_s in imu_raw_samples:
+                    vqf.update(float(ts), acc_s, gyro_s)
+            stage_ms["vqf_update_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            # 2. AudioSourceManager tracking & candidate batch
+            t0 = time.perf_counter()
+            report = self.source_manager.update(detections, t=float(t_rel_sec), omega_head=omega_head)
+            cand_batch = self.source_manager.candidate_arrays(float(t_rel_sec))
+            cand_mask_np = np.asarray(cand_batch["cand_mask"], dtype=bool)
+            active_slots = np.flatnonzero(cand_mask_np)
+            active_k = int(active_slots.size)
+            doa_conf_np = np.asarray(cand_batch["doa_conf"], dtype=np.float64)
+            mean_doa_conf = float(np.mean(doa_conf_np[active_slots])) if active_k > 0 else 0.0
+            stage_ms["source_manager_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            n_births = len(report.new_source_ids)
+            n_deaths = len(report.deleted_source_ids)
+            self._total_births += n_births
+            self._total_deaths += n_deaths
+            for sid in report.new_source_ids:
+                self.melt.record_event(
+                    "track_birth",
+                    session_id=self._session_id,
+                    window_id=hop_id,
+                    device="cpu",
+                    component="audio_source_manager",
+                    details={"source_id": sid, "t_rel_sec": round(float(t_rel_sec), 3)},
+                )
+            for sid in report.deleted_source_ids:
+                self.melt.record_event(
+                    "track_death",
+                    session_id=self._session_id,
+                    window_id=hop_id,
+                    device="cpu",
+                    component="audio_source_manager",
+                    details={"source_id": sid, "t_rel_sec": round(float(t_rel_sec), 3)},
+                )
+            if report.active_source_disappeared is not None:
+                self.melt.record_event(
+                    "source_disappeared",
+                    session_id=self._session_id,
+                    window_id=hop_id,
+                    device="cpu",
+                    component="audio_source_manager",
+                    details={"source_id": report.active_source_disappeared},
+                )
+
+            # 3. DynamicCandidateAADNet selector with cand_mask
+            t0 = time.perf_counter()
+            cand_mask_t = torch.from_numpy(cand_mask_np).unsqueeze(0).to(self.device)
+            rf_t = rel_feats.to(self.device)
+            if rf_t.ndim == 2:
+                rf_t = rf_t.unsqueeze(0)
+            ea_t = ea_logits.to(self.device) if ea_logits is not None else None
+            if ea_t is not None and ea_t.ndim == 1:
+                ea_t = ea_t.unsqueeze(0)
+            with torch.no_grad():
+                sel_out = self.selector(
+                    rel_feats=rf_t,
+                    ea_logits=ea_t,
+                    eeg=eeg.to(self.device) if eeg is not None else None,
+                    audio=[a.to(self.device) for a in audio] if audio is not None else None,
+                    imu_slow=imu_slow.to(self.device) if imu_slow is not None else None,
+                    imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
+                    has_imu=has_imu.to(self.device) if has_imu is not None else None,
+                    cand_mask=cand_mask_t,
+                )
+            probs_full = sel_out["probs"][0].detach().cpu().numpy().astype(np.float64)
+            logits_full = sel_out["logits"][0].detach().cpu().numpy().astype(np.float64)
+            alpha_g_full = sel_out["alpha_gaze"][0].detach().cpu().numpy().astype(np.float64)
+            alpha_i_full = sel_out["alpha_imu"][0].detach().cpu().numpy().astype(np.float64)
+            stage_ms["selector_infer_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            # 4. CausalTemporalAttentionFilter (ema | hmm)
+            t0 = time.perf_counter()
+            temp_T = float(self.selector.get_temperature()) if hasattr(self.selector, "get_temperature") else 1.0
+            scores_full = np.where(cand_mask_np, logits_full / max(temp_T, 1e-6), -np.inf)
+            post_full = self.temporal_filter.step(
+                scores_full,
+                active=cand_mask_np,
+                onset=float(onset),
+                onset_prior=onset_prior,
+            )
+            stage_ms["temporal_filter_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            # 5. AudioController (A_conf | B_heintz | C_hybrid) + atomic snapshot swap
+            t0 = time.perf_counter()
+            if active_k > 0:
+                active_probs = post_full[active_slots]
+                active_ids = [
+                    cand_batch["source_ids"][i] if cand_batch["source_ids"][i] is not None else f"slot_{i}"
+                    for i in active_slots
+                ]
+                ctrl_state = self.controller.update_attention(
+                    active_probs,
+                    delta_t=self.cfg.hop_sec,
+                    source_ids=active_ids,
+                    has_doa=has_doa,
+                )
+                gains_lin = dict(zip(active_ids, [float(g) for g in ctrl_state.get("target_gains_lin", [1.0] * active_k)]))
+                # Map stream_ids too if renderer keys streams by stream_id or source_id
+                stream_ids = [cand_batch["stream_ids"][i] for i in active_slots]
+                for sid, stid in zip(active_ids, stream_ids):
+                    if stid is not None and stid != sid:
+                        gains_lin[str(stid)] = gains_lin[sid]
+                active_src = ctrl_state.get("active_source_id")
+                conf_lvl = str(ctrl_state.get("confidence_level", "neutral"))
+                margin = float(ctrl_state.get("margin", 0.0))
+                norm_cert = float(ctrl_state.get("norm_certainty", 0.0))
+                tgt_db = float(ctrl_state.get("target_gain_db", 0.0))
+                comp_db = float(ctrl_state.get("competitor_gain_db", 0.0))
+            else:
+                ctrl_state = {}
+                gains_lin = {}
+                active_src = None
+                conf_lvl = "no_active_sources"
+                margin = 0.0
+                norm_cert = 0.0
+                tgt_db = 0.0
+                comp_db = 0.0
+
+            with self._gains_lock:
+                self._target_gains_snapshot = gains_lin
+            stage_ms["controller_update_ms"] = (time.perf_counter() - t0) * 1000.0
+
+            t_hop1 = time.perf_counter()
+            hop_compute_ms = (t_hop1 - t_hop0) * 1000.0
+            deadline_missed = hop_compute_ms > budget_ms
+            if deadline_missed:
+                self._deadline_misses += 1
+                self.melt.record_event(
+                    "deadline_miss",
+                    session_id=self._session_id,
+                    window_id=hop_id,
+                    device=str(self.device),
+                    component="dynamic_aad_runtime",
+                    details={"hop_compute_ms": round(hop_compute_ms, 4), "budget_ms": round(budget_ms, 3)},
+                )
+
+            id_switch = 1 if (active_src is not None and self._prev_active_source is not None and active_src != self._prev_active_source) else 0
+            if id_switch:
+                self.melt.record_event(
+                    "id_switch",
+                    session_id=self._session_id,
+                    window_id=hop_id,
+                    device=str(self.device),
+                    component="audio_controller",
+                    details={"from_source_id": self._prev_active_source, "to_source_id": active_src},
+                )
+            self._prev_active_source = active_src
+
+            ren_tel = self.renderer.get_telemetry()
+            cb_stats = self.get_audio_callback_stats()
+            alpha_g_mean = float(np.mean(alpha_g_full[active_slots])) if active_k > 0 else 0.0
+            alpha_i_mean = float(np.mean(alpha_i_full[active_slots])) if active_k > 0 else 0.0
+
+            trace_id = self.melt.record_dynamic_aad_hop_metrics(
+                hop_seq_id=hop_id,
+                session_id=self._session_id,
+                t_rel_sec=float(t_rel_sec),
+                device=str(self.device),
+                active_k=active_k,
+                track_births=n_births,
+                track_deaths=n_deaths,
+                id_switches=id_switch,
+                has_doa=has_doa,
+                mean_doa_conf=mean_doa_conf,
+                gaze_fresh_frac=float(gaze_fresh_frac),
+                imu_valid_frac=float(imu_valid_frac),
+                alpha_gaze_mean=alpha_g_mean,
+                alpha_imu_mean=alpha_i_mean,
+                calibrated_temp_T=temp_T,
+                filter_type=self.cfg.filter_mode,
+                controller_mode=self.cfg.controller_mode,
+                active_source_id=active_src,
+                confidence_level=conf_lvl,
+                margin=margin,
+                norm_certainty=norm_cert,
+                target_gain_db=tgt_db,
+                competitor_gain_db=comp_db,
+                safety_limiter_frac=float(ren_tel.get("limiter_frame_frac", 0.0)),
+                clipping_rate=float(ren_tel.get("clipping_rate", 0.0)),
+                audio_callback_ms=float(cb_stats.get("p99_ms", 0.0)),
+                hop_compute_ms=hop_compute_ms,
+                deadline_budget_ms=budget_ms,
+                deadline_missed=deadline_missed,
+                stage_durations_ms=stage_ms,
+                start_perf_ts=t_hop0,
+                end_perf_ts=t_hop1,
+            )
+            self.melt.record_event(
+                "prediction_emitted",
+                session_id=self._session_id,
+                window_id=hop_id,
+                device=str(self.device),
+                component="dynamic_aad_runtime",
+                details={
+                    "trace_id": trace_id,
+                    "active_k": active_k,
+                    "active_source_id": active_src,
+                    "hop_compute_ms": round(hop_compute_ms, 4),
+                    "deadline_missed": deadline_missed,
+                },
+            )
+            return {
+                "hop_id": hop_id,
+                "trace_id": trace_id,
+                "active_k": active_k,
+                "cand_mask": cand_mask_np,
+                "probs": probs_full,
+                "posterior": post_full,
+                "alpha_gaze": alpha_g_full,
+                "alpha_imu": alpha_i_full,
+                "controller": ctrl_state,
+                "target_gains_lin": gains_lin,
+                "hop_compute_ms": hop_compute_ms,
+                "deadline_missed": deadline_missed,
+                "stage_durations_ms": stage_ms,
+            }
+
+
 __all__ = [
+    "DynamicAADRuntimeConfig",
+    "DynamicAADStreamingRuntime",
     "DynamicCandidateRollingAdapter",
     "ECC_OF_SPK",
     "EXPECTED_H1B_SEEDS",

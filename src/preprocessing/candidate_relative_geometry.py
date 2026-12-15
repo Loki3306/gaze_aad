@@ -67,6 +67,36 @@ def extract_headset_gaze_unit_vectors(
     return g_unit, valid
 
 
+# Gravity-removed linear acceleration contract: a gravity-contaminated accelerometer
+# has a DC component of ~9.81 m/s^2 along the (head-frame) gravity direction, which
+# would leak a head-pitch/roll-dependent, candidate-projected bias into
+# `head_acc_toward_cand`. Mean valid |a| above this bound is rejected.
+MAX_LINEAR_ACC_MEAN_NORM_MPS2: float = 4.0
+
+
+def validate_gravity_removed_linear_acc(
+    imu_acc_head: torch.Tensor,
+    imu_valid: torch.Tensor | None = None,
+    *,
+    max_mean_norm: float = MAX_LINEAR_ACC_MEAN_NORM_MPS2,
+) -> None:
+    """Raise ValueError if `imu_acc_head` (B, T, 3, m/s^2) looks gravity-contaminated."""
+    if imu_acc_head.ndim != 3 or imu_acc_head.shape[-1] != 3:
+        raise ValueError(f"imu_acc_head must be (B, T, 3), got {tuple(imu_acc_head.shape)}")
+    mag = torch.linalg.norm(imu_acc_head.float(), dim=-1)  # (B, T)
+    if imu_valid is None:
+        w = torch.ones_like(mag)
+    else:
+        w = imu_valid.float()
+    mean_mag = (mag * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
+    worst = float(mean_mag.max().item()) if mean_mag.numel() else 0.0
+    if worst > float(max_mean_norm):
+        raise ValueError(
+            f"imu_acc_head must be gravity-removed linear acceleration; mean |a|={worst:.2f} m/s^2 "
+            f"exceeds {max_mean_norm} (looks like raw specific force incl. ~9.81 m/s^2 gravity)."
+        )
+
+
 def compute_candidate_relative_features(
     gaze_dir_head: torch.Tensor,
     gaze_valid: torch.Tensor,
@@ -78,16 +108,34 @@ def compute_candidate_relative_features(
     imu_valid: torch.Tensor | None = None,
     fs: float = TARGET_FS,
     dwell_deg: float = 15.0,
+    cand_mask: torch.Tensor | None = None,
+    validate_linear_acc: bool = True,
 ) -> torch.Tensor:
-    """Compute SO(3)-invariant candidate-relative relationship tensor `(B, K, 14)`.
+    """Compute SO(3)-invariant candidate-relative relationship tensor `(B, K_max, 14)`.
 
     All directional inputs (`gaze_dir_head`, `cand_dir_head`, `imu_gyro_head`,
     `imu_acc_head`) are strictly in the headset coordinate frame.
+
+    `imu_acc_head` MUST be gravity-removed linear acceleration in m/s^2 (e.g. the
+    `acc_dyn_*` channels, or VQF/strapdown output after gravity subtraction). It is
+    validated (disable with `validate_linear_acc=False`).
+
+    `cand_mask` (B, K_max) bool: True = active candidate slot. Features are computed
+    independently per candidate, so active-slot features are exactly invariant to the
+    padding content/size; inactive slots are returned as all-zero rows (including the
+    confidences). `None` means all slots active (backward compatible).
     """
     bsz, t_len, _ = gaze_dir_head.shape
     n_cand = cand_dir_head.shape[1]
     device = gaze_dir_head.device
     dtype = gaze_dir_head.dtype
+    if cand_mask is not None:
+        cand_mask = cand_mask.to(device=device).bool()
+        if tuple(cand_mask.shape) != (bsz, n_cand):
+            raise ValueError(f"cand_mask must be (B, K)={(bsz, n_cand)}, got {tuple(cand_mask.shape)}")
+        doa_conf = doa_conf * cand_mask.to(doa_conf.dtype)
+    if imu_acc_head is not None and validate_linear_acc:
+        validate_gravity_removed_linear_acc(imu_acc_head, imu_valid)
 
     if cand_dir_head.ndim == 3:
         d_k = cand_dir_head.unsqueeze(2).expand(bsz, n_cand, t_len, 3)
@@ -187,4 +235,7 @@ def compute_candidate_relative_features(
         ],
         dim=-1,
     )
-    return torch.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+    feats = torch.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
+    if cand_mask is not None:
+        feats = feats * cand_mask.unsqueeze(-1).to(feats.dtype)
+    return feats

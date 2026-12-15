@@ -1,4 +1,4 @@
-"""Decoupled confidence-aware audio amplification controller.
+﻿"""Decoupled confidence-aware audio amplification controller.
 
 Runs independently of the slower neural attention-estimation thread:
   1. Smooths candidate probabilities via time-aware EMA:
@@ -47,6 +47,14 @@ class AudioControllerConfig:
     sample_rate_hz: int = 16000
     safety_peak: float = 0.95
     temperature: float = 1.0
+    # Fixed mix headroom divisor (independent of instantaneous K_t).
+    mix_reference_k: float = 4.0
+    # Controllers B/C (Heintz-style engineering adaptation).
+    heintz_horizon_sec: float = 4.0  # N_step = max(1, horizon / delta_t)
+    gain_min_db: float = -6.0
+    gain_max_db: float = 4.0
+    hybrid_decay_beta: float = 0.05  # per-update pull toward 0 dB (Controller C)
+    heintz_active_margin_db: float = 0.25  # min gain (dB) to report a source as active
 
 
 def compute_si_sdr_db(estimate: np.ndarray, target: np.ndarray, eps: float = 1e-8) -> float:
@@ -95,6 +103,7 @@ class ConfidenceAwareAudioController:
             self.ema_by_id: dict[Any, float] = {sid: 1.0 / k for sid in self.source_ids}
             self.current_gains_by_id: dict[Any, float] = {sid: 1.0 for sid in self.source_ids}
             self.target_gains_by_id: dict[Any, float] = {sid: 1.0 for sid in self.source_ids}
+            self.gain_db_by_id: dict[Any, float] = {}
             self.active_source_id: Any = None
             self._pending_source_id: Any = None
             self._pending_count: int = 0
@@ -161,6 +170,110 @@ class ConfidenceAwareAudioController:
         comp_db = max(comp_db, float(self.cfg.competitor_floor_db))
         return float(tgt_db), float(comp_db)
 
+    controller_mode: str = "A_conf"
+
+    # ----- shared helpers -------------------------------------------------
+    def _to_probs(
+        self,
+        probs: np.ndarray | None,
+        logits: np.ndarray | None,
+    ) -> np.ndarray:
+        """Return a normalized probability vector with temperature `T` applied.
+
+        Logits: `softmax(z / T)`. Probabilities: `p^(1/T)` renormalized, which is
+        exactly `softmax(log p / T)`; identity when `T == 1`.
+        """
+        temp = max(float(self.cfg.temperature), 1e-4)
+        if probs is None:
+            if logits is None:
+                raise ValueError("Provide either `probs` or `logits`.")
+            z = np.asarray(logits, dtype=np.float64).reshape(-1) / temp
+            z = z - np.max(z)
+            e = np.exp(z)
+            return e / np.sum(e)
+        p = np.asarray(probs, dtype=np.float64).reshape(-1)
+        p = np.clip(p, 1e-8, 1.0)
+        p = p / np.sum(p)
+        if abs(temp - 1.0) > 1e-9:
+            z = np.log(p) / temp
+            z = z - np.max(z)
+            p = np.exp(z)
+            p = p / np.sum(p)
+        return p
+
+    def _purge_stale_ids(self, sids: Sequence[Any]) -> None:
+        """Drop per-source state for ids no longer present (caller holds lock)."""
+        live = set(sids)
+        for table in (self.ema_by_id, self.current_gains_by_id, self.target_gains_by_id, self.gain_db_by_id):
+            for sid in [s for s in table if s not in live]:
+                del table[sid]
+        if self._pending_source_id is not None and self._pending_source_id not in live:
+            self._pending_source_id = None
+            self._pending_count = 0
+            self._switch_req_active = False
+        if self.active_source_id is not None and self.active_source_id not in live:
+            self.active_source_id = None
+
+    def _apply_gain_policy(
+        self,
+        sids: list[Any],
+        p: np.ndarray,
+        ema_vec: np.ndarray,
+        conf_level: float,
+        norm_cert: float,
+        dt: float,
+    ) -> tuple[float, float]:
+        """Controller A policy: hysteresis + continuous confidence->dB map.
+
+        Sets `target_gains_by_id` and `active_source_id`; returns `(tgt_db, comp_db)`.
+        When `K_t == 1` or `conf_level <= 0.0`, commands 0.0 dB (neutral) for all sources.
+        """
+        if len(sids) < 2 or conf_level <= 0.0:
+            self.n_low_conf_neutral += 1
+            self._pending_source_id = None
+            self._pending_count = 0
+            self._switch_req_active = False
+            self.active_source_id = None
+            for sid in sids:
+                self.target_gains_by_id[sid] = 1.0
+            return 0.0, 0.0
+
+        top_sid = sids[int(np.argmax(ema_vec))]
+        if self.active_source_id == top_sid:
+            self._pending_source_id = None
+            self._pending_count = 0
+            self._switch_req_active = False
+        else:
+            if self._pending_source_id == top_sid:
+                self._pending_count += 1
+                self._elapsed_since_switch_req += dt
+            else:
+                self._pending_source_id = top_sid
+                self._pending_count = 1
+                self._elapsed_since_switch_req = dt
+                self._switch_req_active = True
+
+            if self._pending_count >= int(self.cfg.hysteresis_updates):
+                if self.active_source_id is not None:
+                    self.source_switch_count += 1
+                if self._switch_req_active:
+                    self.switching_latencies.append(self._elapsed_since_switch_req)
+                self.active_source_id = top_sid
+                self._pending_source_id = None
+                self._pending_count = 0
+                self._switch_req_active = False
+
+        if self.active_source_id in sids:
+            tgt_db, comp_db = self._interpolate_gains_db(conf_level)
+            tgt_lin = float(db_to_linear(tgt_db))
+            comp_lin = float(db_to_linear(comp_db))
+            for sid in sids:
+                self.target_gains_by_id[sid] = tgt_lin if sid == self.active_source_id else comp_lin
+            return tgt_db, comp_db
+        for sid in sids:
+            self.target_gains_by_id[sid] = 1.0
+        return 0.0, 0.0
+
     def update_attention(
         self,
         probs: np.ndarray | None = None,
@@ -171,23 +284,19 @@ class ConfidenceAwareAudioController:
         has_doa: bool = True,
         sensor_valid: bool = True,
     ) -> dict[str, Any]:
-        """Update time-aware EMA state & target gains from latest calibrated model output."""
-        if probs is None:
-            if logits is None:
-                raise ValueError("Provide either `probs` or `logits`.")
-            z = np.asarray(logits, dtype=np.float64).reshape(-1) / max(float(self.cfg.temperature), 1e-4)
-            z = z - np.max(z)
-            e = np.exp(z)
-            p = e / np.sum(e)
-        else:
-            p = np.asarray(probs, dtype=np.float64).reshape(-1)
-            p = np.clip(p, 1e-8, 1.0)
-            p = p / np.sum(p)
+        """Update time-aware EMA state & target gains from latest calibrated model output.
+
+        `source_ids` may change between calls (dynamic `K_t`): state for ids that
+        disappeared is purged and `active_source_id` is cleared if it vanished.
+        """
+        p = self._to_probs(probs, logits)
 
         k = len(p)
         sids = list(source_ids) if source_ids is not None else list(range(k))
         if len(sids) != k:
             raise ValueError(f"source_ids length ({len(sids)}) != probs length ({k})")
+        if len(set(sids)) != k:
+            raise ValueError("source_ids must be unique")
 
         dt = max(float(delta_t), 1e-4)
         alpha = 1.0 - math.exp(-dt / max(float(self.cfg.tau_sec), 1e-4))
@@ -199,16 +308,15 @@ class ConfidenceAwareAudioController:
             if not sensor_valid:
                 self.n_invalid_sensor += 1
 
+            self._purge_stale_ids(sids)
             self.source_ids = list(sids)
-            # Reconcile EMA & gain maps for current candidate IDs
             new_ema: dict[Any, float] = {}
             for idx, sid in enumerate(sids):
                 prev = self.ema_by_id.get(sid, 1.0 / k)
                 new_ema[sid] = (1.0 - alpha) * prev + alpha * float(p[idx])
-                if sid not in self.current_gains_by_id:
-                    self.current_gains_by_id[sid] = 1.0
-                if sid not in self.target_gains_by_id:
-                    self.target_gains_by_id[sid] = 1.0
+                self.current_gains_by_id.setdefault(sid, 1.0)
+                self.target_gains_by_id.setdefault(sid, 1.0)
+                self.gain_db_by_id.setdefault(sid, 0.0)
 
             ema_vec = np.array([new_ema[sid] for sid in sids], dtype=np.float64)
             ema_vec = ema_vec / np.sum(ema_vec)
@@ -218,51 +326,7 @@ class ConfidenceAwareAudioController:
             conf_level, margin, norm_cert = self._compute_confidence_level(ema_vec)
             prev_targets = np.array([self.target_gains_by_id[sid] for sid in sids], dtype=np.float64)
 
-            if conf_level <= 0.0:
-                self.n_low_conf_neutral += 1
-                self._pending_source_id = None
-                self._pending_count = 0
-                self._switch_req_active = False
-                self.active_source_id = None
-                tgt_db, comp_db = 0.0, 0.0
-                for sid in sids:
-                    self.target_gains_by_id[sid] = 1.0
-            else:
-                top_sid = sids[int(np.argmax(ema_vec))]
-                if self.active_source_id == top_sid:
-                    self._pending_source_id = None
-                    self._pending_count = 0
-                    self._switch_req_active = False
-                else:
-                    if self._pending_source_id == top_sid:
-                        self._pending_count += 1
-                        self._elapsed_since_switch_req += dt
-                    else:
-                        self._pending_source_id = top_sid
-                        self._pending_count = 1
-                        self._elapsed_since_switch_req = dt
-                        self._switch_req_active = True
-
-                    if self._pending_count >= int(self.cfg.hysteresis_updates):
-                        if self.active_source_id is not None:
-                            self.source_switch_count += 1
-                        if self._switch_req_active:
-                            self.switching_latencies.append(self._elapsed_since_switch_req)
-                        self.active_source_id = top_sid
-                        self._pending_source_id = None
-                        self._pending_count = 0
-                        self._switch_req_active = False
-
-                if self.active_source_id in sids:
-                    tgt_db, comp_db = self._interpolate_gains_db(conf_level)
-                    tgt_lin = float(db_to_linear(tgt_db))
-                    comp_lin = float(db_to_linear(comp_db))
-                    for sid in sids:
-                        self.target_gains_by_id[sid] = tgt_lin if sid == self.active_source_id else comp_lin
-                else:
-                    tgt_db, comp_db = 0.0, 0.0
-                    for sid in sids:
-                        self.target_gains_by_id[sid] = 1.0
+            tgt_db, comp_db = self._apply_gain_policy(sids, p, ema_vec, conf_level, norm_cert, dt)
 
             new_targets = np.array([self.target_gains_by_id[sid] for sid in sids], dtype=np.float64)
             if np.max(np.abs(new_targets - prev_targets)) > 1e-4:
@@ -272,6 +336,7 @@ class ConfidenceAwareAudioController:
             self.applied_competitor_gains_db.append(comp_db)
 
             return {
+                "controller_mode": self.controller_mode,
                 "ema_probs": ema_vec.copy(),
                 "ema_alpha_used": alpha,
                 "source_ids": list(sids),
@@ -292,7 +357,12 @@ class ConfidenceAwareAudioController:
         *,
         source_ids: Sequence[Any] | None = None,
     ) -> np.ndarray:
-        """Mix `(K, N_samples)` candidate audio frames smoothly mapped by `source_ids`."""
+        """Mix `(K, N_samples)` candidate audio frames smoothly mapped by `source_ids`.
+
+        Loudness: `sum_k g_k s_k / K_ref` with a *fixed* `cfg.mix_reference_k`
+        (not the instantaneous row count), so arrivals/departures do not jump the
+        output level; the tanh limiter bounds the peak at `cfg.safety_peak`.
+        """
         t0 = time.perf_counter()
         frames = np.asarray(candidate_frames, dtype=np.float64)
         if frames.ndim != 2:
@@ -316,7 +386,7 @@ class ConfidenceAwareAudioController:
             for idx, sid in enumerate(sids):
                 self.current_gains_by_id[sid] = float(gain_traj[idx, -1])
 
-        mixed = np.sum(frames * gain_traj, axis=0) / max(float(k), 1.0)
+        mixed = np.sum(frames * gain_traj, axis=0) / max(float(self.cfg.mix_reference_k), 1.0)
         peak = float(self.cfg.safety_peak)
         limiter_active = bool(np.any(np.abs(mixed) > 0.5 * peak))
         clipped_n = int(np.sum(np.abs(mixed) > peak))
@@ -354,3 +424,89 @@ class ConfidenceAwareAudioController:
                 "p95_switching_latency": float(np.percentile(lats, 95.0)) if len(lats) else 0.0,
                 "mean_audio_processing_ms": float(np.mean(self.audio_processing_times_ms)) if self.audio_processing_times_ms else 0.0,
             }
+
+class HeintzAudioController(ConfidenceAwareAudioController):
+    """Controller B: Heintz et al. (EUSIPCO 2024) chance-centred gain rule.
+
+    ENGINEERING ADAPTATION (not a reproduction of the paper's system): the
+    chance-centred step ``delta_k = (1 / N_step) * (p_k - 1 / K_t)`` is
+    accumulated per source in the bounded dB domain,
+
+        G_k <- clip(G_k + dG_max * delta_k, gain_min_db, gain_max_db),
+        dG_max = gain_max_db - gain_min_db,  N_step = max(1, horizon / delta_t),
+
+    with no switch hysteresis. ``1 / K_t`` adapts instantly to arrival/departure;
+    new sources start at 0 dB, departed sources are purged. ``K_t == 1`` -> 0 dB.
+    Drive uses the temperature-scaled instantaneous probabilities (not the EMA).
+    """
+
+    controller_mode = "B_heintz"
+
+    def _drive_scale(self, norm_cert: float) -> float:
+        return 1.0
+
+    def _decay(self) -> float:
+        return 0.0
+
+    def _apply_gain_policy(self, sids, p, ema_vec, conf_level, norm_cert, dt):  # noqa: D401
+        k = len(sids)
+        gmin, gmax = float(self.cfg.gain_min_db), float(self.cfg.gain_max_db)
+        if norm_cert < float(self.cfg.min_norm_certainty):
+            self.n_low_conf_neutral += 1
+        if k < 2:
+            for sid in sids:
+                self.gain_db_by_id[sid] = 0.0
+                self.target_gains_by_id[sid] = 1.0
+            self.active_source_id = None
+            return 0.0, 0.0
+
+        n_step = max(1.0, float(self.cfg.heintz_horizon_sec) / dt)
+        delta = (np.asarray(p, dtype=np.float64) - 1.0 / k) / n_step
+        scale = self._drive_scale(norm_cert)
+        beta = self._decay()
+        gains = np.empty(k, dtype=np.float64)
+        for idx, sid in enumerate(sids):
+            g_prev = self.gain_db_by_id.get(sid, 0.0)
+            g_new = g_prev + (gmax - gmin) * scale * float(delta[idx]) - beta * g_prev
+            g_new = float(np.clip(g_new, gmin, gmax))
+            self.gain_db_by_id[sid] = g_new
+            self.target_gains_by_id[sid] = float(db_to_linear(g_new))
+            gains[idx] = g_new
+
+        top = int(np.argmax(gains))
+        new_active = sids[top] if gains[top] > float(self.cfg.heintz_active_margin_db) else None
+        if new_active is not None and self.active_source_id is not None and new_active != self.active_source_id:
+            self.source_switch_count += 1
+        self.active_source_id = new_active
+        return float(np.max(gains)), float(np.min(gains))
+
+
+class HybridHeintzAudioController(HeintzAudioController):
+    """Controller C: certainty-modulated Heintz drive with decay (engineering adaptation).
+
+        G_k <- clip(G_k + dG_max * C * delta_k - beta * G_k, gain_min_db, gain_max_db)
+
+    ``C = 1 - H(p_ema) / log K_t`` scales the chance-centred drive; ``beta``
+    (`cfg.hybrid_decay_beta`, per update) relaxes gains toward 0 dB under sustained
+    low certainty. Threshold-free: no hysteresis or discrete switch.
+    """
+
+    controller_mode = "C_hybrid"
+
+    def _drive_scale(self, norm_cert: float) -> float:
+        return float(np.clip(norm_cert, 0.0, 1.0))
+
+    def _decay(self) -> float:
+        return float(np.clip(self.cfg.hybrid_decay_beta, 0.0, 1.0))
+
+
+def make_audio_controller(mode: str, cfg: AudioControllerConfig | None = None) -> ConfidenceAwareAudioController:
+    """Factory: ``A_conf`` | ``B_heintz`` | ``C_hybrid``."""
+    table = {
+        "A_conf": ConfidenceAwareAudioController,
+        "B_heintz": HeintzAudioController,
+        "C_hybrid": HybridHeintzAudioController,
+    }
+    if mode not in table:
+        raise ValueError(f"Unknown controller mode {mode!r}; expected one of {sorted(table)}")
+    return table[mode](cfg)
