@@ -147,6 +147,30 @@ def test_speaker_switch_flushes_buffers_and_prevents_bleed():
     assert vad.is_speech(np.full((320,), 0.2, dtype=np.float32))[0] is True
 
 
+def test_switch_hysteresis_ignores_brief_wobble():
+    asr = _ScriptedASR(["hello world"])
+    mt = _MockMT()
+    tts = _MockTTS()
+    eng = CausalStreamingS2STEngine(
+        vad=_AlwaysSpeechVAD(),
+        asr=asr,
+        mt=mt,
+        tts=tts,
+        cfg=S2STConfig(min_confidence=0.05, switch_hysteresis_ms=200.0),
+    )
+    frame = np.full((320,), 0.1, dtype=np.float32)  # 20 ms
+    # Lock on sep_0 for 100 ms
+    for k in range(5):
+        eng.step_frame(frame, chosen_speaker="sep_0", confidence_level=0.8, t_ms=(k + 1) * 20.0)
+    # Brief 60 ms wobble to sep_1 (< 200 ms hysteresis) -> should NOT flush
+    for k in range(3):
+        eng.step_frame(frame, chosen_speaker="sep_1", confidence_level=0.8, t_ms=100.0 + (k + 1) * 20.0)
+    assert eng.switch_flushes == 0
+    # Back to sep_0
+    eng.step_frame(frame, chosen_speaker="sep_0", confidence_level=0.8, t_ms=180.0)
+    assert eng.switch_flushes == 0
+
+
 def test_s2st_integrates_into_script_71_e2e(tmp_path: Path):
     import torch
     from src.models.dynamic_candidate_aad import DynamicCandidateAADNet

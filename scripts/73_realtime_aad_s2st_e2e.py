@@ -25,10 +25,12 @@ from src.deployment.neural_separator import (
 )
 from src.deployment.realtime_s2st import (
     CausalStreamingS2STEngine,
+    EdgeNeuralTTS,
     EnergyCausalVAD,
     FasterWhisperStreamingASR,
     MarianTransformersMT,
     MmsVitsTTS,
+    NllbTransformersMT,
     S2STConfig,
     SileroCausalVAD,
 )
@@ -41,13 +43,16 @@ def build_fast_s2st_engine(
     *,
     tgt_lang: str = "es",
     whisper_model: str = "base.en",
+    mt_backend: str = "nllb",
+    tts_backend: str = "edge",
     device: str = "cuda",
     use_silero_vad: bool = True,
-    wait_k_words: int = 3,
+    wait_k_words: int = 5,
     decode_interval_ms: float = 240.0,
-    duck_orig_gain: float = 0.25,
+    switch_hysteresis_ms: float = 600.0,
+    duck_orig_gain: float = 0.20,
 ) -> CausalStreamingS2STEngine:
-    """Construct the fastest local cascading S2ST engine for T4/laptop."""
+    """Construct a high-quality, continuous, low-latency S2ST engine for T4/laptop."""
     if use_silero_vad:
         try:
             vad = SileroCausalVAD(device="cpu")
@@ -57,11 +62,23 @@ def build_fast_s2st_engine(
         vad = EnergyCausalVAD()
 
     asr = FasterWhisperStreamingASR(model_size=whisper_model, device=device, language="en")
-    mt = MarianTransformersMT(src_lang="en", tgt_lang=tgt_lang, device=device)
-    tts = MmsVitsTTS(tgt_lang=tgt_lang, device=device)
+    if mt_backend == "nllb":
+        mt = NllbTransformersMT(src_lang="en", tgt_lang=tgt_lang, device=device)
+    else:
+        mt = MarianTransformersMT(src_lang="en", tgt_lang=tgt_lang, device=device)
+
+    mms_tts = MmsVitsTTS(tgt_lang=tgt_lang, device=device, target_rms=0.10)
+    if tts_backend == "edge":
+        tts = EdgeNeuralTTS(tgt_lang=tgt_lang, target_rms=0.10, fallback_tts=mms_tts)
+    else:
+        tts = mms_tts
+
     cfg = S2STConfig(
+        min_confidence=0.05,
         wait_k_words=int(wait_k_words),
         decode_interval_ms=float(decode_interval_ms),
+        switch_hysteresis_ms=float(switch_hysteresis_ms),
+        vad_silence_hang_ms=350.0,
         duck_orig_gain=float(duck_orig_gain),
     )
     return CausalStreamingS2STEngine(vad=vad, asr=asr, mt=mt, tts=tts, cfg=cfg)
@@ -75,8 +92,11 @@ def main() -> int:
     ap.add_argument("--target-idx", type=int, default=2)
     ap.add_argument("--tgt-lang", default="es")
     ap.add_argument("--whisper-model", default="base.en")
-    ap.add_argument("--wait-k", type=int, default=3)
-    ap.add_argument("--duck-gain", type=float, default=0.25)
+    ap.add_argument("--mt-backend", choices=["nllb", "marian"], default="nllb")
+    ap.add_argument("--tts-backend", choices=["edge", "mms"], default="edge")
+    ap.add_argument("--wait-k", type=int, default=5)
+    ap.add_argument("--switch-hysteresis-ms", type=float, default=600.0)
+    ap.add_argument("--duck-gain", type=float, default=0.20)
     ap.add_argument("--hf-root", type=Path, default=Path("/kaggle/working/hf_maestro_raw_cache"))
     ap.add_argument("--h1b-dir", type=Path, required=True)
     ap.add_argument("--selector-dir", type=Path, required=True)
@@ -116,8 +136,11 @@ def main() -> int:
     s2st = build_fast_s2st_engine(
         tgt_lang=args.tgt_lang,
         whisper_model=args.whisper_model,
+        mt_backend=args.mt_backend,
+        tts_backend=args.tts_backend,
         device=args.device,
         wait_k_words=args.wait_k,
+        switch_hysteresis_ms=args.switch_hysteresis_ms,
         duck_orig_gain=args.duck_gain,
     )
     res = s71.run_realtime_neural_aad_e2e(
