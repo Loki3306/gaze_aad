@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
+s70 = importlib.import_module("scripts.70_step1b_2mic_beamformer_e2e")
 from src.deployment.audio_controller import compute_si_sdr_db
 from src.deployment.audio_renderer import MonoExtractionBoundary, RendererConfig, StreamMixerRenderer
 from src.deployment.audio_source_manager import SourceDetection
@@ -113,9 +114,9 @@ def run_realtime_neural_aad_e2e(
     hops_every_ticks = max(1, int(round((hop_sec * 1000.0) / frame_ms)))
 
     # Pure permutation-equivariant EEG-audio + neural separation: DOA disabled (has_doa=False)
-    # so AAD relies on EEG-to-separated-stream coupling without needing speaker positions.
+    # so AAD relies on EEG-to-separated-stream coupling; confidence=0.5 keeps tracks alive in AudioSourceManager.
     dummy_dets = [
-        SourceDetection(direction=np.array([0.0, 0.0, 1.0]), confidence=0.0, stream_id=f"sep_{k}", source_id=f"sep_{k}")
+        SourceDetection(direction=np.array([0.0, 0.0, 1.0]), confidence=0.5, stream_id=f"sep_{k}", source_id=f"sep_{k}")
         for k in range(n_sources)
     ]
 
@@ -175,15 +176,10 @@ def run_realtime_neural_aad_e2e(
             )
             if res.get("warmed_up"):
                 hop_timeline.append(res)
-                probs = np.asarray(res["probs"][:n_sources], dtype=np.float64)
-                top_k = int(np.argmax(probs))
-                sp = np.sort(probs)
-                margin = float(sp[-1] - sp[-2]) if len(sp) >= 2 else float(sp[-1])
-                if margin >= 0.05:
-                    cur_gains = {
-                        f"sep_{k}": (10.0 ** (4.0 / 20.0) if k == top_k else 10.0 ** (-14.0 / 20.0))
-                        for k in range(n_sources)
-                    }
+                # Use ConfidenceAwareAudioController's continuous, confidence-aware gains (grows/lessens with margin & certainty)
+                tg = res.get("target_gains_lin") or {}
+                if tg:
+                    cur_gains = {f"sep_{k}": float(tg.get(f"sep_{k}", 1.0)) for k in range(n_sources)}
                 else:
                     cur_gains = {f"sep_{k}": 1.0 for k in range(n_sources)}
 
@@ -197,12 +193,14 @@ def run_realtime_neural_aad_e2e(
     enh_act = np.concatenate(enh_chunks[act_tk:])
     raw_act = np.concatenate(raw_chunks[act_tk:])
     tgt_act = np.concatenate(tgt_chunks[act_tk:])
-    si_raw = compute_si_sdr_db(raw_act, tgt_act)
-    si_enh = compute_si_sdr_db(enh_act, tgt_act)
+    si_raw = s70._lag_aligned_si_sdr_db(raw_act, tgt_act)
+    si_enh = s70._lag_aligned_si_sdr_db(enh_act, tgt_act)
 
     if save_wav:
         import soundfile as sf
 
+        sf.write(str(out_dir / "raw_mix_30s.wav"), np.concatenate(raw_chunks), 16000)
+        sf.write(str(out_dir / "neural_aad_enhanced_30s.wav"), np.concatenate(enh_chunks), 16000)
         sf.write(str(out_dir / "raw_mix_active.wav"), raw_act, 16000)
         sf.write(str(out_dir / "neural_aad_enhanced_active.wav"), enh_act, 16000)
         sf.write(str(out_dir / "target_active.wav"), tgt_act, 16000)
