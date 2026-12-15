@@ -289,8 +289,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    selector = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=False)
     sd = torch.load(args.selector_ckpt, map_location="cpu", weights_only=True)
+    if isinstance(sd, dict) and "state_dict" in sd:
+        sd = sd["state_dict"]
+    # Auto-detect whether checkpoint was trained with DualPathCausalIMUTCN encoder
+    imu_w = sd.get("imu_scorer.0.weight") if isinstance(sd, dict) else None
+    use_imu_encoder = bool(imu_w is not None and imu_w.shape[1] > 7)
+    selector = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=use_imu_encoder)
     selector.load_state_dict(sd, strict=False)
     selector.eval()
 

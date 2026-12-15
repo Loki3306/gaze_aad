@@ -388,6 +388,37 @@ def load_real_controls_bundle(
             "Real-audio evaluation requires --audio-dir pointing to MAESTRO per-speaker .flac tracks "
             "(or pass --synthetic-smoke for local CI verification only)."
         )
+    flac_files = sorted(Path(audio_dir).glob("*.flac"))
+    if len(flac_files) < k_cand:
+        raise FileNotFoundError(
+            f"Expected at least {k_cand} .flac files in {audio_dir}, found {len(flac_files)}."
+        )
+    import soundfile as sf
+
+    loaded_tracks: list[np.ndarray] = []
+    sr_real = 16000
+    for fp in flac_files[:k_cand]:
+        wav, sr_i = sf.read(str(fp), dtype="float32", always_2d=False)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        sr_real = int(sr_i)
+        loaded_tracks.append(wav.astype(np.float32))
+    min_len = min(len(w) for w in loaded_tracks)
+    seg_len = min(min_len, sr_real * 2)  # 2-second segment per control window for fast audio checks
+    n_audio_wins = min(n_windows, max(1, min_len // seg_len))
+    for wi in range(n_audio_wins):
+        start = wi * seg_len
+        streams.append({f"spk_{k}": loaded_tracks[k][start : start + seg_len] for k in range(k_cand)})
+    # Subsample metadata/logits to match available real-audio segments when audio_dir holds a single trial
+    if n_audio_wins < n_windows:
+        ea_logits = ea_logits[:n_audio_wins]
+        rel_feats = rel_feats[:n_audio_wins]
+        cand_mask = cand_mask[:n_audio_wins]
+        target_idx = target_idx[:n_audio_wins]
+        subject_ids = subject_ids[:n_audio_wins]
+        trial_ids = trial_ids[:n_audio_wins]
+        source_ids = source_ids[:n_audio_wins]
+        n_windows = n_audio_wins
 
     return {
         "mode": "real_audio",
