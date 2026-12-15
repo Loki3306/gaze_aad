@@ -102,21 +102,23 @@ class RawDynamicAADPipeline:
         device: str | torch.device = "cpu",
         window_samples_64hz: int = 640,
         include_gaze_free_yaw: bool = False,
+        n_audio_streams: int = 4,
     ) -> None:
         self.device = torch.device(device)
         self.ref_model = ref_model.to(self.device).eval()
         self.runtime = runtime
         self.window_samples = int(window_samples_64hz)
         self.include_gaze_free_yaw = bool(include_gaze_free_yaw)
+        self.n_audio_streams = int(n_audio_streams)
 
         self.eeg_prep = StatefulCausalEEGPreprocessor(eeg_channels)
-        self.aud_prep = StatefulCausalGammatonePreprocessor()
+        self.aud_prep = StatefulCausalGammatonePreprocessor(n_streams=self.n_audio_streams)
         self.imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True)
         self.gaze_tracker = CausalZOHGazeTracker()
 
         cap = max(self.window_samples * 2, 1280)
         self.eeg_ring = RingBuffer2D(capacity=cap, n_channels=6, dtype=np.float32)
-        self.aud_rings = [RingBuffer2D(capacity=cap, n_channels=8, dtype=np.float32) for _ in range(4)]
+        self.aud_rings = [RingBuffer2D(capacity=cap, n_channels=8, dtype=np.float32) for _ in range(self.n_audio_streams)]
 
         self._last_hop_end_64 = 0
         self._eeg_dsp_ms_accum = 0.0
@@ -144,7 +146,7 @@ class RawDynamicAADPipeline:
             return
         with torch.no_grad():
             e = torch.zeros((1, self.window_samples, 6), dtype=torch.float32, device=self.device)
-            a = [torch.zeros((1, self.window_samples, 8), dtype=torch.float32, device=self.device) for _ in range(4)]
+            a = [torch.zeros((1, self.window_samples, 8), dtype=torch.float32, device=self.device) for _ in range(self.n_audio_streams)]
             _ = self.ref_model.forward_candidate_coupling(e, a)
             torch.cuda.synchronize(self.device)
 
@@ -229,8 +231,8 @@ class RawDynamicAADPipeline:
         aud_raw_ws = [r.read_window_ending_at(end_64, self.window_samples) for r in self.aud_rings]
         aud_news = [r.read_window_ending_at(end_64, min(new_samples, self.window_samples)) for r in self.aud_rings]
         aud_norm_ws = self.aud_prep.finalize_candidate_windows(aud_raw_ws, new_hops_ktm=aud_news)
-        k_act = len(detections) if (detections and 1 <= len(detections) <= 4) else None
-        _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(4, dtype=np.int64), active_k=k_act)
+        k_act = len(detections) if (detections and 1 <= len(detections) <= self.n_audio_streams) else None
+        _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(self.n_audio_streams, dtype=np.int64), active_k=k_act)
         aud_fin_ms = (time.perf_counter() - t0) * 1000.0
 
         # 2. Snapshot Gaze + IMU 10s causal windows
@@ -262,7 +264,7 @@ class RawDynamicAADPipeline:
         # 3. Frozen RefCAADModel pure couple_logits (include_spatial_head=False)
         t0 = time.perf_counter()
         eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
-        aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(4)]
+        aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(self.n_audio_streams)]
         with torch.no_grad():
             s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
         ref_caad_ms = (time.perf_counter() - t0) * 1000.0
