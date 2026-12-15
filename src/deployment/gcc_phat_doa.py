@@ -23,15 +23,15 @@ class GCCPhatConfig:
     speed_of_sound_mps: float = 343.0
     n_fft: int = 512
     hop_samples: int = 160
-    ema_alpha: float = 0.92
+    ema_alpha: float = 0.96
     f_min_hz: float = 200.0
     f_max_hz: float = 5500.0
     az_min_deg: float = -85.0
     az_max_deg: float = 85.0
     az_step_deg: float = 1.5
     max_sources: int = 6
-    min_sep_deg: float = 22.0
-    min_peak_ratio: float = 0.25
+    min_sep_deg: float = 20.0
+    min_peak_ratio: float = 0.15
     energy_gate_rms: float = 1e-4
 
 
@@ -117,7 +117,6 @@ class CausalGCCPhatDOA:
                 if len(chosen) >= int(self.cfg.max_sources):
                     break
 
-        chosen.sort(key=lambda idx: float(az_grid[idx]))
         dets: list[SourceDetection] = []
         for idx in chosen:
             az = float(az_grid[idx])

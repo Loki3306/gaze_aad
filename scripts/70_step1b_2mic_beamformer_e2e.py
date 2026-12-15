@@ -45,6 +45,27 @@ def _dir_to_az_deg(direction: np.ndarray) -> float:
     return float(math.degrees(math.atan2(float(direction[0]), float(direction[2]))))
 
 
+def _lag_aligned_si_sdr_db(est: np.ndarray, ref: np.ndarray, max_lag: int = 512) -> float:
+    """Compute SI-SDR after compensating causal array + STFT group delay (<= max_lag)."""
+    e = np.asarray(est, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    n = min(len(e), len(r))
+    if n <= max_lag * 2:
+        return compute_si_sdr_db(e[:n], r[:n])
+    # Cross-correlate a 4 s slice to find exact causal integer delay d >= 0 where e[d:] ~ r[:-d]
+    s_len = min(n - max_lag, 64000)
+    r_sl = r[:s_len] - np.mean(r[:s_len])
+    best_lag = 0
+    best_corr = -1e18
+    for lag in range(0, max_lag + 1):
+        e_sl = e[lag : lag + s_len] - np.mean(e[lag : lag + s_len])
+        c = float(np.dot(e_sl, r_sl))
+        if abs(c) > best_corr:
+            best_corr = abs(c)
+            best_lag = lag
+    return compute_si_sdr_db(e[best_lag:n], r[: n - best_lag])
+
+
 def run_step1b_2mic_e2e(
     *,
     ref_model: RefCAADModel,
@@ -175,11 +196,19 @@ def run_step1b_2mic_e2e(
         if (tk + 1) % hops_every_ticks == 0:
             dets = doa.detect_sources()
             if len(dets) >= 2:
-                # Pad/trim to k_src for consistent candidate-bank size
-                est = [_dir_to_az_deg(d.direction) for d in dets[:k_src]]
-                while len(est) < k_src:
-                    est.append(cand_azs_est[len(est)])
-                cand_azs_est = est
+                # Match each new detection to its closest existing slot to prevent duplicate angles
+                new_azs = [_dir_to_az_deg(d.direction) for d in dets]
+                updated = list(cand_azs_est)
+                used: set[int] = set()
+                for k in range(k_src):
+                    avail = [j for j in range(len(new_azs)) if j not in used]
+                    if not avail:
+                        break
+                    best_j = min(avail, key=lambda j: abs(new_azs[j] - updated[k]))
+                    if abs(new_azs[best_j] - updated[k]) <= 25.0:
+                        updated[k] = new_azs[best_j]
+                        used.add(best_j)
+                cand_azs_est = updated
             if not dets:
                 dets = []
 
@@ -191,17 +220,19 @@ def run_step1b_2mic_e2e(
             )
             if res.get("warmed_up"):
                 hop_timeline.append(res)
-                chosen = res.get("chosen_speaker")
-                chosen_tr = runtime.source_manager.get_by_source_id(chosen) if chosen is not None else None
-                if chosen_tr is not None:
-                    probs = np.asarray(res["probs"][:k_src], dtype=np.float64)
-                    sp = np.sort(probs)
-                    margin = float(sp[-1] - sp[-2]) if len(sp) >= 2 else float(sp[-1])
+                # Steer beamformer using highest-probability active track whenever margin >= 0.05
+                probs = np.asarray(res["probs"][:k_src], dtype=np.float64)
+                sp = np.sort(probs)
+                margin = float(sp[-1] - sp[-2]) if len(sp) >= 2 else float(sp[-1])
+                top_sid = f"src_{int(np.argmax(probs))}"
+                chosen = res.get("chosen_speaker") or top_sid
+                chosen_tr = runtime.source_manager.get_by_source_id(chosen)
+                if chosen_tr is not None and margin >= 0.05:
                     current_target_az = _dir_to_az_deg(chosen_tr.direction)
                     current_comp_azs = [
                         _dir_to_az_deg(tr.direction) for tr in runtime.source_manager.tracks() if tr.source_id != chosen
                     ]
-                    current_beam_strength = float(np.clip((margin - 0.10) / 0.30, 0.35, 1.0))
+                    current_beam_strength = float(np.clip((margin - 0.05) / 0.25, 0.45, 1.0))
                 else:
                     current_target_az = None
                     current_comp_azs = []
@@ -217,8 +248,8 @@ def run_step1b_2mic_e2e(
     enh_act = np.concatenate(enh_chunks[act_tk:])
     raw_act = np.concatenate(raw_omni_chunks[act_tk:])
     tgt_act = np.concatenate(tgt_chunks[act_tk:])
-    si_raw = compute_si_sdr_db(raw_act, tgt_act)
-    si_enh = compute_si_sdr_db(enh_act, tgt_act)
+    si_raw = _lag_aligned_si_sdr_db(raw_act, tgt_act)
+    si_enh = _lag_aligned_si_sdr_db(enh_act, tgt_act)
 
     if save_wav:
         import soundfile as sf
