@@ -150,7 +150,7 @@ def _extract_raw_trial_from_hf(
             eeg_cols.append(col_map[f"CH_{ch}"])
         else:
             raise KeyError(f"Missing EEG channel {ch} in {eeg_pq}: {list(df_eeg.columns)}")
-    eeg_6 = df_eeg[eeg_cols].to_numpy(dtype=np.float32)
+    eeg_6 = np.nan_to_num(df_eeg[eeg_cols].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
     gaze_t = df_gaze["t"].to_numpy(dtype=np.float64)
     gaze_xyz = df_gaze[["gaze3d_x", "gaze3d_y", "gaze3d_z"]].to_numpy(dtype=np.float32)

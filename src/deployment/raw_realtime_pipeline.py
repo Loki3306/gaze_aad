@@ -180,7 +180,10 @@ class RawDynamicAADPipeline:
         vqf = getattr(self.imu_prep, "vqf", None)
         if vqf is not None:
             for ti, ai, gi in zip(t_rel, acc_mps2, gyro_dps):
-                vqf.update(float(ti), np.asarray(ai, dtype=np.float64), np.asarray(gi, dtype=np.float64))
+                ai_arr = np.asarray(ai, dtype=np.float64)
+                gi_arr = np.asarray(gi, dtype=np.float64)
+                if np.isfinite(ti) and np.all(np.isfinite(ai_arr)) and np.all(np.isfinite(gi_arr)):
+                    vqf.update(float(ti), ai_arr, gi_arr)
         ms = (time.perf_counter() - t0) * 1000.0
         self._gaze_imu_dsp_ms_accum += ms
         return ms
@@ -219,6 +222,7 @@ class RawDynamicAADPipeline:
         eeg_raw_w = self.eeg_ring.read_window_ending_at(end_64, self.window_samples)
         eeg_new = self.eeg_ring.read_window_ending_at(end_64, min(new_samples, self.window_samples))
         eeg_norm_w, _ = self.eeg_prep.finalize_window(eeg_raw_w, new_hop_64hz_tc=eeg_new, end_sample_64=end_64)
+        eeg_norm_w = np.nan_to_num(eeg_norm_w, nan=0.0, posinf=0.0, neginf=0.0)
         eeg_fin_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
@@ -232,15 +236,23 @@ class RawDynamicAADPipeline:
         t0 = time.perf_counter()
         g_dir_np, g_val_np = self.gaze_tracker.read_window(end_64, self.window_samples)
         imu_out = self.imu_prep.read_window(end_64, self.window_samples)
-        slow_w = np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32)
-        fast_w = np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32)
+        slow_w = np.nan_to_num(np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        fast_w = np.nan_to_num(np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         has_imu_b = bool(imu_out["has_imu"])
-        ig_rad = np.deg2rad(
-            fast_w[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
-        ).astype(np.float32)
-        ia_mps2 = (
-            fast_w[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)
-        ).astype(np.float32)
+        ig_rad = np.nan_to_num(
+            np.deg2rad(
+                fast_w[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
+            ).astype(np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        ia_mps2 = np.nan_to_num(
+            (fast_w[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)).astype(np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
         iv_np = (slow_w[:, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
         if not has_imu_b:
             iv_np.fill(0.0)
@@ -257,6 +269,8 @@ class RawDynamicAADPipeline:
         # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + HMM + Controller)
         t0 = time.perf_counter()
         omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_b else np.zeros(3, dtype=np.float64)
+        if not np.all(np.isfinite(omega_mean)):
+            omega_mean = np.zeros(3, dtype=np.float64)
         rt_res = self.runtime.step_hop(
             t_rel_sec=float(t_ms) / 1000.0,
             detections=detections,
