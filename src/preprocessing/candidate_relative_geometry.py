@@ -338,3 +338,62 @@ def compute_candidate_relative_sequence(
     if cand_mask is not None:
         seq = seq * cand_mask.unsqueeze(-1).unsqueeze(-1).to(dtype)
     return seq
+
+
+IMU_CANDIDATE_REL_SEQ_CHANNELS: tuple[str, ...] = (
+    "imu_yaw_rate_toward_cand_t",
+    "imu_yaw_rate_toward_cand_abs_t",
+    "imu_delta_yaw_proj_t",
+    "imu_acc_toward_cand_t",
+    "imu_gyro_mag_t",
+    "imu_valid_t",
+)
+
+
+def compute_imu_candidate_relative_sequence(
+    imu_gyro_head: torch.Tensor,
+    imu_acc_head: torch.Tensor,
+    imu_valid: torch.Tensor,
+    cand_dir_head: torch.Tensor,
+    doa_conf: torch.Tensor,
+    *,
+    fs: float = TARGET_FS,
+    stride: int = 4,
+    cand_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute gaze-free, causal, permutation-equivariant IMU-to-candidate sequence `(B, K, 6, T_sub)`."""
+    s = max(1, int(stride))
+    dtype = imu_gyro_head.dtype
+    fs_sub = float(fs) / float(s)
+
+    ig_sub = imu_gyro_head[:, ::s, :]  # (B, T_sub, 3)
+    ia_sub = imu_acc_head[:, ::s, :]   # (B, T_sub, 3)
+    iv_sub = imu_valid[:, ::s].to(dtype)  # (B, T_sub)
+
+    d_norm = torch.linalg.norm(cand_dir_head, dim=-1, keepdim=True).clamp(min=1e-6)
+    d_unit = cand_dir_head / d_norm  # (B, K, 3)
+    doa_c = doa_conf.clamp(0.0, 1.0).unsqueeze(-1)  # (B, K, 1)
+    iv_k = iv_sub.unsqueeze(1) * (doa_c > 0.0).to(dtype) * doa_c  # (B, K, T_sub)
+
+    # 1. Instantaneous horizontal yaw rate toward candidate k: omega_y * d_k_x
+    yaw_rate = ig_sub[:, :, 1].unsqueeze(1) * d_unit[:, :, 0:1] * iv_k  # (B, K, T_sub)
+    yaw_rate_abs = torch.abs(yaw_rate)
+
+    # 2. Causal within-window integrated head turn projected onto candidate azimuth
+    delta_yaw = torch.cumsum((ig_sub[:, :, 1] * iv_sub) / fs_sub, dim=-1).unsqueeze(1)  # (B, 1, T_sub)
+    delta_yaw_proj = (
+        torch.sin(delta_yaw) * d_unit[:, :, 0:1] + (torch.cos(delta_yaw) - 1.0) * d_unit[:, :, 2:3]
+    ) * iv_k
+
+    # 3. Linear acceleration toward candidate k & rotation speed
+    acc_proj = (ia_sub.unsqueeze(1) * d_unit.unsqueeze(2)).sum(dim=-1) * iv_k
+    gyro_mag = torch.linalg.norm(ig_sub, dim=-1).unsqueeze(1) * iv_k
+
+    seq = torch.stack(
+        [yaw_rate, yaw_rate_abs, delta_yaw_proj, acc_proj, gyro_mag, iv_k],
+        dim=2,
+    )
+    seq = torch.nan_to_num(seq, nan=0.0, posinf=0.0, neginf=0.0)
+    if cand_mask is not None:
+        seq = seq * cand_mask.unsqueeze(-1).unsqueeze(-1).to(dtype)
+    return seq

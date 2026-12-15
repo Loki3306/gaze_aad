@@ -44,6 +44,7 @@ from src.preprocessing.candidate_relative_geometry import (
     azimuth_deg_to_head_unit_vec,
     compute_candidate_relative_features,
     compute_candidate_relative_sequence,
+    compute_imu_candidate_relative_sequence,
     extract_headset_gaze_unit_vectors,
 )
 from src.preprocessing.gaze_preprocessing import TARGET_FS
@@ -70,10 +71,11 @@ def _variable_k_mask_and_pad(
     y: torch.Tensor,
     *,
     rel_seq: torch.Tensor | None = None,
+    imu_rel_seq: torch.Tensor | None = None,
     k_max: int = K_MAX_TRAIN,
     k_choices: tuple[int, ...] = K_T_CHOICES,
     full_k_prob: float = 0.5,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Pad K real slots to `k_max` and activate a random K_t per window (target always active)."""
     bsz, n_real, d = rel_feats.shape
     device = rel_feats.device
@@ -89,6 +91,11 @@ def _variable_k_mask_and_pad(
         _, _, c_seq, t_seq = rel_seq.shape
         rs_p = torch.zeros(bsz, k_max, c_seq, t_seq, device=device, dtype=rel_seq.dtype)
         rs_p[:, :n_real] = rel_seq
+    irs_p: torch.Tensor | None = None
+    if imu_rel_seq is not None:
+        _, _, ci_seq, ti_seq = imu_rel_seq.shape
+        irs_p = torch.zeros(bsz, k_max, ci_seq, ti_seq, device=device, dtype=imu_rel_seq.dtype)
+        irs_p[:, :n_real] = imu_rel_seq
 
     # Synthetic distractors cloned from random non-target real slots.
     if k_max > n_real:
@@ -100,6 +107,10 @@ def _variable_k_mask_and_pad(
         if rs_p is not None and rel_seq is not None:
             rs_p[:, n_real:] = torch.gather(
                 rel_seq, 1, pick.unsqueeze(-1).unsqueeze(-1).expand(bsz, k_max - n_real, c_seq, t_seq)
+            )
+        if irs_p is not None and imu_rel_seq is not None:
+            irs_p[:, n_real:] = torch.gather(
+                imu_rel_seq, 1, pick.unsqueeze(-1).unsqueeze(-1).expand(bsz, k_max - n_real, ci_seq, ti_seq)
             )
 
     # Rank slots: target first, then real non-targets, then synthetic distractors.
@@ -116,7 +127,9 @@ def _variable_k_mask_and_pad(
     ea_p = ea_p * mask.to(ea_p.dtype)
     if rs_p is not None:
         rs_p = rs_p * mask.unsqueeze(-1).unsqueeze(-1).to(rs_p.dtype)
-    return ea_p, rel_p, y, mask, rs_p
+    if irs_p is not None:
+        irs_p = irs_p * mask.unsqueeze(-1).unsqueeze(-1).to(irs_p.dtype)
+    return ea_p, rel_p, y, mask, rs_p, irs_p
 
 
 def _permute_and_augment_batch(
@@ -125,18 +138,21 @@ def _permute_and_augment_batch(
     y: torch.Tensor,
     *,
     rel_seq: torch.Tensor | None = None,
+    imu_rel_seq: torch.Tensor | None = None,
     imu_slow: torch.Tensor | None = None,
     imu_fast: torch.Tensor | None = None,
     has_imu: torch.Tensor | None = None,
     dropout_prob: float = 0.25,
     variable_k: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Variable-K_t masking, random slot permutation and independent modality dropout."""
     bsz, n_cand, _ = rel_feats.shape
     device = rel_feats.device
 
     if variable_k:
-        ea_lg, rel_feats, y, mask, rel_seq = _variable_k_mask_and_pad(ea_lg, rel_feats, y, rel_seq=rel_seq)
+        ea_lg, rel_feats, y, mask, rel_seq, imu_rel_seq = _variable_k_mask_and_pad(
+            ea_lg, rel_feats, y, rel_seq=rel_seq, imu_rel_seq=imu_rel_seq
+        )
         n_cand = rel_feats.shape[1]
     else:
         mask = torch.ones(bsz, n_cand, dtype=torch.bool, device=device)
@@ -152,6 +168,12 @@ def _permute_and_augment_batch(
         _, _, c_seq, t_seq = rel_seq.shape
         rs_p = torch.gather(
             rel_seq, 1, perm.unsqueeze(-1).unsqueeze(-1).expand(bsz, n_cand, c_seq, t_seq)
+        ).clone()
+    irs_p: torch.Tensor | None = None
+    if imu_rel_seq is not None:
+        _, _, ci_seq, ti_seq = imu_rel_seq.shape
+        irs_p = torch.gather(
+            imu_rel_seq, 1, perm.unsqueeze(-1).unsqueeze(-1).expand(bsz, n_cand, ci_seq, ti_seq)
         ).clone()
     m_p = torch.gather(mask, 1, perm)
     y_p = inv_perm[torch.arange(bsz, device=device), y]
@@ -182,13 +204,16 @@ def _permute_and_augment_batch(
             rs_p[:, :, 6, :] *= ((1.0 - drop_gaze) * (1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1)
             rs_p[:, :, 7, :] *= ((1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1)
 
+        if irs_p is not None:
+            irs_p *= ((1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1, 1)
+
         if s_p is not None and f_p is not None and hi_p is not None:
             keep_imu_b = (1.0 - drop_imu).view(bsz, 1, 1)
             s_p *= keep_imu_b
             f_p *= keep_imu_b
             hi_p = hi_p & (drop_imu.view(bsz) < 0.5)
 
-    return ea_p, rel_p, y_p, m_p, s_p, f_p, hi_p, rs_p
+    return ea_p, rel_p, y_p, m_p, s_p, f_p, hi_p, rs_p, irs_p
 
 
 def _mask_rel_seq_modality(
@@ -241,6 +266,8 @@ def _train_single_fold(
     variable_k: bool = True,
     rel_seq_all: np.ndarray | None = None,
     use_rel_tcn: bool = False,
+    imu_rel_seq_all: np.ndarray | None = None,
+    use_imu_rel_tcn: bool = False,
 ) -> dict[str, Any]:
     torch.manual_seed(int(seed))
     use_cuda = device.type == "cuda"
@@ -266,6 +293,8 @@ def _train_single_fold(
         dropout=0.2,
         use_rel_tcn=bool(use_rel_tcn and rel_seq_all is not None),
         rel_seq_ch=int(rel_seq_all.shape[2]) if rel_seq_all is not None else 8,
+        use_imu_rel_tcn=bool(use_imu_rel_tcn and imu_rel_seq_all is not None),
+        imu_rel_seq_ch=int(imu_rel_seq_all.shape[2]) if imu_rel_seq_all is not None else 6,
     ).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-3)
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
@@ -281,6 +310,10 @@ def _train_single_fold(
     rs_va = _to(rel_seq_all, va) if rel_seq_all is not None else None
     rs_te = _to(rel_seq_all, te) if rel_seq_all is not None else None
     rs_ca = _to(rel_seq_all, cal) if (rel_seq_all is not None and cal.size) else None
+    irs_tr = _to(imu_rel_seq_all, tr) if imu_rel_seq_all is not None else None
+    irs_va = _to(imu_rel_seq_all, va) if imu_rel_seq_all is not None else None
+    irs_te = _to(imu_rel_seq_all, te) if imu_rel_seq_all is not None else None
+    irs_ca = _to(imu_rel_seq_all, cal) if (imu_rel_seq_all is not None and cal.size) else None
     if use_imu:
         s_tr, f_tr, hi_tr = _to(imu_slow_all, tr), _to(imu_fast_all, tr), _to(has_imu_all, tr)
         s_va, f_va, hi_va = _to(imu_slow_all, va), _to(imu_fast_all, va), _to(has_imu_all, va)
@@ -299,11 +332,12 @@ def _train_single_fold(
         perm = torch.randperm(n_tr, device=device)
         for s in range(0, n_tr, bs):
             idx = perm[s:s + bs]
-            eb, rb, yb, mb, sb, fb, hib, rsb = _permute_and_augment_batch(
+            eb, rb, yb, mb, sb, fb, hib, rsb, irsb = _permute_and_augment_batch(
                 ea_tr[idx],
                 rel_tr[idx],
                 y_tr[idx],
                 rel_seq=rs_tr[idx] if rs_tr is not None else None,
+                imu_rel_seq=irs_tr[idx] if irs_tr is not None else None,
                 imu_slow=s_tr[idx] if s_tr is not None else None,
                 imu_fast=f_tr[idx] if f_tr is not None else None,
                 has_imu=hi_tr[idx] if hi_tr is not None else None,
@@ -311,7 +345,10 @@ def _train_single_fold(
             )
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                out = model(rel_feats=rb, ea_logits=eb, imu_slow=sb, imu_fast=fb, has_imu=hib, cand_mask=mb, rel_seq=rsb)
+                out = model(
+                    rel_feats=rb, ea_logits=eb, imu_slow=sb, imu_fast=fb,
+                    has_imu=hib, cand_mask=mb, rel_seq=rsb, imu_rel_seq=irsb,
+                )
                 loss = F.cross_entropy(out["logits"].float(), yb)  # pure CE on couple_logits path; no KL teacher
             scaler.scale(loss).backward()
             scaler.step(opt)
@@ -319,7 +356,10 @@ def _train_single_fold(
 
         model.eval()
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-            v_out = model(rel_feats=rel_va, ea_logits=ea_va, imu_slow=s_va, imu_fast=f_va, has_imu=hi_va, rel_seq=rs_va)
+            v_out = model(
+                rel_feats=rel_va, ea_logits=ea_va, imu_slow=s_va, imu_fast=f_va,
+                has_imu=hi_va, rel_seq=rs_va, imu_rel_seq=irs_va,
+            )
             v_lg = v_out["logits"].float()
             v_acc = float((torch.argmax(v_lg, dim=-1) == y_va).float().mean().item())
             v_ce = float(F.cross_entropy(v_lg, y_va).item())
@@ -335,13 +375,19 @@ def _train_single_fold(
     t_fit, t_split = 1.0, "none (no calibration_gidx supplied; T=1)"
     if ea_ca is not None:
         with torch.no_grad():
-            c_out = model(rel_feats=rel_ca, ea_logits=ea_ca, imu_slow=s_ca, imu_fast=f_ca, has_imu=hi_ca, rel_seq=rs_ca)
+            c_out = model(
+                rel_feats=rel_ca, ea_logits=ea_ca, imu_slow=s_ca, imu_fast=f_ca,
+                has_imu=hi_ca, rel_seq=rs_ca, imu_rel_seq=irs_ca,
+            )
         t_fit = model.fit_temperature(c_out["logits"], y_ca)
         t_split = "calibration_gidx"
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     with torch.no_grad():
-        te_full = model(rel_feats=rel_te, ea_logits=ea_te, imu_slow=s_te, imu_fast=f_te, has_imu=hi_te, rel_seq=rs_te)
+        te_full = model(
+            rel_feats=rel_te, ea_logits=ea_te, imu_slow=s_te, imu_fast=f_te,
+            has_imu=hi_te, rel_seq=rs_te, imu_rel_seq=irs_te,
+        )
         te_ea_gaze = model(
             rel_feats=_mask_rel_modality(rel_te, keep_gaze=True, keep_imu=False, keep_doa=True),
             ea_logits=ea_te,
@@ -354,6 +400,7 @@ def _train_single_fold(
             imu_fast=f_te,
             has_imu=hi_te,
             rel_seq=_mask_rel_seq_modality(rs_te, keep_gaze=False, keep_imu=True, keep_doa=True),
+            imu_rel_seq=irs_te,
         )
         te_ea_only = model(
             rel_feats=_mask_rel_modality(rel_te, keep_gaze=True, keep_imu=True, keep_doa=False),
@@ -474,6 +521,8 @@ def run_dynamic_candidate_training(
     doa_source_label: str = DOA_SOURCE_LABEL,
     rel_seq: np.ndarray | None = None,
     use_rel_tcn: bool = False,
+    imu_rel_seq: np.ndarray | None = None,
+    use_imu_rel_tcn: bool = False,
 ) -> dict[str, Any]:
     """Train per-fold models on pure `couple_logits` (ea_logits) with no KL teacher."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -490,6 +539,7 @@ def run_dynamic_candidate_training(
             ea_logits, rel_feats, y_all, imu_slow, imu_fast, has_imu, f,
             epochs=epochs, seed=seed + fi * 17, device=dev,
             rel_seq_all=rel_seq, use_rel_tcn=use_rel_tcn,
+            imu_rel_seq_all=imu_rel_seq, use_imu_rel_tcn=use_imu_rel_tcn,
         )
 
     if n_gpus > 1 and len(folds) > 1:
@@ -673,6 +723,8 @@ def main() -> None:
                         help="Include gaze-free horizontal yaw-toward-candidate IMU features (rel_dim=16).")
     parser.add_argument("--use-rel-tcn", action="store_true",
                         help="Enable CandidateRelativeTemporalTCN over temporal candidate-relative gaze+IMU sequence.")
+    parser.add_argument("--use-imu-rel-tcn", action="store_true",
+                        help="Enable gaze-free CandidateRelativeTemporalTCN over IMU-to-candidate yaw/turn/acc sequence.")
     parser.add_argument("--synthetic-smoke", action="store_true")
     args = parser.parse_args()
 
@@ -767,6 +819,25 @@ def main() -> None:
         rel_seq = np.concatenate(chunks, axis=0)
         logger.info("Computed rel_seq shape=%s (%.1f MB)", tuple(rel_seq.shape), rel_seq.nbytes / 1e6)
 
+    imu_rel_seq = None
+    if args.use_imu_rel_tcn and imu_gyro_rad is not None and imu_acc_mps2 is not None and imu_valid is not None:
+        ichunks = []
+        for s0 in range(0, n_win, 1000):
+            s1 = min(n_win, s0 + 1000)
+            ichunks.append(
+                compute_imu_candidate_relative_sequence(
+                    torch.from_numpy(imu_gyro_rad[s0:s1]),
+                    torch.from_numpy(imu_acc_mps2[s0:s1]),
+                    torch.from_numpy(imu_valid[s0:s1]),
+                    torch.from_numpy(c_dirs_b[s0:s1]),
+                    torch.from_numpy(doa_c[s0:s1]),
+                    fs=TARGET_FS,
+                    stride=4,
+                ).numpy()
+            )
+        imu_rel_seq = np.concatenate(ichunks, axis=0)
+        logger.info("Computed imu_rel_seq shape=%s (%.1f MB)", tuple(imu_rel_seq.shape), imu_rel_seq.nbytes / 1e6)
+
     run_dynamic_candidate_training(
         ea_logits=ea_logits,
         rel_feats=rel_feats,
@@ -780,6 +851,8 @@ def main() -> None:
         seed=args.seed,
         rel_seq=rel_seq,
         use_rel_tcn=bool(args.use_rel_tcn),
+        imu_rel_seq=imu_rel_seq,
+        use_imu_rel_tcn=bool(args.use_imu_rel_tcn),
         content_ids=meta["content_id"],
         subject_ids=meta["subject_id"],
         has_gaze_w=(g_val.any(axis=1)),

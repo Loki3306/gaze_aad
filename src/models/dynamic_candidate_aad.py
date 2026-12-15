@@ -22,7 +22,11 @@ import torch.nn.functional as F
 from src.data.imu_sequence_builder import FAST_CHANNELS, SLOW_CHANNELS
 from src.models.imu_dual_path_tcn import CausalConv1dBlock, DualPathCausalIMUTCN
 from src.models.ref_c_aad import RefCAADModel
-from src.preprocessing.candidate_relative_geometry import CANDIDATE_REL_FEATURE_NAMES, CANDIDATE_REL_SEQ_CHANNELS
+from src.preprocessing.candidate_relative_geometry import (
+    CANDIDATE_REL_FEATURE_NAMES,
+    CANDIDATE_REL_SEQ_CHANNELS,
+    IMU_CANDIDATE_REL_SEQ_CHANNELS,
+)
 
 _GAZE_IDX = (0, 1, 2, 3, 4, 5, 11, 12)  # cos_mean..align_stab, gaze_conf, doa_conf
 _IMU_IDX = (6, 7, 8, 9, 10, 12, 13)     # head_motion.., imu_mags, doa_conf, imu_conf
@@ -85,6 +89,8 @@ class DynamicCandidateAADNet(nn.Module):
         eeg_audio_model: RefCAADModel | None = None,
         use_rel_tcn: bool = False,
         rel_seq_ch: int = len(CANDIDATE_REL_SEQ_CHANNELS),
+        use_imu_rel_tcn: bool = False,
+        imu_rel_seq_ch: int = len(IMU_CANDIDATE_REL_SEQ_CHANNELS),
     ) -> None:
         super().__init__()
         self.rel_dim = int(rel_dim)
@@ -93,9 +99,15 @@ class DynamicCandidateAADNet(nn.Module):
         self.imu_embed_dim = int(imu_embed_dim)
         self.eeg_audio_model = eeg_audio_model
         self.use_rel_tcn = bool(use_rel_tcn)
+        self.use_imu_rel_tcn = bool(use_imu_rel_tcn)
         self.rel_tcn: CandidateRelativeTemporalTCN | None = (
             CandidateRelativeTemporalTCN(in_ch=int(rel_seq_ch), hidden_dim=24, dropout=dropout)
             if self.use_rel_tcn
+            else None
+        )
+        self.imu_rel_tcn: CandidateRelativeTemporalTCN | None = (
+            CandidateRelativeTemporalTCN(in_ch=int(imu_rel_seq_ch), hidden_dim=24, dropout=dropout)
+            if self.use_imu_rel_tcn
             else None
         )
 
@@ -216,6 +228,7 @@ class DynamicCandidateAADNet(nn.Module):
         has_imu: torch.Tensor | None = None,
         cand_mask: torch.Tensor | None = None,
         rel_seq: torch.Tensor | None = None,
+        imu_rel_seq: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Score K_max candidate slots identically, with continuous reliability gating.
 
@@ -273,6 +286,8 @@ class DynamicCandidateAADNet(nn.Module):
         else:
             imu_in = imu_rel_in
         s_imu = self.imu_scorer(imu_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
+        if self.imu_rel_tcn is not None and imu_rel_seq is not None:
+            s_imu = s_imu + self.imu_rel_tcn(imu_rel_seq.to(rel_feats.dtype)) * maskf
         alpha_imu = (
             torch.sigmoid(self.imu_reliability_gate(q_vec.reshape(bsz * n_cand, 3)).view(bsz, n_cand))
             * q_imu * q_doa * maskf
