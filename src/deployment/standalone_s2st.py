@@ -317,11 +317,12 @@ class StandaloneStreamingS2ST:
         if self._asr_buf.size < 800:
             return []
 
-        # Update gender estimate from the active speech buffer
-        g, f0 = estimate_speaker_gender(self._asr_buf[-min(self._asr_buf.size, self.sr) :], sr_hz=self.sr)
-        if g != "unknown":
-            self._gender = g
-            self._f0_hz = f0
+        # Lock gender once from the active speech buffer (prevents male/female flipping)
+        if self._gender == "unknown":
+            g, f0 = estimate_speaker_gender(self._asr_buf[-min(self._asr_buf.size, self.sr) :], sr_hz=self.sr)
+            if g != "unknown":
+                self._gender = g
+                self._f0_hz = f0
 
         t0 = time.perf_counter()
         hyp_text = self.asr.transcribe(self._asr_buf, prompt=self._prompt_tail)
