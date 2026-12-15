@@ -24,6 +24,9 @@ class BeamformerConfig:
     diag_load: float = 0.08
     postfilter_strength: float = 0.65  # 0.0 = linear MVDR only; >0 = Wiener off-axis suppression
     postfilter_floor: float = 0.18     # minimum spectral gain to avoid musical noise
+    ipd_mask_strength: float = 0.90    # 2-mic Spatial IPD T-F mask (breaks N_mics-1 null limit)
+    ipd_mask_floor: float = 0.08       # -22 dB max off-target bin attenuation
+    ipd_mask_kappa: float = 6.0
     safety_peak: float = 0.95
 
 
@@ -50,6 +53,7 @@ class CausalDualMicBeamformer:
         self._ola_buf = np.zeros(c.n_fft, dtype=np.float64)
         self._out_q = np.zeros(0, dtype=np.float64)
         self._smooth_beam_w = 0.0
+        self._ema_ipd_mask = np.ones(len(self._freqs), dtype=np.float64)
         self._cached_key: tuple[float, tuple[float, ...]] | None = None
         self._cached_w: np.ndarray | None = None
         self._cached_b: np.ndarray | None = None
@@ -143,15 +147,40 @@ class CausalDualMicBeamformer:
 
             if w is not None and b is not None and bw > 1e-4:
                 y_mvdr = np.conj(w[:, 0]) * spec_l + np.conj(w[:, 1]) * spec_r
+                y_beam = y_mvdr
                 if float(c.postfilter_strength) > 0.0:
                     y_null = np.conj(b[:, 0]) * spec_l + np.conj(b[:, 1]) * spec_r
                     p_sig = np.abs(y_mvdr) ** 2
                     p_noi = np.abs(y_null) ** 2
                     wiener = p_sig / (p_sig + float(c.postfilter_strength) * p_noi + 1e-12)
                     wiener = np.maximum(wiener, float(c.postfilter_floor))
-                    y_beam = y_mvdr * wiener
-                else:
-                    y_beam = y_mvdr
+                    y_beam = y_beam * wiener
+
+                if float(c.ipd_mask_strength) > 0.0 and competitor_azs_deg:
+                    cross = spec_l * np.conj(spec_r)
+                    u_ipd = cross / (np.abs(cross) + 1e-12)
+                    tau_t = (float(c.mic_spacing_m) / float(c.speed_of_sound_mps)) * math.sin(math.radians(float(target_az_deg)))
+                    c_tgt = np.real(u_ipd * np.exp(+1j * 2.0 * math.pi * self._freqs * tau_t))
+                    c_comp = np.full_like(c_tgt, -1.0)
+                    for az_j in competitor_azs_deg:
+                        tau_j = (float(c.mic_spacing_m) / float(c.speed_of_sound_mps)) * math.sin(math.radians(float(az_j)))
+                        cj = np.real(u_ipd * np.exp(+1j * 2.0 * math.pi * self._freqs * tau_j))
+                        c_comp = np.maximum(c_comp, cj)
+                    delta = c_tgt - c_comp
+                    # Gentle 3-tap frequency smoothing + temporal EMA to avoid musical noise
+                    if len(delta) >= 3:
+                        d_pad = np.pad(delta, 1, mode="edge")
+                        delta = 0.25 * d_pad[:-2] + 0.5 * d_pad[1:-1] + 0.25 * d_pad[2:]
+                    raw_m = float(c.ipd_mask_floor) + (1.0 - float(c.ipd_mask_floor)) / (
+                        1.0 + np.exp(-np.clip(float(c.ipd_mask_kappa) * delta, -20.0, 20.0))
+                    )
+                    # Below 250 Hz IPD phase resolution is weak; keep mask >= 0.5 there
+                    low_f = self._freqs < 250.0
+                    raw_m[low_f] = np.maximum(raw_m[low_f], 0.5)
+                    self._ema_ipd_mask = 0.45 * self._ema_ipd_mask + 0.55 * raw_m
+                    s_m = float(c.ipd_mask_strength)
+                    y_beam = y_beam * ((1.0 - s_m) + s_m * self._ema_ipd_mask)
+
                 y_spec = (1.0 - bw) * spec_omni + bw * y_beam
             else:
                 y_spec = spec_omni
