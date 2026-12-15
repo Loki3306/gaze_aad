@@ -130,6 +130,7 @@ def run_realtime_neural_aad_e2e(
     enh_chunks: list[np.ndarray] = []
     raw_chunks: list[np.ndarray] = []
     tgt_chunks: list[np.ndarray] = []
+    sep_chunks: list[np.ndarray] = []
     sep_ms_list: list[float] = []
     hop_timeline: list[dict[str, Any]] = []
     gain_trace: list[dict[str, Any]] = []
@@ -151,6 +152,7 @@ def run_realtime_neural_aad_e2e(
         tgt_chunks.append(aud_16k[target_idx, s0:s1].astype(np.float32))
 
         sep_arr = np.stack([streams[f"sep_{k}"] for k in range(n_sources)], axis=0)
+        sep_chunks.append(sep_arr.astype(np.float32))
         if n_sources < 4:
             sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
             sep_4[:n_sources] = sep_arr
@@ -200,9 +202,17 @@ def run_realtime_neural_aad_e2e(
     enh_act = np.concatenate(enh_chunks[act_tk:])
     raw_act = np.concatenate(raw_chunks[act_tk:])
     tgt_act = np.concatenate(tgt_chunks[act_tk:])
+    sep_act = np.concatenate(sep_chunks[act_tk:], axis=1)  # (K, N_act)
     si_raw = s70._lag_aligned_si_sdr_db(raw_act, tgt_act)
     si_enh = s70._lag_aligned_si_sdr_db(enh_act, tgt_act)
     delay_smp = s70.estimate_output_delay_samples(enh_act, tgt_act)
+
+    # Determine which separated stream sep_k actually holds the target speaker (permutation-invariant!)
+    sep_sdrs = [s70._lag_aligned_si_sdr_db(sep_act[k], tgt_act) for k in range(n_sources)]
+    true_sep_idx = int(np.argmax(sep_sdrs))
+    oracle_gains = np.array([10.0 ** (4.0 / 20.0) if k == true_sep_idx else 10.0 ** (-14.0 / 20.0) for k in range(n_sources)])
+    enh_oracle_act = np.sum(sep_act * oracle_gains[:, None], axis=0)
+    si_oracle = s70._lag_aligned_si_sdr_db(enh_oracle_act, tgt_act)
 
     if save_wav:
         import soundfile as sf
@@ -228,7 +238,9 @@ def run_realtime_neural_aad_e2e(
         "separator_realtime_ok": bool(
             separator.step_ms_log and float(np.percentile(separator.step_ms_log, 99)) < 1000.0 * separator.cfg.step_sec
         ),
-        "hop_acc_vs_target": float(np.mean([g["top"] == target_idx for g in gain_trace])) if gain_trace else float("nan"),
+        "true_sep_idx": true_sep_idx,
+        "oracle_sep_gain_active_db": float(si_oracle - si_raw),
+        "hop_acc_vs_target": float(np.mean([g["top"] == true_sep_idx for g in gain_trace])) if gain_trace else float("nan"),
         "first_boost_t_ms": next((g["t_ms"] for g in gain_trace if max(g["gains_db"].values()) > 0.1), None),
         "max_target_gain_db": float(max((max(g["gains_db"].values()) for g in gain_trace), default=0.0)),
         "gaze_imu_informative": False,
