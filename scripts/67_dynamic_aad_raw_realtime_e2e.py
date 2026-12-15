@@ -173,6 +173,7 @@ def run_raw_realtime_e2e(
     device: str = "cpu",
     include_gaze_free_yaw: bool = False,
     quiet: bool = False,
+    save_wav: bool = False,
 ) -> dict[str, Any]:
     if speedup < 0:
         raise ValueError(f"speedup must be >= 0 (0 = unpaced fast-forward), got {speedup}")
@@ -342,6 +343,16 @@ def run_raw_realtime_e2e(
             "si_sdr_gain_active_db": si_gain_act,
             "tir_raw_db": float(compute_target_to_interference_ratio_db(tgt_sig, int_sig)),
         }
+        if save_wav:
+            import soundfile as sf
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            act_tk = 0
+            if hop_timeline:
+                act_tk = min(len(enh_chunks) - 1, max(0, int(round((hop_timeline[0]["t_ms"] / 1000.0) / (frame_ms / 1000.0)))))
+            sf.write(str(out_dir / "raw_mix_active.wav"), np.concatenate(raw_chunks[act_tk:]), 16000)
+            sf.write(str(out_dir / "enhanced_active.wav"), np.concatenate(enh_chunks[act_tk:]), 16000)
+            sf.write(str(out_dir / "target_active.wav"), np.concatenate(tgt_chunks[act_tk:]), 16000)
 
     summary = {
         "data_label": data_label,
@@ -377,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hop-sec", type=float, default=0.5)
     p.add_argument("--duration-sec", type=float, default=15.0)
     p.add_argument("--speedup", type=float, default=1.0)
+    p.add_argument("--save-wav", action="store_true", help="Save raw_mix_active.wav, enhanced_active.wav, target_active.wav.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "stage6_raw_realtime_e2e")
     args = p.parse_args(argv)
@@ -476,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         data_label="REAL_RAW_MAESTRO_REPLAY",
         device=args.device,
         include_gaze_free_yaw=(in_imu in (9, 25)),
+        save_wav=bool(args.save_wav),
     )
     print(
         f"[RAW_REAL_REPLAY] active_hops={summary['n_active_hops']} "
