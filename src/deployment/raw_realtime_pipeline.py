@@ -1,0 +1,310 @@
+"""True raw-to-output causal streaming orchestrator (Step 1A-Full).
+
+Connects existing stateful causal preprocessors (`StatefulCausalEEGPreprocessor`,
+`StatefulCausalGammatonePreprocessor`, `StatefulCausalIMUPreprocessor` + `CausalVQF6D`,
+and causal ZOH gaze) to frozen `RefCAADModel.forward_candidate_coupling` (`include_spatial_head=False`)
+and `DynamicAADStreamingRuntime` (`AudioSourceManager` -> `DynamicCandidateAADNet` ->
+`CausalTemporalAttentionFilter` -> `AudioController` -> `StreamMixerRenderer`).
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+
+from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
+from src.deployment.causal_dsp import (
+    FROZEN_H1B_CHANNELS,
+    StatefulCausalEEGPreprocessor,
+    StatefulCausalGammatonePreprocessor,
+    apply_causal_window_candidate_transforms,
+)
+from src.deployment.imu_streaming_preprocessor import RingBuffer2D, StatefulCausalIMUPreprocessor
+from src.deployment.stage3_6_streaming_runtime import DynamicAADStreamingRuntime
+from src.models.ref_c_aad import RefCAADModel
+
+_FAST_IDX = {c: i for i, c in enumerate(FAST_CHANNELS)}
+_SLOW_IDX = {c: i for i, c in enumerate(SLOW_CHANNELS)}
+
+
+class CausalZOHGazeTracker:
+    """Strictly causal sample-by-sample ZOH tracker producing 64 Hz `[gx, gy, gz, valid]`."""
+
+    def __init__(self, *, fs_out: float = 64.0, max_hold_sec: float = 0.06, ring_capacity_sec: float = 35.0) -> None:
+        self.fs_out = float(fs_out)
+        self.dt_out = 1.0 / self.fs_out
+        self.max_hold_sec = float(max_hold_sec)
+        cap = max(1280, int(round(ring_capacity_sec * self.fs_out)))
+        self.ring = RingBuffer2D(capacity=cap, n_channels=4, dtype=np.float32)
+        self.reset()
+
+    def reset(self) -> None:
+        self.ring.reset()
+        self._last_t: float | None = None
+        self._last_valid_t: float | None = None
+        self._last_xyz = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        self._next_k = 0
+
+    def push_samples(self, t_rel: np.ndarray, gaze3d_xyz: np.ndarray, valid: np.ndarray) -> None:
+        t_arr = np.asarray(t_rel, dtype=np.float64).reshape(-1)
+        g_arr = np.asarray(gaze3d_xyz, dtype=np.float32).reshape(-1, 3)
+        v_arr = np.asarray(valid, dtype=bool).reshape(-1)
+        for ti, gi, vi in zip(t_arr, g_arr, v_arr):
+            if self._last_t is not None and ti <= self._last_t - 1e-6:
+                continue
+            self._emit_until(float(ti))
+            if vi and np.all(np.isfinite(gi)):
+                norm = float(np.linalg.norm(gi))
+                if norm > 1e-6:
+                    self._last_xyz = (gi / norm).astype(np.float32)
+                    self._last_valid_t = float(ti)
+            self._last_t = float(ti)
+
+    def _emit_until(self, t_target: float) -> None:
+        while (self._next_k * self.dt_out) <= t_target + 1e-12:
+            tg = self._next_k * self.dt_out
+            is_fresh = (
+                self._last_valid_t is not None
+                and (tg - self._last_valid_t) <= self.max_hold_sec + 1e-9
+            )
+            row = np.array(
+                [
+                    self._last_xyz[0] if is_fresh else 0.0,
+                    self._last_xyz[1] if is_fresh else 0.0,
+                    self._last_xyz[2] if is_fresh else 0.0,
+                    1.0 if is_fresh else 0.0,
+                ],
+                dtype=np.float32,
+            )
+            self.ring.append(row[None, :])
+            self._next_k += 1
+
+    def read_window(self, end_sample_64: int, window_len: int = 640) -> tuple[np.ndarray, np.ndarray]:
+        target_t = (int(end_sample_64) - 1) * self.dt_out
+        if self.ring.total_written < int(end_sample_64):
+            self._emit_until(target_t)
+        w = self.ring.read_window_ending_at(int(end_sample_64), int(window_len))
+        return w[:, :3].copy(), (w[:, 3] > 0.5).astype(np.float32)
+
+
+class RawDynamicAADPipeline:
+    """Tick-by-tick raw EEG/Audio/Gaze/IMU -> pure couple_logits -> DynamicAADStreamingRuntime."""
+
+    def __init__(
+        self,
+        *,
+        ref_model: RefCAADModel,
+        runtime: DynamicAADStreamingRuntime,
+        eeg_channels: Sequence[str] = FROZEN_H1B_CHANNELS,
+        device: str | torch.device = "cpu",
+        window_samples_64hz: int = 640,
+        include_gaze_free_yaw: bool = False,
+    ) -> None:
+        self.device = torch.device(device)
+        self.ref_model = ref_model.to(self.device).eval()
+        self.runtime = runtime
+        self.window_samples = int(window_samples_64hz)
+        self.include_gaze_free_yaw = bool(include_gaze_free_yaw)
+
+        self.eeg_prep = StatefulCausalEEGPreprocessor(eeg_channels)
+        self.aud_prep = StatefulCausalGammatonePreprocessor()
+        self.imu_prep = StatefulCausalIMUPreprocessor(enable_vqf=True)
+        self.gaze_tracker = CausalZOHGazeTracker()
+
+        cap = max(self.window_samples * 2, 1280)
+        self.eeg_ring = RingBuffer2D(capacity=cap, n_channels=6, dtype=np.float32)
+        self.aud_rings = [RingBuffer2D(capacity=cap, n_channels=8, dtype=np.float32) for _ in range(4)]
+
+        self._last_hop_end_64 = 0
+        self._eeg_dsp_ms_accum = 0.0
+        self._aud_dsp_ms_accum = 0.0
+        self._gaze_imu_dsp_ms_accum = 0.0
+
+    def reset(self, session_id: str = "raw_realtime_0") -> None:
+        self.eeg_prep.reset()
+        self.aud_prep.reset()
+        self.imu_prep.reset()
+        self.gaze_tracker.reset()
+        self.eeg_ring.reset()
+        for r in self.aud_rings:
+            r.reset()
+        self._last_hop_end_64 = 0
+        self._eeg_dsp_ms_accum = 0.0
+        self._aud_dsp_ms_accum = 0.0
+        self._gaze_imu_dsp_ms_accum = 0.0
+        self.runtime.start_session(session_id=session_id)
+
+    def push_eeg_chunk(self, raw_eeg_500hz_tc: np.ndarray) -> float:
+        t0 = time.perf_counter()
+        out_64 = self.eeg_prep.process_chunk(raw_eeg_500hz_tc, emit_64hz=True)
+        if len(out_64) > 0:
+            self.eeg_ring.append(out_64)
+        ms = (time.perf_counter() - t0) * 1000.0
+        self._eeg_dsp_ms_accum += ms
+        return ms
+
+    def push_audio_chunk(self, raw_audio_4x16khz: np.ndarray) -> float:
+        t0 = time.perf_counter()
+        outs_64 = self.aud_prep.process_synchronized_chunk(raw_audio_4x16khz, emit_64hz=True)
+        for k, out_k in enumerate(outs_64):
+            if len(out_k) > 0:
+                self.aud_rings[k].append(out_k)
+        ms = (time.perf_counter() - t0) * 1000.0
+        self._aud_dsp_ms_accum += ms
+        return ms
+
+    def push_imu_samples(
+        self,
+        t_rel: np.ndarray,
+        acc_mps2: np.ndarray,
+        gyro_dps: np.ndarray,
+        *,
+        covered_until_rel_sec: float | None = None,
+    ) -> float:
+        t0 = time.perf_counter()
+        self.imu_prep.push_cleaned_samples(t_rel, acc_mps2, gyro_dps, covered_until_rel_sec=covered_until_rel_sec)
+        vqf = getattr(self.imu_prep, "vqf", None)
+        if vqf is not None:
+            for ti, ai, gi in zip(t_rel, acc_mps2, gyro_dps):
+                vqf.update(float(ti), np.asarray(ai, dtype=np.float64), np.asarray(gi, dtype=np.float64))
+        ms = (time.perf_counter() - t0) * 1000.0
+        self._gaze_imu_dsp_ms_accum += ms
+        return ms
+
+    def push_gaze_samples(self, t_rel: np.ndarray, gaze3d_xyz: np.ndarray, valid: np.ndarray) -> float:
+        t0 = time.perf_counter()
+        self.gaze_tracker.push_samples(t_rel, gaze3d_xyz, valid)
+        ms = (time.perf_counter() - t0) * 1000.0
+        self._gaze_imu_dsp_ms_accum += ms
+        return ms
+
+    def step_if_ready(
+        self,
+        *,
+        t_ms: float,
+        detections: Sequence[Any],
+        onset: float = 0.0,
+        has_doa: bool = True,
+        deadline_budget_ms: float = 500.0,
+    ) -> dict[str, Any]:
+        """Run full causal inference if >=10s (640 samples) exist in both EEG & Audio rings."""
+        avail_64 = min(self.eeg_ring.total_written, *(r.total_written for r in self.aud_rings))
+        if avail_64 < self.window_samples:
+            # Keep per-hop DSP accumulators bounded to the current 500 ms hop rather than summing all 10s of warm-up
+            self._eeg_dsp_ms_accum = 0.0
+            self._aud_dsp_ms_accum = 0.0
+            self._gaze_imu_dsp_ms_accum = 0.0
+            return {"warmed_up": False, "t_ms": float(t_ms), "samples_64hz": int(avail_64)}
+
+        t_hop0 = time.perf_counter()
+        end_64 = int(avail_64)
+        new_samples = max(1, end_64 - self._last_hop_end_64)
+
+        # 1. Finalize causal 10s EEG + Audio windows
+        t0 = time.perf_counter()
+        eeg_raw_w = self.eeg_ring.read_window_ending_at(end_64, self.window_samples)
+        eeg_new = self.eeg_ring.read_window_ending_at(end_64, min(new_samples, self.window_samples))
+        eeg_norm_w, _ = self.eeg_prep.finalize_window(eeg_raw_w, new_hop_64hz_tc=eeg_new, end_sample_64=end_64)
+        eeg_fin_ms = (time.perf_counter() - t0) * 1000.0
+
+        t0 = time.perf_counter()
+        aud_raw_ws = [r.read_window_ending_at(end_64, self.window_samples) for r in self.aud_rings]
+        aud_news = [r.read_window_ending_at(end_64, min(new_samples, self.window_samples)) for r in self.aud_rings]
+        aud_norm_ws = self.aud_prep.finalize_candidate_windows(aud_raw_ws, new_hops_ktm=aud_news)
+        _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(4, dtype=np.int64))
+        aud_fin_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 2. Snapshot Gaze + IMU 10s causal windows
+        t0 = time.perf_counter()
+        g_dir_np, g_val_np = self.gaze_tracker.read_window(end_64, self.window_samples)
+        imu_out = self.imu_prep.read_window(end_64, self.window_samples)
+        slow_w = np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32)
+        fast_w = np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32)
+        has_imu_b = bool(imu_out["has_imu"])
+        ig_rad = np.deg2rad(
+            fast_w[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]] * float(GYRO_SCALE_DPS)
+        ).astype(np.float32)
+        ia_mps2 = (
+            fast_w[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)
+        ).astype(np.float32)
+        iv_np = (slow_w[:, _SLOW_IDX["sample_valid"]] > 0.5).astype(np.float32)
+        if not has_imu_b:
+            iv_np.fill(0.0)
+        gi_snap_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 3. Frozen RefCAADModel pure couple_logits (include_spatial_head=False)
+        t0 = time.perf_counter()
+        eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
+        aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(4)]
+        with torch.no_grad():
+            s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
+        ref_caad_ms = (time.perf_counter() - t0) * 1000.0
+
+        # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + HMM + Controller)
+        t0 = time.perf_counter()
+        omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_b else np.zeros(3, dtype=np.float64)
+        rt_res = self.runtime.step_hop(
+            t_rel_sec=float(t_ms) / 1000.0,
+            detections=detections,
+            rel_feats=None,
+            ea_logits=s_ea.cpu(),
+            imu_slow=torch.from_numpy(slow_w).unsqueeze(0),
+            imu_fast=torch.from_numpy(fast_w).unsqueeze(0),
+            has_imu=torch.tensor([has_imu_b], dtype=torch.bool),
+            gaze_dir_head=torch.from_numpy(g_dir_np),
+            gaze_valid=torch.from_numpy(g_val_np),
+            imu_gyro_head=torch.from_numpy(ig_rad),
+            imu_acc_head=torch.from_numpy(ia_mps2),
+            imu_valid=torch.from_numpy(iv_np),
+            include_gaze_free_yaw=self.include_gaze_free_yaw,
+            omega_head=omega_mean,
+            onset=float(onset),
+            has_doa=bool(has_doa),
+            gaze_fresh_frac=float(np.mean(g_val_np)),
+            imu_valid_frac=float(np.mean(iv_np)),
+            deadline_budget_ms=float(deadline_budget_ms),
+        )
+        dyn_sel_ms = (time.perf_counter() - t0) * 1000.0
+
+        eeg_dsp_ms = self._eeg_dsp_ms_accum + eeg_fin_ms
+        audio_env_ms = self._aud_dsp_ms_accum + aud_fin_ms
+        gaze_imu_dsp_ms = self._gaze_imu_dsp_ms_accum + gi_snap_ms
+        self._eeg_dsp_ms_accum = 0.0
+        self._aud_dsp_ms_accum = 0.0
+        self._gaze_imu_dsp_ms_accum = 0.0
+        self._last_hop_end_64 = end_64
+
+        total_hop_ms = (time.perf_counter() - t_hop0) * 1000.0 + eeg_dsp_ms - eeg_fin_ms + audio_env_ms - aud_fin_ms + gaze_imu_dsp_ms - gi_snap_ms
+        ctrl = rt_res.get("controller", {})
+        gains_lin = rt_res.get("target_gains_lin", {})
+        probs_list = [round(float(x), 4) for x in np.asarray(rt_res.get("posterior", rt_res["probs"])).tolist()]
+        ag_list = [round(float(x), 4) for x in np.asarray(rt_res["alpha_gaze"]).tolist()]
+        ai_list = [round(float(x), 4) for x in np.asarray(rt_res["alpha_imu"]).tolist()]
+        return {
+            "warmed_up": True,
+            "t_ms": float(t_ms),
+            "hop_id": int(rt_res["hop_id"]),
+            "active_k": int(rt_res["active_k"]),
+            "chosen_speaker": ctrl.get("active_source_id"),
+            "probs": probs_list,
+            "margin": float(ctrl.get("margin", 0.0)),
+            "norm_certainty": float(ctrl.get("norm_certainty", 0.0)),
+            "alpha_gaze": ag_list,
+            "alpha_imu": ai_list,
+            "s_ea": [round(float(x), 4) for x in s_ea[0].detach().cpu().tolist()],
+            "gains_db": [
+                round(20.0 * np.log10(max(float(gains_lin.get(f"src_{k}", 1.0)), 1e-6)), 2)
+                for k in range(4)
+            ],
+            "fallback_active": str(ctrl.get("confidence_level", "neutral")) == "neutral",
+            "eeg_dsp_ms": round(eeg_dsp_ms, 3),
+            "audio_env_ms": round(audio_env_ms, 3),
+            "gaze_imu_dsp_ms": round(gaze_imu_dsp_ms, 3),
+            "ref_caad_ms": round(ref_caad_ms, 3),
+            "dynamic_selector_ms": round(dyn_sel_ms, 3),
+            "total_hop_ms": round(total_hop_ms, 3),
+            "deadline_missed": bool(total_hop_ms > float(deadline_budget_ms)),
+        }
