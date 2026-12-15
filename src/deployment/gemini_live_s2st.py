@@ -39,7 +39,8 @@ class GeminiLiveS2STConfig:
     chunk_ms: float = 100.0
     orig_duck_gain: float = 0.08
     target_tts_rms: float = 0.10
-    drain_timeout_sec: float = 4.0
+    drain_timeout_sec: float = 8.0
+    max_turn_sec: float = 4.0  # flush turn if speaker talks continuously without a pause
 
 
 def float32_to_pcm16_bytes(x: np.ndarray) -> bytes:
@@ -95,10 +96,12 @@ class GeminiLiveS2STClient:
 
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiLiveS2STClient")
-        client = genai.Client(api_key=self.api_key, http_options={"api_version": "v1beta"})
+        client = genai.Client(api_key=self.api_key)
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
-            system_instruction=build_interpreter_instruction(self.cfg.target_language),
+            system_instruction=types.Content(
+                parts=[types.Part.from_text(text=build_interpreter_instruction(self.cfg.target_language))]
+            ),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
@@ -142,51 +145,65 @@ class GeminiLiveS2STClient:
             t0 = time.perf_counter()
 
             async def _sender() -> None:
+                max_turn_samples = int(round(float(self.cfg.max_turn_sec) * sr))
+                turn_samples = 0
                 for s0 in range(0, x.size, chunk_samples):
                     seg = x[s0 : s0 + chunk_samples]
                     pcm = float32_to_pcm16_bytes(seg)
                     await session.send_realtime_input(
                         audio=types.Blob(data=pcm, mime_type=f"audio/pcm;rate={sr}")
                     )
+                    turn_samples += seg.size
                     if realtime_pace:
                         await asyncio.sleep(chunk_sec)
+                    if turn_samples >= max_turn_samples and (s0 + chunk_samples) < x.size:
+                        await session.send_realtime_input(audio_stream_end=True)
+                        turn_samples = 0
                 await session.send_realtime_input(audio_stream_end=True)
                 done_sending.set()
 
             async def _receiver() -> None:
                 nonlocal write_cursor, first_audio_ms, recv_chunks, recv_samples
                 try:
-                    async for resp in session.receive():
-                        sc = getattr(resp, "server_content", None)
-                        if sc is None:
-                            continue
-                        mt = getattr(sc, "model_turn", None)
-                        if mt and getattr(mt, "parts", None):
-                            for part in mt.parts:
-                                txt = getattr(part, "text", None)
-                                if txt:
-                                    transcript_parts.append(str(txt))
-                                inline = getattr(part, "inline_data", None)
-                                data = getattr(inline, "data", None) if inline is not None else None
-                                if data:
-                                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                                    if first_audio_ms is None:
-                                        first_audio_ms = elapsed_ms
-                                    wav_24k = pcm16_bytes_to_float32(data)
-                                    wav_16k = _resample_linear(wav_24k, int(self.cfg.output_sr_hz), sr)
-                                    recv_chunks += 1
-                                    recv_samples += wav_16k.size
-                                    # Place at max(current wall-clock cursor, FIFO write_cursor) so audio never overlaps
-                                    wall_smp = int(round((elapsed_ms / 1000.0) * sr)) if realtime_pace else write_cursor
-                                    pos = max(write_cursor, wall_smp)
-                                    end = min(out_tts.size, pos + wav_16k.size)
-                                    if end > pos:
-                                        out_tts[pos:end] += wav_16k[: end - pos]
-                                        write_cursor = end
-                        if done_sending.is_set() and getattr(sc, "turn_complete", False):
-                            break
+                    while True:
+                        got_any = False
+                        async for resp in session.receive():
+                            got_any = True
+                            sc = getattr(resp, "server_content", None)
+                            if sc is None:
+                                continue
+                            mt = getattr(sc, "model_turn", None)
+                            if mt and getattr(mt, "parts", None):
+                                for part in mt.parts:
+                                    txt = getattr(part, "text", None)
+                                    if txt:
+                                        transcript_parts.append(str(txt))
+                                    inline = getattr(part, "inline_data", None)
+                                    data = getattr(inline, "data", None) if inline is not None else None
+                                    if data:
+                                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                                        if first_audio_ms is None:
+                                            first_audio_ms = elapsed_ms
+                                        wav_24k = pcm16_bytes_to_float32(data)
+                                        wav_16k = _resample_linear(wav_24k, int(self.cfg.output_sr_hz), sr)
+                                        recv_chunks += 1
+                                        recv_samples += wav_16k.size
+                                        wall_smp = int(round((elapsed_ms / 1000.0) * sr)) if realtime_pace else write_cursor
+                                        pos = max(write_cursor, wall_smp)
+                                        end = min(out_tts.size, pos + wav_16k.size)
+                                        if end > pos:
+                                            out_tts[pos:end] += wav_16k[: end - pos]
+                                            write_cursor = end
+                            if done_sending.is_set() and getattr(sc, "turn_complete", False):
+                                return
+                        if done_sending.is_set() and not got_any:
+                            return
+                        if not got_any:
+                            await asyncio.sleep(0.05)
                 except asyncio.CancelledError:
                     pass
+                except Exception as exc:
+                    logger.warning("Gemini Live receiver error: %s", exc)
 
             send_task = asyncio.create_task(_sender())
             recv_task = asyncio.create_task(_receiver())
