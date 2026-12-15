@@ -20,15 +20,53 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.data.imu_sequence_builder import FAST_CHANNELS, SLOW_CHANNELS
-from src.models.imu_dual_path_tcn import DualPathCausalIMUTCN
+from src.models.imu_dual_path_tcn import CausalConv1dBlock, DualPathCausalIMUTCN
 from src.models.ref_c_aad import RefCAADModel
-from src.preprocessing.candidate_relative_geometry import CANDIDATE_REL_FEATURE_NAMES
+from src.preprocessing.candidate_relative_geometry import CANDIDATE_REL_FEATURE_NAMES, CANDIDATE_REL_SEQ_CHANNELS
 
 _GAZE_IDX = (0, 1, 2, 3, 4, 5, 11, 12)  # cos_mean..align_stab, gaze_conf, doa_conf
 _IMU_IDX = (6, 7, 8, 9, 10, 12, 13)     # head_motion.., imu_mags, doa_conf, imu_conf
 _IMU_IDX_16 = (6, 7, 8, 9, 10, 12, 13, 14, 15)  # + gaze-free imu_yaw_toward_cand[, _abs]
 _Q_IDX = (11, 12, 13)                   # gaze_conf, doa_conf, imu_conf
 _NEG = -1.0e30  # fill for masked logits inside fit_temperature (float32)
+
+
+class CandidateRelativeTemporalTCN(nn.Module):
+    """Strictly causal, zero-preserving, permutation-equivariant temporal scorer over (B, K, C, T)."""
+
+    def __init__(
+        self,
+        in_ch: int = len(CANDIDATE_REL_SEQ_CHANNELS),
+        hidden_dim: int = 24,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.stem = nn.Conv1d(in_ch, hidden_dim, kernel_size=1, bias=False)
+        self.blocks = nn.Sequential(
+            CausalConv1dBlock(hidden_dim, kernel_size=5, dilation=1, dropout=dropout, n_groups=4),
+            CausalConv1dBlock(hidden_dim, kernel_size=5, dilation=2, dropout=dropout, n_groups=4),
+            CausalConv1dBlock(hidden_dim, kernel_size=5, dilation=4, dropout=dropout, n_groups=4),
+            CausalConv1dBlock(hidden_dim, kernel_size=5, dilation=8, dropout=dropout, n_groups=4),
+        )
+        # Multi-horizon causal readout: [last_step, recent_2s_mean, full_10s_mean]
+        self.head = nn.Sequential(
+            nn.Linear(hidden_dim * 3, hidden_dim, bias=False),
+            nn.GELU(),
+            nn.Dropout(p=float(dropout)),
+            nn.Linear(hidden_dim, 1, bias=False),
+        )
+
+    def forward(self, rel_seq: torch.Tensor) -> torch.Tensor:
+        # rel_seq: (B, K, C, T) -> returns (B, K)
+        bsz, n_cand, c_in, t_len = rel_seq.shape
+        x = rel_seq.reshape(bsz * n_cand, c_in, t_len)
+        h = self.blocks(self.stem(x))  # (B*K, H, T)
+        h_last = h[:, :, -1]
+        n_rec = min(32, t_len)
+        h_rec = h[:, :, -n_rec:].mean(dim=-1)
+        h_all = h.mean(dim=-1)
+        feat = torch.cat([h_last, h_rec, h_all], dim=-1)
+        return self.head(feat).view(bsz, n_cand)
 
 
 class DynamicCandidateAADNet(nn.Module):
@@ -45,6 +83,8 @@ class DynamicCandidateAADNet(nn.Module):
         hidden_dim: int = 32,
         dropout: float = 0.2,
         eeg_audio_model: RefCAADModel | None = None,
+        use_rel_tcn: bool = False,
+        rel_seq_ch: int = len(CANDIDATE_REL_SEQ_CHANNELS),
     ) -> None:
         super().__init__()
         self.rel_dim = int(rel_dim)
@@ -52,6 +92,12 @@ class DynamicCandidateAADNet(nn.Module):
         self.use_imu_encoder = bool(use_imu_encoder)
         self.imu_embed_dim = int(imu_embed_dim)
         self.eeg_audio_model = eeg_audio_model
+        self.use_rel_tcn = bool(use_rel_tcn)
+        self.rel_tcn: CandidateRelativeTemporalTCN | None = (
+            CandidateRelativeTemporalTCN(in_ch=int(rel_seq_ch), hidden_dim=24, dropout=dropout)
+            if self.use_rel_tcn
+            else None
+        )
 
         # Learnable positive calibration scale on EEG-audio coupling
         self.log_ea_scale = nn.Parameter(torch.tensor(0.0))
@@ -169,6 +215,7 @@ class DynamicCandidateAADNet(nn.Module):
         imu_fast: torch.Tensor | None = None,
         has_imu: torch.Tensor | None = None,
         cand_mask: torch.Tensor | None = None,
+        rel_seq: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Score K_max candidate slots identically, with continuous reliability gating.
 
@@ -202,9 +249,11 @@ class DynamicCandidateAADNet(nn.Module):
         q_doa = q_vec[:, :, 1].clamp(0.0, 1.0)
         q_imu = q_vec[:, :, 2].clamp(0.0, 1.0)
 
-        # 1. Candidate-relative gaze score, gate = q_gaze * q_doa * sigmoid(f(q))
+        # 1. Candidate-relative gaze score (+ optional causal temporal TCN), gate = q_gaze * q_doa * sigmoid(f(q))
         gaze_in = rel_feats[:, :, list(_GAZE_IDX)]
         s_gaze = self.gaze_scorer(gaze_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
+        if self.rel_tcn is not None and rel_seq is not None:
+            s_gaze = s_gaze + self.rel_tcn(rel_seq.to(rel_feats.dtype)) * maskf
         alpha_gaze = (
             torch.sigmoid(self.gaze_reliability_gate(q_vec.reshape(bsz * n_cand, 3)).view(bsz, n_cand))
             * q_gaze * q_doa * maskf

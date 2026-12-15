@@ -252,3 +252,89 @@ def compute_candidate_relative_features(
     if cand_mask is not None:
         feats = feats * cand_mask.unsqueeze(-1).to(feats.dtype)
     return feats
+
+
+CANDIDATE_REL_SEQ_CHANNELS: tuple[str, ...] = (
+    "cos_align_t",
+    "sin_align_t",
+    "d_cos_align_t",
+    "dwell_15_t",
+    "dwell_30_t",
+    "gaze_valid_t",
+    "head_motion_toward_cand_t",
+    "head_acc_toward_cand_t",
+)
+
+
+def compute_candidate_relative_sequence(
+    gaze_dir_head: torch.Tensor,
+    gaze_valid: torch.Tensor,
+    cand_dir_head: torch.Tensor,
+    doa_conf: torch.Tensor,
+    *,
+    imu_gyro_head: torch.Tensor | None = None,
+    imu_acc_head: torch.Tensor | None = None,
+    imu_valid: torch.Tensor | None = None,
+    fs: float = TARGET_FS,
+    stride: int = 4,
+    cand_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute SO(3)-invariant, permutation-equivariant temporal features `(B, K, 8, T_sub)`.
+
+    Strictly causal (backward finite difference only) and zero-preserving when
+    `doa_conf == 0` or modalities are invalid.
+    """
+    bsz, n_steps, _ = gaze_dir_head.shape
+    n_cand = cand_dir_head.shape[1]
+    device = gaze_dir_head.device
+    dtype = gaze_dir_head.dtype
+    s = max(1, int(stride))
+
+    g_sub = gaze_dir_head[:, ::s, :]
+    gv_sub = gaze_valid[:, ::s].to(dtype)
+    t_sub = g_sub.shape[1]
+    fs_sub = float(fs) / float(s)
+
+    g_norm = torch.linalg.norm(g_sub, dim=-1, keepdim=True).clamp(min=1e-6)
+    g_unit = torch.where(gv_sub.unsqueeze(-1) > 0.5, g_sub / g_norm, torch.zeros_like(g_sub))
+    d_norm = torch.linalg.norm(cand_dir_head, dim=-1, keepdim=True).clamp(min=1e-6)
+    d_unit = (cand_dir_head / d_norm).unsqueeze(2)  # (B, K, 1, 3)
+    g_exp = g_unit.unsqueeze(1)  # (B, 1, T_sub, 3)
+
+    doa_c = doa_conf.clamp(0.0, 1.0).unsqueeze(-1)  # (B, K, 1)
+    gv_k = gv_sub.unsqueeze(1)  # (B, 1, T_sub)
+    gaze_ok = gv_k * (doa_c > 0.0).to(dtype) * doa_c
+
+    cos_t = (g_exp * d_unit).sum(dim=-1) * gaze_ok  # (B, K, T_sub)
+    sin_t = torch.linalg.norm(torch.linalg.cross(g_exp, d_unit, dim=-1), dim=-1) * gaze_ok
+
+    d_cos = torch.zeros_like(cos_t)
+    if t_sub > 1:
+        both_v = gv_k[:, :, 1:] * gv_k[:, :, :-1]
+        d_cos[:, :, 1:] = (cos_t[:, :, 1:] - cos_t[:, :, :-1]) * fs_sub * both_v * (doa_c > 0.0).to(dtype) * doa_c
+
+    dwell_15 = (cos_t >= math.cos(math.radians(15.0))).to(dtype) * gaze_ok
+    dwell_30 = (cos_t >= math.cos(math.radians(30.0))).to(dtype) * gaze_ok
+
+    if imu_gyro_head is not None and imu_valid is not None:
+        ig_sub = imu_gyro_head[:, ::s, :]
+        iv_sub = imu_valid[:, ::s].to(dtype).unsqueeze(1) * doa_c
+        g_cross_d = torch.linalg.cross(g_exp, d_unit, dim=-1)
+        hm_t = (ig_sub.unsqueeze(1) * g_cross_d).sum(dim=-1) * gv_k * iv_sub
+        if imu_acc_head is not None:
+            ia_sub = imu_acc_head[:, ::s, :]
+            ha_t = (ia_sub.unsqueeze(1) * d_unit).sum(dim=-1) * iv_sub
+        else:
+            ha_t = torch.zeros_like(cos_t)
+    else:
+        hm_t = torch.zeros_like(cos_t)
+        ha_t = torch.zeros_like(cos_t)
+
+    seq = torch.stack(
+        [cos_t, sin_t, d_cos, dwell_15, dwell_30, gaze_ok, hm_t, ha_t],
+        dim=2,
+    )  # (B, K, 8, T_sub)
+    seq = torch.nan_to_num(seq, nan=0.0, posinf=0.0, neginf=0.0)
+    if cand_mask is not None:
+        seq = seq * cand_mask.unsqueeze(-1).unsqueeze(-1).to(dtype)
+    return seq
