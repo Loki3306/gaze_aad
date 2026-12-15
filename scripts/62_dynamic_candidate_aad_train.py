@@ -179,12 +179,16 @@ def _mask_rel_modality(rel: torch.Tensor, *, keep_gaze: bool, keep_imu: bool, ke
     if not keep_doa:
         out[:, :, :9] = 0.0
         out[:, :, 12] = 0.0
+        if out.shape[-1] >= 16:
+            out[:, :, 14:16] = 0.0
     if not keep_gaze:
         out[:, :, :8] = 0.0
         out[:, :, 11] = 0.0
     if not keep_imu:
         out[:, :, 6:11] = 0.0
         out[:, :, 13] = 0.0
+        if out.shape[-1] >= 16:
+            out[:, :, 14:16] = 0.0
     return out
 
 
@@ -617,6 +621,8 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--n-boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gaze-free-imu", action="store_true",
+                        help="Include gaze-free horizontal yaw-toward-candidate IMU features (rel_dim=16).")
     parser.add_argument("--synthetic-smoke", action="store_true")
     args = parser.parse_args()
 
@@ -681,6 +687,7 @@ def main() -> None:
         imu_acc_head=torch.from_numpy(imu_acc_mps2) if imu_acc_mps2 is not None else None,
         imu_valid=torch.from_numpy(imu_valid) if imu_valid is not None else None,
         fs=TARGET_FS,
+        include_gaze_free_yaw=bool(args.gaze_free_imu),
     ).numpy()
 
     split = np.full(n_win, "unassigned", dtype=object)

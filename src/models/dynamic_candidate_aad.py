@@ -1,4 +1,4 @@
-﻿"""Dynamic Candidate-Conditioned Attention Model (location-independent & permutation-equivariant).
+"""Dynamic Candidate-Conditioned Attention Model (location-independent & permutation-equivariant).
 
 Replaces fixed 4-speaker chair-slot classification with a shared per-candidate
 scoring mechanism:
@@ -26,6 +26,8 @@ from src.preprocessing.candidate_relative_geometry import CANDIDATE_REL_FEATURE_
 
 _GAZE_IDX = (0, 1, 2, 3, 4, 5, 11, 12)  # cos_mean..align_stab, gaze_conf, doa_conf
 _IMU_IDX = (6, 7, 8, 9, 10, 12, 13)     # head_motion.., imu_mags, doa_conf, imu_conf
+_IMU_IDX_16 = (6, 7, 8, 9, 10, 12, 13, 14, 15)  # + gaze-free imu_yaw_toward_cand[, _abs]
+_Q_IDX = (11, 12, 13)                   # gaze_conf, doa_conf, imu_conf
 _NEG = -1.0e30  # fill for masked logits inside fit_temperature (float32)
 
 
@@ -46,6 +48,7 @@ class DynamicCandidateAADNet(nn.Module):
     ) -> None:
         super().__init__()
         self.rel_dim = int(rel_dim)
+        self._imu_idx = _IMU_IDX_16 if self.rel_dim >= 16 else _IMU_IDX
         self.use_imu_encoder = bool(use_imu_encoder)
         self.imu_embed_dim = int(imu_embed_dim)
         self.eeg_audio_model = eeg_audio_model
@@ -75,10 +78,10 @@ class DynamicCandidateAADNet(nn.Module):
                 embed_dim=imu_embed_dim,
                 dropout=dropout,
             )
-            imu_sc_in = len(_IMU_IDX) + imu_embed_dim
+            imu_sc_in = len(self._imu_idx) + imu_embed_dim
         else:
             self.imu_dual_encoder = None
-            imu_sc_in = len(_IMU_IDX)
+            imu_sc_in = len(self._imu_idx)
 
         # Shared candidate IMU-relative scorer
         self.imu_scorer = nn.Sequential(
@@ -194,7 +197,7 @@ class DynamicCandidateAADNet(nn.Module):
         s_ea = (ea_logits.to(rel_feats.dtype) - ea_mean) * self.log_ea_scale.exp() * maskf  # (B, K)
 
         # Quality vector: [gaze_conf, doa_conf, imu_conf] (continuous in [0, 1])
-        q_vec = rel_feats[:, :, -3:]
+        q_vec = rel_feats[:, :, list(_Q_IDX)]
         q_gaze = q_vec[:, :, 0].clamp(0.0, 1.0)
         q_doa = q_vec[:, :, 1].clamp(0.0, 1.0)
         q_imu = q_vec[:, :, 2].clamp(0.0, 1.0)
@@ -209,7 +212,7 @@ class DynamicCandidateAADNet(nn.Module):
 
         # 2. Candidate-relative IMU score + DualPathCausalIMUTCN embedding
         #    (h_imu gated by imu_conf over active slots only - independent of gaze_conf).
-        imu_rel_in = rel_feats[:, :, list(_IMU_IDX)]
+        imu_rel_in = rel_feats[:, :, list(self._imu_idx)]
         if self.imu_dual_encoder is not None:
             if imu_slow is not None and imu_fast is not None:
                 h_imu, _, _ = self.imu_dual_encoder.encode(imu_slow, imu_fast, has_imu=has_imu)

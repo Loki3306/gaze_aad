@@ -325,11 +325,68 @@ def build_synthetic_smoke_bundle(
     }
 
 
+def _load_flac_trial_segments(
+    audio_dir: Path,
+    *,
+    k_cand: int,
+    n_windows: int,
+    min_segments: int = 60,
+) -> tuple[list[dict[str, np.ndarray]], int]:
+    """Load real MAESTRO .flac 4-speaker tracks across 1+ trial dirs via soundfile."""
+    import math
+    import soundfile as sf
+
+    all_flacs = sorted(Path(audio_dir).rglob("*.flac"))
+    if not all_flacs:
+        raise FileNotFoundError(f"No .flac files found under {audio_dir}")
+
+    by_dir: dict[Path, list[Path]] = {}
+    for fp in all_flacs:
+        by_dir.setdefault(fp.parent, []).append(fp)
+    trial_dirs = [sorted(v)[:k_cand] for v in by_dir.values() if len(v) >= k_cand]
+    if not trial_dirs:
+        if len(all_flacs) < k_cand:
+            raise FileNotFoundError(f"Expected >= {k_cand} .flac files in {audio_dir}, found {len(all_flacs)}")
+        trial_dirs = [all_flacs[:k_cand]]
+
+    streams: list[dict[str, np.ndarray]] = []
+    sr_real = 16000
+    target_segs = max(min_segments, min(n_windows, 120))
+    per_trial = max(1, math.ceil(target_segs / len(trial_dirs)))
+
+    for t_files in trial_dirs:
+        loaded_tracks: list[np.ndarray] = []
+        for fp in t_files:
+            wav, sr_i = sf.read(str(fp), dtype="float32", always_2d=False)
+            if wav.ndim > 1:
+                wav = wav.mean(axis=1)
+            sr_real = int(sr_i)
+            loaded_tracks.append(wav.astype(np.float32))
+        min_len = min(len(w) for w in loaded_tracks)
+        seg_len = min(min_len, sr_real * 2)  # 2 s per segment
+        n_possible = max(1, min_len // seg_len)
+        if len(trial_dirs) == 1 and n_possible < target_segs and min_len > seg_len:
+            stride = max(1, (min_len - seg_len) // max(1, target_segs - 1))
+            starts = list(range(0, min_len - seg_len + 1, stride))[:target_segs]
+        else:
+            starts = [wi * seg_len for wi in range(min(per_trial, n_possible))]
+        for start in starts:
+            streams.append({f"spk_{k}": loaded_tracks[k][start : start + seg_len] for k in range(k_cand)})
+            if len(streams) >= target_segs:
+                break
+        if len(streams) >= target_segs:
+            break
+    return streams, sr_real
+
+
 def load_real_controls_bundle(
     *,
     ea_logits_npz: Path,
     audio_dir: Path | None,
     split: str,
+    selector_ckpt: Path | None = None,
+    gaze_cache_npz: Path | None = None,
+    imu_seq_npz: Path | None = None,
 ) -> dict[str, Any]:
     """Load external real-data artifacts for Stage 5 negative controls.
 
@@ -360,11 +417,49 @@ def load_real_controls_bundle(
         if "cand_mask" in data
         else torch.ones(n_windows, k_cand, dtype=torch.bool)
     )
-    rel_feats = (
-        torch.from_numpy(np.asarray(data["rel_feats"], dtype=np.float32))
-        if "rel_feats" in data
-        else torch.zeros(n_windows, k_cand, len(CANDIDATE_REL_FEATURE_NAMES), dtype=torch.float32)
-    )
+    if "rel_feats" in data:
+        rel_feats = torch.from_numpy(np.asarray(data["rel_feats"], dtype=np.float32))
+    elif gaze_cache_npz is not None:
+        if not gaze_cache_npz.exists():
+            raise FileNotFoundError(f"Missing gaze cache: {gaze_cache_npz}")
+        from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
+        from src.preprocessing.candidate_relative_geometry import (
+            MAESTRO_SPEAKER_AZIMUTH_DEG,
+            azimuth_deg_to_head_unit_vec,
+            extract_headset_gaze_unit_vectors,
+        )
+        from src.preprocessing.gaze_preprocessing import TARGET_FS
+
+        with np.load(gaze_cache_npz, allow_pickle=False) as zg:
+            seq_causal = zg["seq_causal"][:n_windows].astype(np.float32)
+        g_unit, g_val = extract_headset_gaze_unit_vectors(seq_causal)
+        cand_dirs = azimuth_deg_to_head_unit_vec(np.array(MAESTRO_SPEAKER_AZIMUTH_DEG[:k_cand], dtype=np.float32))
+        c_dirs_b = np.broadcast_to(cand_dirs[None, :, :], (n_windows, k_cand, 3)).copy()
+        doa_c = np.ones((n_windows, k_cand), dtype=np.float32)
+        imu_gyro_rad = imu_acc_mps2 = imu_valid = None
+        if imu_seq_npz is not None and imu_seq_npz.exists():
+            f_idx = {c: i for i, c in enumerate(FAST_CHANNELS)}
+            s_idx = {c: i for i, c in enumerate(SLOW_CHANNELS)}
+            with np.load(imu_seq_npz, allow_pickle=False) as zi:
+                slow_a = zi["slow" if "slow" in zi.files else "slow_w"][:n_windows].astype(np.float32)
+                fast_a = zi["fast" if "fast" in zi.files else "fast_w"][:n_windows].astype(np.float32)
+                has_imu = zi["has_imu"][:n_windows].astype(bool)
+            imu_gyro_rad = np.deg2rad(fast_a[:, :, [f_idx["gx_corr_s"], f_idx["gy_corr_s"], f_idx["gz_corr_s"]]] * float(GYRO_SCALE_DPS)).astype(np.float32)
+            imu_acc_mps2 = (fast_a[:, :, [f_idx["acc_dyn_x_s"], f_idx["acc_dyn_y_s"], f_idx["acc_dyn_z_s"]]] * float(ACC_SCALE_MPS2)).astype(np.float32)
+            imu_valid = (slow_a[:, :, s_idx["sample_valid"]] > 0.5).astype(np.float32)
+            imu_valid[~has_imu] = 0.0
+        rel_feats = compute_candidate_relative_features(
+            torch.from_numpy(g_unit),
+            torch.from_numpy(g_val.astype(np.float32)),
+            torch.from_numpy(c_dirs_b),
+            torch.from_numpy(doa_c),
+            imu_gyro_head=torch.from_numpy(imu_gyro_rad) if imu_gyro_rad is not None else None,
+            imu_acc_head=torch.from_numpy(imu_acc_mps2) if imu_acc_mps2 is not None else None,
+            imu_valid=torch.from_numpy(imu_valid) if imu_valid is not None else None,
+            fs=TARGET_FS,
+        )
+    else:
+        rel_feats = torch.zeros(n_windows, k_cand, len(CANDIDATE_REL_FEATURE_NAMES), dtype=torch.float32)
     source_ids = [[f"spk_{k}" for k in range(k_cand)] for _ in range(n_windows)]
 
     ref_model = RefCAADModel(
@@ -376,40 +471,33 @@ def load_real_controls_bundle(
         norm_mode="step_layer",
         direction="centred",
     ).eval()
-    dyn_model = DynamicCandidateAADNet(
-        rel_dim=int(rel_feats.shape[-1]),
-        use_imu_encoder=True,
-        dropout=0.0,
-    ).eval()
+    if selector_ckpt is not None:
+        if not selector_ckpt.exists():
+            raise FileNotFoundError(f"Missing selector checkpoint: {selector_ckpt}")
+        sd = torch.load(selector_ckpt, map_location="cpu", weights_only=True)
+        if isinstance(sd, dict) and "state_dict" in sd:
+            sd = sd["state_dict"]
+        imu_w = sd.get("imu_scorer.0.weight") if isinstance(sd, dict) else None
+        in_imu = int(imu_w.shape[1]) if imu_w is not None else 7
+        use_imu_enc = bool(in_imu in (23, 25))
+        rel_dim = 16 if in_imu in (9, 25) or int(rel_feats.shape[-1]) >= 16 else 14
+        dyn_model = DynamicCandidateAADNet(rel_dim=rel_dim, use_imu_encoder=use_imu_enc, dropout=0.0)
+        dyn_model.load_state_dict(sd, strict=False)
+        dyn_model.eval()
+    else:
+        dyn_model = DynamicCandidateAADNet(
+            rel_dim=int(rel_feats.shape[-1]),
+            use_imu_encoder=True,
+            dropout=0.0,
+        ).eval()
 
-    streams: list[dict[str, np.ndarray]] = []
     if audio_dir is None:
         raise FileNotFoundError(
             "Real-audio evaluation requires --audio-dir pointing to MAESTRO per-speaker .flac tracks "
             "(or pass --synthetic-smoke for local CI verification only)."
         )
-    flac_files = sorted(Path(audio_dir).glob("*.flac"))
-    if len(flac_files) < k_cand:
-        raise FileNotFoundError(
-            f"Expected at least {k_cand} .flac files in {audio_dir}, found {len(flac_files)}."
-        )
-    import soundfile as sf
-
-    loaded_tracks: list[np.ndarray] = []
-    sr_real = 16000
-    for fp in flac_files[:k_cand]:
-        wav, sr_i = sf.read(str(fp), dtype="float32", always_2d=False)
-        if wav.ndim > 1:
-            wav = wav.mean(axis=1)
-        sr_real = int(sr_i)
-        loaded_tracks.append(wav.astype(np.float32))
-    min_len = min(len(w) for w in loaded_tracks)
-    seg_len = min(min_len, sr_real * 2)  # 2-second segment per control window for fast audio checks
-    n_audio_wins = min(n_windows, max(1, min_len // seg_len))
-    for wi in range(n_audio_wins):
-        start = wi * seg_len
-        streams.append({f"spk_{k}": loaded_tracks[k][start : start + seg_len] for k in range(k_cand)})
-    # Subsample metadata/logits to match available real-audio segments when audio_dir holds a single trial
+    streams, sr_real = _load_flac_trial_segments(audio_dir, k_cand=k_cand, n_windows=n_windows, min_segments=60)
+    n_audio_wins = len(streams)
     if n_audio_wins < n_windows:
         ea_logits = ea_logits[:n_audio_wins]
         rel_feats = rel_feats[:n_audio_wins]
@@ -437,7 +525,7 @@ def load_real_controls_bundle(
         "target_idx": target_idx,
         "source_ids": source_ids,
         "streams": streams,
-        "sample_rate_hz": 16000,
+        "sample_rate_hz": sr_real,
     }
 
 
@@ -1019,6 +1107,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--ea-logits-npz", type=Path, default=None, help="Path to Stage 1 pure couple_logits .npz.")
     p.add_argument("--audio-dir", type=Path, default=None, help="Path to real MAESTRO per-speaker .flac tracks.")
+    p.add_argument("--selector-ckpt", type=Path, default=None, help="Trained DynamicCandidateAADNet checkpoint.")
+    p.add_argument("--gaze-cache-npz", type=Path, default=None, help="Optional stage3_8_gaze_cache.npz to compute real rel_feats.")
+    p.add_argument("--imu-seq-npz", type=Path, default=None, help="Optional imu_seq_64hz_v1.npz to compute real rel_feats.")
     p.add_argument("--split", type=str, default="outer_test_20", help="Evaluation split name.")
     p.add_argument(
         "--controller",
@@ -1049,6 +1140,9 @@ def main(argv: list[str] | None = None) -> int:
             ea_logits_npz=args.ea_logits_npz,
             audio_dir=args.audio_dir,
             split=args.split,
+            selector_ckpt=args.selector_ckpt,
+            gaze_cache_npz=args.gaze_cache_npz,
+            imu_seq_npz=args.imu_seq_npz,
         )
 
     summary = run_all_negative_controls(bundle, controller_mode=args.controller, seed=args.seed)

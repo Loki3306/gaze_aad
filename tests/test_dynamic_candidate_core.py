@@ -345,3 +345,41 @@ def test_script62_zero_kl_teacher_and_reporting(tmp_path: Path) -> None:
     assert (tmp_path / "s62" / "dynamic_candidate_summary.json").exists()
     loaded = json.loads((tmp_path / "s62" / "dynamic_candidate_summary.json").read_text(encoding="utf-8"))
     assert "teacher_policy" in loaded
+
+
+def test_gaze_free_imu_16ch_and_masking() -> None:
+    from src.preprocessing.candidate_relative_geometry import (
+        azimuth_deg_to_head_unit_vec,
+        compute_candidate_relative_features,
+    )
+
+    m62 = _load_script62()
+    bsz, t_len, k_max = 4, 64, 5
+    g_dir = torch.zeros((bsz, t_len, 3))
+    g_val = torch.zeros((bsz, t_len))  # zero gaze!
+    c_dirs = azimuth_deg_to_head_unit_vec(torch.tensor([-67.5, -22.5, 22.5, 67.5, 0.0])).unsqueeze(0).expand(bsz, -1, -1)
+    doa_c = torch.ones((bsz, k_max))
+    gyro = torch.zeros((bsz, t_len, 3))
+    gyro[:, :, 1] = 0.8  # horizontal yaw rate omega_y
+    acc = torch.zeros((bsz, t_len, 3))
+    imu_v = torch.ones((bsz, t_len))
+    mask = torch.tensor([[True, True, True, True, False]] * bsz)
+
+    rf16 = compute_candidate_relative_features(
+        g_dir, g_val, c_dirs, doa_c,
+        imu_gyro_head=gyro, imu_acc_head=acc, imu_valid=imu_v,
+        cand_mask=mask, include_gaze_free_yaw=True,
+    )
+    assert rf16.shape == (bsz, k_max, 16)
+    assert torch.all(rf16[:, 4, :] == 0.0)
+    # Channel 14 (imu_yaw_toward_cand) is non-zero even when gaze is zero
+    assert torch.all(rf16[:, 0, 14].abs() > 0.1)
+
+    masked_imu_only = m62._mask_rel_modality(rf16, keep_gaze=False, keep_imu=True, keep_doa=True)
+    assert torch.all(masked_imu_only[:, :, :8] == 0.0)
+    assert torch.all(masked_imu_only[:, 0, 14].abs() > 0.1)
+
+    net16 = DynamicCandidateAADNet(rel_dim=16, use_imu_encoder=False)
+    out = net16(rel_feats=rf16, ea_logits=torch.zeros((bsz, k_max)), cand_mask=mask)
+    assert out["probs"].shape == (bsz, k_max)
+    assert torch.allclose(out["probs"].sum(dim=1), torch.ones(bsz), atol=1e-5)

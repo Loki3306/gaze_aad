@@ -238,3 +238,68 @@ def test_melt_collector_mixed_rows_and_backward_compat(tmp_path: Path) -> None:
     out = adapter.step_selector(rel_feats=rf, ea_logits=ea, source_ids=["a", "b", "c", "d"])
     assert out["probs"].shape == (4,)
     assert np.isclose(np.sum(out["probs"]), 1.0, atol=1e-5)
+
+
+def test_step1a_real_flac_live_sensors_and_fold_guard(tmp_path: Path) -> None:
+    import importlib
+    import soundfile as sf
+
+    s66 = importlib.import_module("scripts.66_dynamic_aad_streaming_e2e")
+
+    # 1. Anti-leakage fold guard
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text(json.dumps({
+        "folds": [{"fold": 0, "train_gidx": [0, 1], "outer_test_gidx": [10, 11, 12, 13]}]
+    }), encoding="utf-8")
+    s66.verify_fold_matched_indices(manifest_p, fold_id=0, eval_indices=[10, 11])
+    with pytest.raises(ValueError, match="Fold-leakage guard"):
+        s66.verify_fold_matched_indices(manifest_p, fold_id=0, eval_indices=[0, 10])
+
+    # 2. Real .flac load + live sensor-to-feature loop + real SI-SDR
+    sr = 16000
+    t = np.arange(sr * 3, dtype=np.float32) / sr
+    flac_dir = tmp_path / "flacs"
+    flac_dir.mkdir()
+    for k in range(4):
+        sf.write(str(flac_dir / f"spk_{k}.flac"), (0.2 * np.sin(2 * np.pi * (180 + 60 * k) * t)).astype(np.float32), sr)
+
+    streams = s66._load_real_flac_streams(flac_dir, k_max=4, sample_rate_hz=sr)
+    assert set(streams.keys()) == {"src_0", "src_1", "src_2", "src_3"}
+
+    n_hops, t_win = 4, 32
+    g_dir = np.zeros((n_hops, t_win, 3), dtype=np.float32)
+    g_dir[:, :, 0] = -0.92  # looking near speaker 0 (-67.5 deg)
+    g_dir[:, :, 2] = 0.38
+    g_val = np.ones((n_hops, t_win), dtype=np.float32)
+    ig = np.zeros((n_hops, t_win, 3), dtype=np.float32)
+    ia = np.zeros((n_hops, t_win, 3), dtype=np.float32)
+    iv = np.ones((n_hops, t_win), dtype=np.float32)
+    ea = np.tile(np.array([[2.5, -0.5, -0.5, -0.5]], dtype=np.float32), (n_hops, 1))
+
+    selector = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=False)
+    selector.eval()
+    summary = s66.run_streaming_e2e(
+        selector=selector,
+        out_dir=tmp_path / "step1a_out",
+        filter_mode="hmm",
+        controller_mode="A_conf",
+        hop_sec=0.25,
+        duration_sec=1.0,
+        k_max=4,
+        speedup=4.0,
+        data_label="TEST_REAL_FLAC_LIVE_SENSORS",
+        ea_logits_seq=ea,
+        gaze_dir_seq=g_dir,
+        gaze_valid_seq=g_val,
+        imu_gyro_seq=ig,
+        imu_acc_seq=ia,
+        imu_valid_seq=iv,
+        target_idx=0,
+        active_k_schedule=[4, 4, 4, 4],
+        extra_audio_streams=streams,
+    )
+    assert summary["deadline_missed"] == 0
+    assert summary["renderer_telemetry"]["clipping_rate"] == 0.0
+    assert summary["renderer_telemetry"]["max_output_peak"] <= 0.95
+    assert summary["real_audio_metrics"] is not None
+    assert np.isfinite(summary["real_audio_metrics"]["si_sdr_gain_db"])

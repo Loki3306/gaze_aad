@@ -41,6 +41,12 @@ CANDIDATE_REL_FEATURE_NAMES: tuple[str, ...] = (
     "imu_conf",
 )
 
+GAZE_FREE_IMU_FEATURE_NAMES: tuple[str, ...] = (
+    "imu_yaw_toward_cand",
+    "imu_yaw_toward_cand_abs",
+)
+CANDIDATE_REL_16_FEATURE_NAMES: tuple[str, ...] = CANDIDATE_REL_FEATURE_NAMES + GAZE_FREE_IMU_FEATURE_NAMES
+
 
 def azimuth_deg_to_head_unit_vec(az_deg: np.ndarray | torch.Tensor) -> np.ndarray | torch.Tensor:
     """Convert horizontal azimuth angle(s) in degrees (+right, 0=front) to unit vectors `(..., 3)`."""
@@ -110,6 +116,7 @@ def compute_candidate_relative_features(
     dwell_deg: float = 15.0,
     cand_mask: torch.Tensor | None = None,
     validate_linear_acc: bool = True,
+    include_gaze_free_yaw: bool = False,
 ) -> torch.Tensor:
     """Compute SO(3)-invariant candidate-relative relationship tensor `(B, K_max, 14)`.
 
@@ -208,6 +215,10 @@ def compute_candidate_relative_features(
         else:
             imu_acc_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
             head_acc_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        # Gaze-free horizontal head-turn alignment: omega_y * d_k_x (gated only by imu_doa_ok)
+        yaw_hm_t = imu_gyro_head[:, :, 1].unsqueeze(1) * d_unit[:, :, :, 0]  # (B, K, T)
+        imu_yaw_toward = ((yaw_hm_t * iv.unsqueeze(1)).sum(dim=-1) / iv_sum) * imu_doa_ok
+        imu_yaw_toward_abs = ((torch.abs(yaw_hm_t) * iv.unsqueeze(1)).sum(dim=-1) / iv_sum) * imu_doa_ok
     else:
         imu_conf = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
         head_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
@@ -215,26 +226,28 @@ def compute_candidate_relative_features(
         head_acc_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
         imu_gyro_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
         imu_acc_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        imu_yaw_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        imu_yaw_toward_abs = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
 
-    feats = torch.stack(
-        [
-            cos_mean * gaze_doa_ok,
-            cos_last * gaze_doa_ok,
-            cross_mean * gaze_doa_ok,
-            vel_toward * gaze_doa_ok,
-            dwell_near * gaze_doa_ok,
-            align_stab * gaze_doa_ok,
-            head_toward,
-            head_toward_abs,
-            head_acc_toward,
-            imu_gyro_mag_mean,
-            imu_acc_mag_mean,
-            gaze_conf,
-            doa_c,
-            imu_conf,
-        ],
-        dim=-1,
-    )
+    feat_list = [
+        cos_mean * gaze_doa_ok,
+        cos_last * gaze_doa_ok,
+        cross_mean * gaze_doa_ok,
+        vel_toward * gaze_doa_ok,
+        dwell_near * gaze_doa_ok,
+        align_stab * gaze_doa_ok,
+        head_toward,
+        head_toward_abs,
+        head_acc_toward,
+        imu_gyro_mag_mean,
+        imu_acc_mag_mean,
+        gaze_conf,
+        doa_c,
+        imu_conf,
+    ]
+    if include_gaze_free_yaw:
+        feat_list.extend([imu_yaw_toward, imu_yaw_toward_abs])
+    feats = torch.stack(feat_list, dim=-1)
     feats = torch.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
     if cand_mask is not None:
         feats = feats * cand_mask.unsqueeze(-1).to(feats.dtype)

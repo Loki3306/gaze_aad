@@ -135,3 +135,54 @@ def test_summary_json_schema_and_roundtrip(smoke_bundle, tmp_path: Path):
 def test_cli_refuses_silent_synthetic_fallback_without_flag():
     rc = nc.main([])
     assert rc != 0
+
+
+def test_real_bundle_with_trained_ckpt_and_multitrial_flac(tmp_path: Path):
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+
+    sr = 16000
+    t = np.arange(sr * 6, dtype=np.float32) / sr  # 6s per track -> strided >=60 segments
+    flac_dir = tmp_path / "flacs" / "eval_001"
+    flac_dir.mkdir(parents=True)
+    for k in range(4):
+        wav = 0.2 * np.sin(2.0 * np.pi * (160.0 + 70.0 * k) * t).astype(np.float32)
+        sf.write(str(flac_dir / f"spk_{k}.flac"), wav, sr)
+
+    n_win = 64
+    rng = np.random.default_rng(7)
+    target = rng.integers(0, 4, size=n_win, dtype=np.int64)
+    ea = rng.normal(0.0, 0.4, size=(n_win, 4)).astype(np.float32)
+    ea[np.arange(n_win), target] += 2.0
+    rf = np.zeros((n_win, 4, 14), dtype=np.float32)
+    rf[:, :, 11] = 0.9
+    rf[:, :, 12] = 0.9
+    rf[:, :, 13] = 0.8
+    rf[np.arange(n_win), target, 0] = 0.85
+    npz_path = tmp_path / "stage5_in.npz"
+    np.savez(
+        npz_path,
+        ea_logits=ea,
+        rel_feats=rf,
+        target_idx=target,
+        subject_ids=np.repeat(np.arange(4), n_win // 4),
+        trial_ids=np.repeat(np.arange(8), n_win // 8),
+    )
+
+    ckpt_path = tmp_path / "sel.pt"
+    model = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True, dropout=0.0)
+    torch.save(model.state_dict(), ckpt_path)
+
+    bundle = nc.load_real_controls_bundle(
+        ea_logits_npz=npz_path,
+        audio_dir=tmp_path / "flacs",
+        split="outer_test_20",
+        selector_ckpt=ckpt_path,
+    )
+    assert len(bundle["streams"]) >= 60
+    summary = nc.run_all_negative_controls(bundle, controller_mode="A_conf", seed=42)
+    assert summary["is_real_audio"] is True
+    assert summary["controls"][0]["metrics"]["fallback_alpha_gaze_max"] > 0.0
+    assert summary["n_controls"] == 8

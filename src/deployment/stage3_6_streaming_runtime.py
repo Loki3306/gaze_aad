@@ -3041,7 +3041,7 @@ class DynamicAADStreamingRuntime:
         *,
         t_rel_sec: float,
         detections: Sequence[Any],
-        rel_feats: torch.Tensor,
+        rel_feats: torch.Tensor | None = None,
         ea_logits: torch.Tensor | None = None,
         eeg: torch.Tensor | None = None,
         audio: list[torch.Tensor] | None = None,
@@ -3049,6 +3049,12 @@ class DynamicAADStreamingRuntime:
         imu_fast: torch.Tensor | None = None,
         has_imu: torch.Tensor | None = None,
         imu_raw_samples: Sequence[tuple[float, np.ndarray, np.ndarray]] | None = None,
+        gaze_dir_head: torch.Tensor | None = None,
+        gaze_valid: torch.Tensor | None = None,
+        imu_gyro_head: torch.Tensor | None = None,
+        imu_acc_head: torch.Tensor | None = None,
+        imu_valid: torch.Tensor | None = None,
+        include_gaze_free_yaw: bool = False,
         omega_head: np.ndarray | None = None,
         onset: float = 0.0,
         onset_prior: np.ndarray | None = None,
@@ -3116,12 +3122,40 @@ class DynamicAADStreamingRuntime:
                     details={"source_id": report.active_source_disappeared},
                 )
 
-            # 3. DynamicCandidateAADNet selector with cand_mask
+            # 3. DynamicCandidateAADNet selector with cand_mask (compute rel_feats live if omitted)
             t0 = time.perf_counter()
             cand_mask_t = torch.from_numpy(cand_mask_np).unsqueeze(0).to(self.device)
-            rf_t = rel_feats.to(self.device)
-            if rf_t.ndim == 2:
-                rf_t = rf_t.unsqueeze(0)
+            if rel_feats is None:
+                if gaze_dir_head is None or gaze_valid is None:
+                    raise ValueError("Provide either `rel_feats` or (`gaze_dir_head`, `gaze_valid`).")
+                from src.preprocessing.candidate_relative_geometry import compute_candidate_relative_features
+
+                c_dirs = torch.from_numpy(np.asarray(cand_batch["cand_dir"], dtype=np.float32)).unsqueeze(0).to(self.device)
+                d_conf = torch.from_numpy(doa_conf_np.astype(np.float32)).unsqueeze(0).to(self.device)
+                g_d = gaze_dir_head.to(self.device)
+                g_v = gaze_valid.to(self.device)
+                if g_d.ndim == 2:
+                    g_d = g_d.unsqueeze(0)
+                if g_v.ndim == 1:
+                    g_v = g_v.unsqueeze(0)
+                ig_h = imu_gyro_head.to(self.device).unsqueeze(0) if (imu_gyro_head is not None and imu_gyro_head.ndim == 2) else (imu_gyro_head.to(self.device) if imu_gyro_head is not None else None)
+                ia_h = imu_acc_head.to(self.device).unsqueeze(0) if (imu_acc_head is not None and imu_acc_head.ndim == 2) else (imu_acc_head.to(self.device) if imu_acc_head is not None else None)
+                iv_h = imu_valid.to(self.device).unsqueeze(0) if (imu_valid is not None and imu_valid.ndim == 1) else (imu_valid.to(self.device) if imu_valid is not None else None)
+                rf_t = compute_candidate_relative_features(
+                    g_d,
+                    g_v,
+                    c_dirs,
+                    d_conf,
+                    imu_gyro_head=ig_h,
+                    imu_acc_head=ia_h,
+                    imu_valid=iv_h,
+                    cand_mask=cand_mask_t,
+                    include_gaze_free_yaw=include_gaze_free_yaw,
+                )
+            else:
+                rf_t = rel_feats.to(self.device)
+                if rf_t.ndim == 2:
+                    rf_t = rf_t.unsqueeze(0)
             ea_t = ea_logits.to(self.device) if ea_logits is not None else None
             if ea_t is not None and ea_t.ndim == 1:
                 ea_t = ea_t.unsqueeze(0)
