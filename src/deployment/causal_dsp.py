@@ -619,8 +619,8 @@ class StatefulCausalGammatonePreprocessor:
     ) -> None:
         if int(fs_in) != AUDIO_FS_RAW or int(fs_out) != TARGET_FS:
             raise ValueError(f"Frozen H1b requires audio {AUDIO_FS_RAW} -> {TARGET_FS} Hz, got {fs_in} -> {fs_out}")
-        if int(n_streams) != N_SPEAKERS or int(n_groups) != DEFAULT_GAMMATONE_GROUPS:
-            raise ValueError(f"Frozen H1b requires {N_SPEAKERS} streams and {DEFAULT_GAMMATONE_GROUPS} bands.")
+        if int(n_streams) < 2 or int(n_groups) != DEFAULT_GAMMATONE_GROUPS:
+            raise ValueError(f"Frozen H1b requires >=2 streams and {DEFAULT_GAMMATONE_GROUPS} bands.")
         if backend not in ("cpu", "cuda"):
             raise ValueError(f"Unknown Gammatone backend '{backend}'")
 
