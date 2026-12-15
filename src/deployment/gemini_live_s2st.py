@@ -36,11 +36,14 @@ class GeminiLiveS2STConfig:
     voice_preference: str = "auto"  # "auto" | "male" | "female" | exact voice name
     input_sr_hz: int = 16000
     output_sr_hz: int = 24000
-    chunk_ms: float = 100.0
+    chunk_ms: float = 40.0
     orig_duck_gain: float = 0.08
     target_tts_rms: float = 0.10
     drain_timeout_sec: float = 8.0
-    max_turn_sec: float = 4.0  # flush turn if speaker talks continuously without a pause
+    min_turn_sec: float = 1.2  # allow early VAD pause flush after 1.2s
+    max_turn_sec: float = 2.2  # hard cap so latency never exceeds ~2.2s + RTT
+    vad_pause_ms: float = 180.0
+    thinking_budget: int = 0  # disable internal thinking monologue for lowest latency
 
 
 def float32_to_pcm16_bytes(x: np.ndarray) -> bytes:
@@ -112,6 +115,7 @@ class GeminiLiveS2STClient:
                 activity_handling=types.ActivityHandling.NO_INTERRUPTION,
             ),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            thinking_config=types.ThinkingConfig(thinking_budget=int(self.cfg.thinking_budget)),
         )
         return client.aio.live.connect(model=self.cfg.model, config=config)
 
@@ -150,8 +154,10 @@ class GeminiLiveS2STClient:
             t0 = time.perf_counter()
 
             async def _sender() -> None:
+                min_turn_samples = int(round(float(self.cfg.min_turn_sec) * sr))
                 max_turn_samples = int(round(float(self.cfg.max_turn_sec) * sr))
                 turn_samples = 0
+                silence_ms = 0.0
                 for s0 in range(0, x.size, chunk_samples):
                     seg = x[s0 : s0 + chunk_samples]
                     pcm = float32_to_pcm16_bytes(seg)
@@ -159,11 +165,21 @@ class GeminiLiveS2STClient:
                         audio=types.Blob(data=pcm, mime_type=f"audio/pcm;rate={sr}")
                     )
                     turn_samples += seg.size
+                    rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+                    if rms < 0.015:
+                        silence_ms += float(self.cfg.chunk_ms)
+                    else:
+                        silence_ms = 0.0
+
                     if realtime_pace:
                         await asyncio.sleep(chunk_sec)
-                    if turn_samples >= max_turn_samples and (s0 + chunk_samples) < x.size:
+
+                    pause_flush = (turn_samples >= min_turn_samples) and (silence_ms >= float(self.cfg.vad_pause_ms))
+                    cap_flush = turn_samples >= max_turn_samples
+                    if (pause_flush or cap_flush) and (s0 + chunk_samples) < x.size:
                         await session.send_realtime_input(audio_stream_end=True)
                         turn_samples = 0
+                        silence_ms = 0.0
                 await session.send_realtime_input(audio_stream_end=True)
                 done_sending.set()
 
