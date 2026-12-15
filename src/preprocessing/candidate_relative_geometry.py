@@ -275,6 +275,9 @@ def compute_candidate_relative_sequence(
     imu_gyro_head: torch.Tensor | None = None,
     imu_acc_head: torch.Tensor | None = None,
     imu_valid: torch.Tensor | None = None,
+    pupil_mean: torch.Tensor | None = None,
+    pupil_valid: torch.Tensor | None = None,
+    include_gaze_speed: bool = False,
     fs: float = TARGET_FS,
     stride: int = 4,
     cand_mask: torch.Tensor | None = None,
@@ -330,10 +333,29 @@ def compute_candidate_relative_sequence(
         hm_t = torch.zeros_like(cos_t)
         ha_t = torch.zeros_like(cos_t)
 
-    seq = torch.stack(
-        [cos_t, sin_t, d_cos, dwell_15, dwell_30, gaze_ok, hm_t, ha_t],
-        dim=2,
-    )  # (B, K, 8, T_sub)
+    chans = [cos_t, sin_t, d_cos, dwell_15, dwell_30, gaze_ok, hm_t, ha_t]
+    if include_gaze_speed:
+        g_spd = torch.zeros_like(cos_t)
+        if t_sub > 1:
+            both_v = gv_k[:, :, 1:] * gv_k[:, :, :-1]
+            dg = torch.linalg.norm(g_exp[:, :, 1:, :] - g_exp[:, :, :-1, :], dim=-1)
+            g_spd[:, :, 1:] = dg * fs_sub * both_v * (doa_c > 0.0).to(dtype) * doa_c
+        chans.append(g_spd)
+    if pupil_mean is not None and pupil_valid is not None:
+        p_sub = pupil_mean[:, ::s].to(dtype)
+        pv_sub = pupil_valid[:, ::s].to(dtype)
+        pv_sum = pv_sub.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        p_mu = (p_sub * pv_sub).sum(dim=-1, keepdim=True) / pv_sum
+        p_var = (((p_sub - p_mu) ** 2) * pv_sub).sum(dim=-1, keepdim=True) / pv_sum
+        p_z = torch.where(pv_sub > 0.5, (p_sub - p_mu) / torch.sqrt(p_var + 1e-4), torch.zeros_like(p_sub))
+        p_z = p_z.unsqueeze(1) * gaze_ok
+        dp = torch.zeros_like(cos_t)
+        if t_sub > 1:
+            pv_both = (pv_sub[:, 1:] * pv_sub[:, :-1]).unsqueeze(1) * (doa_c > 0.0).to(dtype) * doa_c
+            dp[:, :, 1:] = (p_z[:, :, 1:] - p_z[:, :, :-1]) * fs_sub * pv_both
+        chans.extend([p_z, dp])
+
+    seq = torch.stack(chans, dim=2)  # (B, K, C_seq, T_sub)
     seq = torch.nan_to_num(seq, nan=0.0, posinf=0.0, neginf=0.0)
     if cand_mask is not None:
         seq = seq * cand_mask.unsqueeze(-1).unsqueeze(-1).to(dtype)
@@ -357,6 +379,7 @@ def compute_imu_candidate_relative_sequence(
     cand_dir_head: torch.Tensor,
     doa_conf: torch.Tensor,
     *,
+    imu_rel_yaw: torch.Tensor | None = None,
     fs: float = TARGET_FS,
     stride: int = 4,
     cand_mask: torch.Tensor | None = None,
@@ -389,10 +412,15 @@ def compute_imu_candidate_relative_sequence(
     acc_proj = (ia_sub.unsqueeze(1) * d_unit.unsqueeze(2)).sum(dim=-1) * iv_k
     gyro_mag = torch.linalg.norm(ig_sub, dim=-1).unsqueeze(1) * iv_k
 
-    seq = torch.stack(
-        [yaw_rate, yaw_rate_abs, delta_yaw_proj, acc_proj, gyro_mag, iv_k],
-        dim=2,
-    )
+    chans = [yaw_rate, yaw_rate_abs, delta_yaw_proj, acc_proj, gyro_mag, iv_k]
+    if imu_rel_yaw is not None:
+        ry_sub = imu_rel_yaw[:, ::s].to(dtype).unsqueeze(1)  # (B, 1, T_sub)
+        # Project held head yaw relative to t=0 onto candidate azimuth d_k = [sin(az), 0, cos(az)]
+        ry_cos_align = (torch.sin(ry_sub) * d_unit[:, :, 0:1] + torch.cos(ry_sub) * d_unit[:, :, 2:3]) * iv_k
+        ry_sin_align = (torch.cos(ry_sub) * d_unit[:, :, 0:1] - torch.sin(ry_sub) * d_unit[:, :, 2:3]) * iv_k
+        chans.extend([ry_cos_align, ry_sin_align])
+
+    seq = torch.stack(chans, dim=2)
     seq = torch.nan_to_num(seq, nan=0.0, posinf=0.0, neginf=0.0)
     if cand_mask is not None:
         seq = seq * cand_mask.unsqueeze(-1).unsqueeze(-1).to(dtype)

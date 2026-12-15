@@ -47,7 +47,7 @@ from src.preprocessing.candidate_relative_geometry import (
     compute_imu_candidate_relative_sequence,
     extract_headset_gaze_unit_vectors,
 )
-from src.preprocessing.gaze_preprocessing import TARGET_FS
+from src.preprocessing.gaze_preprocessing import CAUSAL_GAZE_CHANNELS, TARGET_FS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -203,6 +203,8 @@ def _permute_and_augment_batch(
             rs_p[:, :, :6, :] *= keep_gd.view(bsz, 1, 1, 1)
             rs_p[:, :, 6, :] *= ((1.0 - drop_gaze) * (1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1)
             rs_p[:, :, 7, :] *= ((1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1)
+            if rs_p.shape[2] > 8:
+                rs_p[:, :, 8:, :] *= keep_gd.view(bsz, 1, 1, 1)
 
         if irs_p is not None:
             irs_p *= ((1.0 - drop_imu) * (1.0 - drop_doa)).view(bsz, 1, 1, 1)
@@ -227,6 +229,8 @@ def _mask_rel_seq_modality(
         return out
     if not keep_gaze:
         out[:, :, :7, :] = 0.0
+        if out.shape[2] > 8:
+            out[:, :, 8:, :] = 0.0
     if not keep_imu:
         out[:, :, 6:8, :] = 0.0
     return out
@@ -800,6 +804,13 @@ def main() -> None:
 
     rel_seq = None
     if args.use_rel_tcn:
+        g_idx = {n: i for i, n in enumerate(CAUSAL_GAZE_CHANNELS)}
+        lp = seq_causal[:, :, g_idx["L_pupil"]]
+        rp = seq_causal[:, :, g_idx["R_pupil"]]
+        lpv = seq_causal[:, :, g_idx["L_pupil_valid"]] > 0.5
+        rpv = seq_causal[:, :, g_idx["R_pupil_valid"]] > 0.5
+        p_valid = (lpv | rpv).astype(np.float32)
+        p_mean = np.where(lpv & rpv, 0.5 * (lp + rp), np.where(lpv, lp, np.where(rpv, rp, 0.0))).astype(np.float32)
         chunks = []
         for s0 in range(0, n_win, 1000):
             s1 = min(n_win, s0 + 1000)
@@ -812,6 +823,9 @@ def main() -> None:
                     imu_gyro_head=torch.from_numpy(imu_gyro_rad[s0:s1]) if imu_gyro_rad is not None else None,
                     imu_acc_head=torch.from_numpy(imu_acc_mps2[s0:s1]) if imu_acc_mps2 is not None else None,
                     imu_valid=torch.from_numpy(imu_valid[s0:s1]) if imu_valid is not None else None,
+                    pupil_mean=torch.from_numpy(p_mean[s0:s1]),
+                    pupil_valid=torch.from_numpy(p_valid[s0:s1]),
+                    include_gaze_speed=True,
                     fs=TARGET_FS,
                     stride=4,
                 ).numpy()
@@ -821,6 +835,7 @@ def main() -> None:
 
     imu_rel_seq = None
     if args.use_imu_rel_tcn and imu_gyro_rad is not None and imu_acc_mps2 is not None and imu_valid is not None:
+        imu_rel_yaw = imu_slow[:, :, _S_IDX["rel_yaw_rad"]] if imu_slow is not None else None
         ichunks = []
         for s0 in range(0, n_win, 1000):
             s1 = min(n_win, s0 + 1000)
@@ -831,6 +846,7 @@ def main() -> None:
                     torch.from_numpy(imu_valid[s0:s1]),
                     torch.from_numpy(c_dirs_b[s0:s1]),
                     torch.from_numpy(doa_c[s0:s1]),
+                    imu_rel_yaw=torch.from_numpy(imu_rel_yaw[s0:s1]) if imu_rel_yaw is not None else None,
                     fs=TARGET_FS,
                     stride=4,
                 ).numpy()
