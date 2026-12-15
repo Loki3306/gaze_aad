@@ -802,15 +802,19 @@ class StatefulCausalGammatonePreprocessor:
 def apply_causal_window_candidate_transforms(
     normed_cands_ktm: np.ndarray,
     perm_slot_to_spk: np.ndarray,
+    *,
+    active_k: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply strictly window-contained `modeq4_8` + per-band `qmatch` + slot permutation on `(4, 640, 8)`.
 
-    Uses only the 640 historical samples inside `[T - 10s, T]` across the 4 candidates.
+    Uses only the 640 historical samples inside `[T - 10s, T]` across the active candidates.
     Never accesses future samples after `T` or ground-truth attended speaker labels.
     """
     A_1 = np.asarray(normed_cands_ktm, dtype=np.float32)[np.newaxis, ...]  # (1, 4, 640, 8)
     A_eq = equalize_modulation_4_8_hz(A_1, fs=float(TARGET_FS), low_hz=4.0, high_hz=8.0, taper_hz=1.0)
-    A_qm = quantile_match_multiband_candidates(A_eq)  # (1, 4, 640, 8)
+    k_act = A_eq.shape[1] if active_k is None else max(1, min(int(active_k), A_eq.shape[1]))
+    A_qm = np.zeros_like(A_eq)
+    A_qm[:, :k_act] = quantile_match_multiband_candidates(A_eq[:, :k_act])  # active slots only
     perm = np.asarray(perm_slot_to_spk, dtype=np.int64)
     A_perm = np.ascontiguousarray(A_qm[0, perm, :, :], dtype=np.float32)  # (4, 640, 8)
     return A_perm, A_qm[0]

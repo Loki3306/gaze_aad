@@ -12,12 +12,15 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import math
 from pathlib import Path
 import sys
 import time
 from typing import Any
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.signal import fftconvolve
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +32,7 @@ s70 = importlib.import_module("scripts.70_step1b_2mic_beamformer_e2e")
 from src.deployment.audio_controller import compute_si_sdr_db
 from src.deployment.audio_renderer import MonoExtractionBoundary, RendererConfig, StreamMixerRenderer
 from src.deployment.audio_source_manager import SourceDetection
+from src.deployment.gcc_phat_doa import CausalGCCPhatDOA
 from src.deployment.neural_separator import (
     CausalNeuralSeparatorConfig,
     CausalOverlapNeuralSeparator,
@@ -39,9 +43,61 @@ from src.deployment.stage3_6_streaming_runtime import (
     DynamicAADRuntimeConfig,
     DynamicAADStreamingRuntime,
 )
+from src.deployment.virtual_mic_array import VirtualArrayConfig, VirtualHeadsetArray
 from src.evaluation.melt_telemetry import MELTCollector
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.ref_c_aad import RefCAADModel
+
+
+def _match_sep_streams_to_doa(
+    sep_hist: np.ndarray,
+    mic_hist: np.ndarray,
+    cand_azs_deg: list[float],
+    *,
+    mic_spacing_m: float = 0.16,
+    sr_hz: int = 16000,
+    delay_hint_smp: int = 4000,
+) -> list[float]:
+    """Assign each separated stream sep_k to a unique GCC-PHAT azimuth via delay-and-sum correlation."""
+    k_src = sep_hist.shape[0]
+    m_az = len(cand_azs_deg)
+    if k_src == 0 or m_az < k_src or mic_hist.shape[1] < delay_hint_smp + 2048:
+        return []
+    win = min(8000, sep_hist.shape[1], mic_hist.shape[1] - delay_hint_smp - 64)
+    if win < 1024:
+        return []
+
+    # Compare recent sep_hist[-win:] against delay-compensated mic_hist
+    s0_mic = mic_hist.shape[1] - delay_hint_smp - win
+    s1_mic = mic_hist.shape[1] - delay_hint_smp
+    score = np.zeros((k_src, m_az), dtype=np.float64)
+
+    for j, az in enumerate(cand_azs_deg):
+        tau_smp = (mic_spacing_m / 343.0) * math.sin(math.radians(float(az))) * float(sr_hz)
+        dl = int(round(0.5 * tau_smp))
+        dr = -dl
+        # Delay-and-sum beam for azimuth az
+        l_seg = mic_hist[0, max(0, s0_mic + dl) : max(0, s1_mic + dl)]
+        r_seg = mic_hist[1, max(0, s0_mic + dr) : max(0, s1_mic + dr)]
+        ln = min(len(l_seg), len(r_seg), win)
+        if ln < 512:
+            continue
+        beam = 0.5 * (l_seg[:ln] + r_seg[:ln])
+        beam = beam - np.mean(beam)
+        b_norm = float(np.linalg.norm(beam)) + 1e-12
+        for k in range(k_src):
+            sk = sep_hist[k, -ln:] - np.mean(sep_hist[k, -ln:])
+            s_norm = float(np.linalg.norm(sk)) + 1e-12
+            # Allow +/- 256 samples (~16 ms) around delay_hint_smp for resampling filter lag
+            pad = min(256, ln // 4)
+            xc = fftconvolve(sk, beam[pad:-pad][::-1], mode="valid")
+            score[k, j] = float(np.max(np.abs(xc))) / (s_norm * b_norm)
+
+    row_ind, col_ind = linear_sum_assignment(-score)
+    out = [cand_azs_deg[0]] * k_src
+    for r, c in zip(row_ind, col_ind):
+        out[r] = float(cand_azs_deg[c])
+    return out
 
 
 def run_realtime_neural_aad_e2e(
@@ -52,6 +108,7 @@ def run_realtime_neural_aad_e2e(
     trial_data: dict[str, Any],
     out_dir: Path,
     n_sources: int = 2,
+    azimuths_deg: list[float] | None = None,
     hop_sec: float = 0.5,
     frame_ms: float = 20.0,
     equal_rms: bool = True,
@@ -64,6 +121,11 @@ def run_realtime_neural_aad_e2e(
         rms = np.sqrt(np.mean(aud_16k ** 2, axis=1, keepdims=True) + 1e-12)
         aud_16k = aud_16k / rms * 0.08
     mix_mono = np.mean(aud_16k, axis=0).astype(np.float64)
+    use_2mic = azimuths_deg is not None and len(azimuths_deg) >= n_sources
+    arr = VirtualHeadsetArray(n_sources, VirtualArrayConfig(sample_rate_hz=16000)) if use_2mic else None
+    doa = CausalGCCPhatDOA() if use_2mic else None
+    mic_ring = np.zeros((2, 16000), dtype=np.float64)
+    sep_ring = np.zeros((n_sources, 16000), dtype=np.float64)
 
     eeg_500 = np.asarray(trial_data["eeg_500hz"], dtype=np.float32)
     gaze_t = np.asarray(trial_data["gaze_t"], dtype=np.float64)
@@ -118,12 +180,13 @@ def run_realtime_neural_aad_e2e(
     n_ticks = min(len(mix_mono) // frame_aud, len(eeg_500) // frame_eeg)
     hops_every_ticks = max(1, int(round((hop_sec * 1000.0) / frame_ms)))
 
-    # Pure permutation-equivariant EEG-audio + neural separation: DOA disabled (has_doa=False)
-    # so AAD relies on EEG-to-separated-stream coupling; confidence=0.5 keeps tracks alive in AudioSourceManager.
+    # When 2-mic DOA is enabled, directions come purely from CausalGCCPhatDOA + stream matching (no oracle).
     dummy_dets = [
         SourceDetection(direction=np.array([0.0, 0.0, 1.0]), confidence=0.5, stream_id=f"sep_{k}", source_id=f"sep_{k}")
         for k in range(n_sources)
     ]
+    last_matched_azs: list[float] | None = None
+    gaze_imu_active = False
 
     g_cur = 0
     i_cur = 0
@@ -140,7 +203,13 @@ def run_realtime_neural_aad_e2e(
         t_sec = (tk + 1) * (frame_ms / 1000.0)
         t_ms = t_sec * 1000.0
         s0, s1 = tk * frame_aud, (tk + 1) * frame_aud
-        mix_f = mix_mono[s0:s1]
+        if arr is not None and doa is not None and azimuths_deg is not None:
+            mic_f = arr.mix_chunk(aud_16k[:, s0:s1], azimuths_deg[:n_sources])
+            doa.push_audio(mic_f)
+            mic_ring = np.concatenate([mic_ring[:, frame_aud:], mic_f.astype(np.float64)], axis=1)
+            mix_f = 0.5 * (mic_f[0] + mic_f[1]).astype(np.float64)
+        else:
+            mix_f = mix_mono[s0:s1]
 
         t0 = time.perf_counter()
         streams = boundary.separate(mix_f)
@@ -153,6 +222,7 @@ def run_realtime_neural_aad_e2e(
 
         sep_arr = np.stack([streams[f"sep_{k}"] for k in range(n_sources)], axis=0)
         sep_chunks.append(sep_arr.astype(np.float32))
+        sep_ring = np.concatenate([sep_ring[:, frame_aud:], sep_arr], axis=1)
         if n_sources < 4:
             sep_4 = np.zeros((4, sep_arr.shape[1]), dtype=sep_arr.dtype)
             sep_4[:n_sources] = sep_arr
@@ -176,10 +246,35 @@ def run_realtime_neural_aad_e2e(
             pipe.imu_prep.advance_clock_to(t_sec)
 
         if (tk + 1) % hops_every_ticks == 0:
+            step_dets = dummy_dets
+            step_has_doa = False
+            if doa is not None:
+                gcc_dets = doa.detect_sources()
+                gcc_azs = sorted(math.degrees(math.atan2(float(d.direction[0]), float(d.direction[2]))) for d in gcc_dets)
+                if len(gcc_azs) >= n_sources:
+                    matched = _match_sep_streams_to_doa(
+                        sep_ring, mic_ring, gcc_azs[: max(n_sources, len(gcc_azs))],
+                        delay_hint_smp=int(separator._step_in),
+                    )
+                    if len(matched) == n_sources:
+                        last_matched_azs = matched
+                if last_matched_azs is not None:
+                    step_dets = [
+                        SourceDetection(
+                            direction=np.array([math.sin(math.radians(az)), 0.0, math.cos(math.radians(az))]),
+                            confidence=0.85,
+                            stream_id=f"sep_{k}",
+                            source_id=f"sep_{k}",
+                        )
+                        for k, az in enumerate(last_matched_azs)
+                    ]
+                    step_has_doa = True
+                    gaze_imu_active = True
+
             res = pipe.step_if_ready(
                 t_ms=t_ms,
-                detections=dummy_dets,
-                has_doa=False,
+                detections=step_dets,
+                has_doa=step_has_doa,
                 deadline_budget_ms=hop_sec * 1000.0,
             )
             if res.get("warmed_up"):
@@ -243,8 +338,13 @@ def run_realtime_neural_aad_e2e(
         "hop_acc_vs_target": float(np.mean([g["top"] == true_sep_idx for g in gain_trace])) if gain_trace else float("nan"),
         "first_boost_t_ms": next((g["t_ms"] for g in gain_trace if max(g["gains_db"].values()) > 0.1), None),
         "max_target_gain_db": float(max((max(g["gains_db"].values()) for g in gain_trace), default=0.0)),
-        "gaze_imu_informative": False,
-        "gaze_imu_note": "All candidates share one dummy direction (no DOA for separated streams): gaze/IMU relative features cannot discriminate candidates. This run is effectively EEG-audio only.",
+        "gaze_imu_informative": bool(gaze_imu_active),
+        "matched_sep_azimuths_deg": [round(a, 1) for a in last_matched_azs] if last_matched_azs is not None else None,
+        "gaze_imu_note": (
+            "Active 2-mic GCC-PHAT DOA matched to separated streams (EEG+Gaze+IMU all active)."
+            if gaze_imu_active
+            else "All candidates share one dummy direction (no DOA for separated streams): EEG-audio only."
+        ),
         "gain_trace": gain_trace,
         "sep_frame_p50_ms": float(np.percentile(sep_ms_list, 50)) if sep_ms_list else 0.0,
         "sep_frame_p99_ms": float(np.percentile(sep_ms_list, 99)) if sep_ms_list else 0.0,

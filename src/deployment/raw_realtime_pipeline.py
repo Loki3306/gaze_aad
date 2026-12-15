@@ -229,7 +229,8 @@ class RawDynamicAADPipeline:
         aud_raw_ws = [r.read_window_ending_at(end_64, self.window_samples) for r in self.aud_rings]
         aud_news = [r.read_window_ending_at(end_64, min(new_samples, self.window_samples)) for r in self.aud_rings]
         aud_norm_ws = self.aud_prep.finalize_candidate_windows(aud_raw_ws, new_hops_ktm=aud_news)
-        _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(4, dtype=np.int64))
+        k_act = len(detections) if (detections and 1 <= len(detections) <= 4) else None
+        _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(4, dtype=np.int64), active_k=k_act)
         aud_fin_ms = (time.perf_counter() - t0) * 1000.0
 
         # 2. Snapshot Gaze + IMU 10s causal windows
