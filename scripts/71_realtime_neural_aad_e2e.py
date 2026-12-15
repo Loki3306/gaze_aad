@@ -189,6 +189,7 @@ def run_realtime_neural_aad_e2e(
     device: str = "cpu",
     save_wav: bool = True,
     data_label: str = "REALTIME_NEURAL_AAD_TOPOLOGY_C",
+    s2st_engine: Any = None,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -282,6 +283,9 @@ def run_realtime_neural_aad_e2e(
     hop_timeline: list[dict[str, Any]] = []
     gain_trace: list[dict[str, Any]] = []
     cur_gains = {f"sep_{k}": 1.0 for k in range(n_sources)}
+    cur_chosen_spk: str | None = None
+    cur_conf: float = 0.0
+    s2st_chunks: list[np.ndarray] = []
 
     for tk in range(n_ticks):
         t_sec = (tk + 1) * (frame_ms / 1000.0)
@@ -303,6 +307,16 @@ def run_realtime_neural_aad_e2e(
         enh_chunks.append(out_f)
         raw_chunks.append(mix_f.astype(np.float32))
         tgt_chunks.append(aud_16k[target_idx, s0:s1].astype(np.float32))
+        if s2st_engine is not None:
+            att_f = streams.get(cur_chosen_spk, out_f) if cur_chosen_spk is not None else out_f
+            s2st_out_f, _ = s2st_engine.step_frame(
+                att_f,
+                chosen_speaker=cur_chosen_spk,
+                confidence_level=cur_conf,
+                t_ms=t_ms,
+                force_flush=(tk == n_ticks - 1),
+            )
+            s2st_chunks.append(s2st_out_f)
 
         sep_arr = np.stack([streams[f"sep_{k}"] for k in range(n_sources)], axis=0)
         sep_chunks.append(sep_arr.astype(np.float32))
@@ -380,6 +394,8 @@ def run_realtime_neural_aad_e2e(
                     cur_gains = {f"sep_{k}": float(tg.get(f"sep_{k}", 1.0)) for k in range(n_sources)}
                 else:
                     raise RuntimeError("step_if_ready returned no target_gains_lin: controller gains would never reach the renderer")
+                cur_chosen_spk = res.get("chosen_speaker")
+                cur_conf = float(res.get("confidence_level", 0.0))
                 gain_trace.append({"t_ms": float(res["t_ms"]), "top": int(np.argmax(np.asarray(res["probs"][:n_sources]))), "gains_db": {k: round(20.0 * float(np.log10(max(v, 1e-6))), 2) for k, v in cur_gains.items()}, "margin": float(res["margin"]), "conf": float(res.get("confidence_level", 0.0))})
 
     runtime.end_session()
@@ -423,6 +439,8 @@ def run_realtime_neural_aad_e2e(
         sf.write(str(out_dir / "raw_mix_active.wav"), raw_act, 16000)
         sf.write(str(out_dir / "neural_aad_enhanced_active.wav"), enh_act, 16000)
         sf.write(str(out_dir / "target_active.wav"), tgt_act, 16000)
+        if s2st_engine is not None and s2st_chunks:
+            sf.write(str(out_dir / "aad_translated_30s.wav"), np.concatenate(s2st_chunks), 16000)
 
     summary = {
         "data_label": data_label,
@@ -454,6 +472,7 @@ def run_realtime_neural_aad_e2e(
             if gaze_imu_active
             else "All candidates share one dummy direction (no DOA for separated streams): EEG-audio only."
         ),
+        "s2st": s2st_engine.summary() if s2st_engine is not None else None,
         "gain_trace": gain_trace,
         "sep_frame_p50_ms": float(np.percentile(sep_ms_list, 50)) if sep_ms_list else 0.0,
         "sep_frame_p99_ms": float(np.percentile(sep_ms_list, 99)) if sep_ms_list else 0.0,
