@@ -230,7 +230,7 @@ def run_step1b_2mic_e2e(
                 if chosen_tr is not None and margin >= 0.05:
                     current_target_az = _dir_to_az_deg(chosen_tr.direction)
                     current_comp_azs = [
-                        _dir_to_az_deg(tr.direction) for tr in runtime.source_manager.tracks() if tr.source_id != chosen
+                        _dir_to_az_deg(tr.direction) for tr in runtime.source_manager.tracks if tr.source_id != chosen
                     ]
                     current_beam_strength = float(np.clip((margin - 0.05) / 0.25, 0.45, 1.0))
                 else:
