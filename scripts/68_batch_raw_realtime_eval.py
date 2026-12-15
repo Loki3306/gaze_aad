@@ -107,7 +107,7 @@ def select_stratified_outer_trials(
             seen_local.add(key)
             trials_in_fold.append((key[0], key[1], int(y_all[g])))
         rng.shuffle(trials_in_fold)
-        for s_num, t_num, tgt in trials_in_fold[:per_fold_k]:
+        for s_num, t_num, tgt in trials_in_fold[: per_fold_k + 2]:
             seen_pairs.add((s_num, t_num))
             picked.append(
                 {
@@ -115,11 +115,11 @@ def select_stratified_outer_trials(
                     "subject_num": s_num,
                     "trial_num": t_num,
                     "subject_str": f"S{s_num:02d}",
-                    "trial_str": f"eval_{t_num + 1:03d}",
+                    "trial_str": f"eval_{(t_num % 100) + 1:03d}",
                     "target_idx": tgt,
                 }
             )
-    return picked[:n_trials]
+    return picked
 
 
 def _extract_raw_trial_from_hf(
@@ -244,14 +244,20 @@ def main(argv: list[str] | None = None) -> int:
     per_trial: list[dict[str, Any]] = []
     print("trial        | f | tgt | hops | ctrl_acc | argmax_acc | maj | fin | si_sdr_gain | miss | cb_p99")
     for idx, tr in enumerate(trials):
+        if len(per_trial) >= args.n_trials:
+            break
         ref_m, sel_m = fold_models[tr["fold"]]
-        trial_data = _extract_raw_trial_from_hf(
-            hf_root=hf_root,
-            subj_str=tr["subject_str"],
-            trial_str=tr["trial_str"],
-            target_idx=tr["target_idx"],
-            duration_sec=args.duration_sec,
-        )
+        try:
+            trial_data = _extract_raw_trial_from_hf(
+                hf_root=hf_root,
+                subj_str=tr["subject_str"],
+                trial_str=tr["trial_str"],
+                target_idx=tr["target_idx"],
+                duration_sec=args.duration_sec,
+            )
+        except FileNotFoundError as exc:
+            print(f"[SKIP] {tr['subject_str']}/{tr['trial_str']}: {exc}")
+            continue
         t_out = args.out_dir / f"{tr['subject_str']}_{tr['trial_str']}"
         summary = s67.run_raw_realtime_e2e(
             ref_model=ref_m,
