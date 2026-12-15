@@ -264,3 +264,41 @@ def test_sensor_separator_delay_alignment_and_segmental_metrics(tmp_path: Path) 
     assert res["n_active_hops"] >= 4
     assert np.isfinite(res["seg_si_sdr_gain_active_db"])
     assert res["first_boost_t_ms"] is None or res["first_boost_t_ms"] >= 10000.0
+
+
+def test_tf_masked_srp_phat_stream_to_doa_matching_unequal_loudness_and_pause() -> None:
+    """Verify T-F masked SRP-PHAT assigns swapped streams to true azimuths even under 3x loudness imbalance & pause."""
+    s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+    rng = np.random.default_rng(19)
+    sr = 16000
+    n = 24000
+    t = np.arange(n, dtype=np.float64) / sr
+    # Disjoint spectral bands (like formants of 2 speakers) with 3x loudness difference
+    b0 = np.fft.irfft(np.fft.rfft(rng.standard_normal(n)) * ((np.fft.rfftfreq(n, 1 / sr) > 300) & (np.fft.rfftfreq(n, 1 / sr) < 1600)), n=n)
+    b1 = np.fft.irfft(np.fft.rfft(rng.standard_normal(n)) * ((np.fft.rfftfreq(n, 1 / sr) > 1700) & (np.fft.rfftfreq(n, 1 / sr) < 4200)), n=n)
+    s0 = b0 / (np.sqrt(np.mean(b0 ** 2)) + 1e-12) * 0.04  # quieter speaker at -55 deg
+    s1 = b1 / (np.sqrt(np.mean(b1 ** 2)) + 1e-12) * 0.12  # 3x louder speaker at +40 deg
+
+    arr = VirtualHeadsetArray(2)
+    mic = arr.mix_chunk(np.stack([s0, s1], axis=0), [-55.0, 40.0]).astype(np.float64)
+
+    # Separator swaps slots (sep_0 = s1 @ +40, sep_1 = s0 @ -55) and delays by 3840 samples (plus 32-sample array base delay)
+    d = 3840
+    arr_d = 32
+    sep_hist = np.zeros((2, 16000), dtype=np.float64)
+    # At sample index t_end = 22000: mic_hist holds mic[6000:22000]; sep_hist holds separated sources for [6000-d-arr_d : 22000-d-arr_d]
+    t_end = 22000
+    mic_hist = mic[:, t_end - 16000 : t_end]
+    sep_hist[0] = s1[t_end - 16000 - d - arr_d : t_end - d - arr_d]
+    sep_hist[1] = s0[t_end - 16000 - d - arr_d : t_end - d - arr_d]
+
+    matched, ema = s71._match_sep_streams_to_doa(sep_hist, mic_hist, [-55.0, 40.0], delay_hint_smp=d)
+    assert matched == [40.0, -55.0], f"Expected [40.0, -55.0] for swapped streams, got {matched}"
+
+    # Next hop: quieter speaker (sep_1) pauses completely -> EMA must hold [-55.0] without flipping
+    sep_pause = sep_hist.copy()
+    sep_pause[1] = 0.0
+    matched_after_pause, _ = s71._match_sep_streams_to_doa(
+        sep_pause, mic_hist, [-55.0, 40.0], sep_phat_ema=ema, delay_hint_smp=d
+    )
+    assert matched_after_pause == [40.0, -55.0], f"Flipped during speech pause: {matched_after_pause}"

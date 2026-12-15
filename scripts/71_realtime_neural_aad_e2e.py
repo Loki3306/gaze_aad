@@ -55,50 +55,80 @@ def _match_sep_streams_to_doa(
     mic_hist: np.ndarray,
     cand_azs_deg: list[float],
     *,
+    sep_phat_ema: np.ndarray | None = None,
     mic_spacing_m: float = 0.16,
     sr_hz: int = 16000,
-    delay_hint_smp: int = 4000,
-) -> list[float]:
-    """Assign each separated stream sep_k to a unique GCC-PHAT azimuth via delay-and-sum correlation."""
+    delay_hint_smp: int = 3840,
+) -> tuple[list[float], np.ndarray | None]:
+    """Assign each separated stream sep_k to its physical 2-mic azimuth via T-F mask-weighted SRP-PHAT."""
     k_src = sep_hist.shape[0]
     m_az = len(cand_azs_deg)
     if k_src == 0 or m_az < k_src or mic_hist.shape[1] < delay_hint_smp + 2048:
-        return []
-    win = min(8000, sep_hist.shape[1], mic_hist.shape[1] - delay_hint_smp - 64)
+        return [], sep_phat_ema
+    win = min(12000, sep_hist.shape[1], mic_hist.shape[1] - delay_hint_smp)
     if win < 1024:
-        return []
+        return [], sep_phat_ema
 
-    # Compare recent sep_hist[-win:] against delay-compensated mic_hist
-    s0_mic = mic_hist.shape[1] - delay_hint_smp - win
-    s1_mic = mic_hist.shape[1] - delay_hint_smp
-    score = np.zeros((k_src, m_az), dtype=np.float64)
+    s_seg = sep_hist[:, -win:]  # (K, win)
+    m_seg = mic_hist[:, mic_hist.shape[1] - delay_hint_smp - win : mic_hist.shape[1] - delay_hint_smp]  # (2, win)
 
-    for j, az in enumerate(cand_azs_deg):
-        tau_smp = (mic_spacing_m / 343.0) * math.sin(math.radians(float(az))) * float(sr_hz)
-        dl = int(round(0.5 * tau_smp))
-        dr = -dl
-        # Delay-and-sum beam for azimuth az
-        l_seg = mic_hist[0, max(0, s0_mic + dl) : max(0, s1_mic + dl)]
-        r_seg = mic_hist[1, max(0, s0_mic + dr) : max(0, s1_mic + dr)]
-        ln = min(len(l_seg), len(r_seg), win)
-        if ln < 512:
-            continue
-        beam = 0.5 * (l_seg[:ln] + r_seg[:ln])
-        beam = beam - np.mean(beam)
-        b_norm = float(np.linalg.norm(beam)) + 1e-12
+    n_fft = 512
+    hop = 160
+    if win < n_fft:
+        return [], sep_phat_ema
+    window = np.hanning(n_fft).astype(np.float64)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr_hz))
+    f_mask = (freqs >= 200.0) & (freqs <= 5500.0)
+    f_sel = freqs[f_mask]
+    n_f = int(np.sum(f_mask))
+
+    n_frames = 1 + (win - n_fft) // hop
+    s_pow = np.zeros((k_src, n_frames, n_f), dtype=np.float64)
+    phat_tf = np.zeros((n_frames, n_f), dtype=np.complex128)
+
+    for fi in range(n_frames):
+        i0 = fi * hop
+        xl = np.fft.rfft(m_seg[0, i0 : i0 + n_fft] * window)[f_mask]
+        xr = np.fft.rfft(m_seg[1, i0 : i0 + n_fft] * window)[f_mask]
+        cross = xl * np.conj(xr)
+        phat_tf[fi] = cross / (np.abs(cross) + 1e-12)
         for k in range(k_src):
-            sk = sep_hist[k, -ln:] - np.mean(sep_hist[k, -ln:])
-            s_norm = float(np.linalg.norm(sk)) + 1e-12
-            # Allow +/- 256 samples (~16 ms) around delay_hint_smp for resampling filter lag
-            pad = min(256, ln // 4)
-            xc = fftconvolve(sk, beam[pad:-pad][::-1], mode="valid")
-            score[k, j] = float(np.max(np.abs(xc))) / (s_norm * b_norm)
+            sk_f = np.fft.rfft(s_seg[k, i0 : i0 + n_fft] * window)[f_mask]
+            s_pow[k, fi] = np.abs(sk_f) ** 2
+
+    tot_pow = np.sum(s_pow, axis=0, keepdims=True) + 1e-12
+    # Dominance weight: emphasize T-F bins where stream k clearly dominates the mixture
+    dom_mask = (s_pow / tot_pow) ** 2 * (s_pow > 1e-8)  # (K, T_f, F_sel)
+
+    if sep_phat_ema is None or sep_phat_ema.shape != (k_src, n_f):
+        ema_state = np.zeros((k_src, n_f), dtype=np.complex128)
+    else:
+        ema_state = sep_phat_ema.copy()
+
+    for k in range(k_src):
+        w_k = dom_mask[k]  # (T_f, F_sel)
+        w_sum = np.sum(w_k, axis=0)  # (F_sel,)
+        act_f = w_sum > 1e-5
+        if np.any(act_f):
+            cur_phat = np.sum(w_k[:, act_f] * phat_tf[:, act_f], axis=0) / w_sum[act_f]
+            uninit = np.abs(ema_state[k, act_f]) < 1e-9
+            blended = 0.80 * ema_state[k, act_f] + 0.20 * cur_phat
+            ema_state[k, act_f] = np.where(uninit, cur_phat, blended)
+
+    score = np.zeros((k_src, m_az), dtype=np.float64)
+    for j, az in enumerate(cand_azs_deg):
+        tau = (float(mic_spacing_m) / 343.0) * math.sin(math.radians(float(az)))
+        steer = np.exp(+1j * 2.0 * math.pi * tau * f_sel)  # (F_sel,)
+        for k in range(k_src):
+            valid_bins = np.abs(ema_state[k]) > 1e-9
+            if np.any(valid_bins):
+                score[k, j] = float(np.mean(np.real(ema_state[k, valid_bins] * steer[valid_bins])))
 
     row_ind, col_ind = linear_sum_assignment(-score)
     out = [cand_azs_deg[0]] * k_src
     for r, c in zip(row_ind, col_ind):
         out[r] = float(cand_azs_deg[c])
-    return out
+    return out, ema_state
 
 
 def _compute_segmental_and_post_boost_gains(
@@ -185,28 +215,35 @@ def run_realtime_neural_aad_e2e(
             "the attended speaker would be absent from the mixture."
         )
 
-    # Stronger neural-separation controller gains (+4 dB target / -14 dB competitors)
+    # Responsive confidence-aware neural-separation controller gains:
+    # grows smoothly from 0 dB -> +5.5 dB target / -16 dB competitor as margin & certainty rise,
+    # and relaxes back toward 0 dB when uncertain.
     ctrl_overrides = {
-        "min_margin": 0.05,
-        "min_norm_certainty": 0.02,
-        "moderate_margin": 0.15,
-        "high_margin": 0.30,
-        "moderate_target_gain_db": 2.5,
-        "moderate_competitor_gain_db": -8.0,
-        "high_target_gain_db": 4.0,
-        "high_competitor_gain_db": -14.0,
-        "competitor_floor_db": -14.0,
+        "tau_sec": 0.9,
+        "min_margin": 0.06,
+        "min_norm_certainty": 0.015,
+        "moderate_margin": 0.16,
+        "high_margin": 0.32,
+        "moderate_certainty": 0.06,
+        "high_certainty": 0.18,
+        "moderate_target_gain_db": 3.0,
+        "moderate_competitor_gain_db": -9.0,
+        "high_target_gain_db": 5.5,
+        "high_competitor_gain_db": -16.0,
+        "competitor_floor_db": -16.0,
     }
     melt = MELTCollector(run_id="step1b_neural_aad")
+    # Note: Mixture-consistent projection already ensures sum_k sep_k == mix_f, so mix_reference_k=1.0
+    # preserves exact 1:1 loudness during 0-10s warmup (no -6 dB volume drop) and true +5.5 dB boost!
     cfg = DynamicAADRuntimeConfig(
         k_max=4,
         hop_sec=hop_sec,
         filter_mode="ema",
         controller_mode="A_conf",
         sample_rate_hz=16000,
-        mix_reference_k=float(n_sources),
+        mix_reference_k=1.0,
         confirm_hits=1,
-        ema_tau_sec=2.0,
+        ema_tau_sec=0.75,
         controller_cfg_overrides=ctrl_overrides,
     )
     runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
@@ -216,7 +253,7 @@ def run_realtime_neural_aad_e2e(
 
     boundary = MonoExtractionBoundary(
         separator=separator,
-        mixer=StreamMixerRenderer(RendererConfig(sample_rate_hz=16000, mix_reference_k=float(n_sources))),
+        mixer=StreamMixerRenderer(RendererConfig(sample_rate_hz=16000, mix_reference_k=1.0)),
     )
 
     frame_aud = int(round((frame_ms / 1000.0) * 16000))
@@ -230,6 +267,7 @@ def run_realtime_neural_aad_e2e(
         for k in range(n_sources)
     ]
     last_matched_azs: list[float] | None = None
+    sep_phat_ema: np.ndarray | None = None
     gaze_imu_active = False
 
     g_cur = 0
@@ -308,9 +346,10 @@ def run_realtime_neural_aad_e2e(
                 gcc_dets = doa.detect_sources()
                 gcc_azs = sorted(math.degrees(math.atan2(float(d.direction[0]), float(d.direction[2]))) for d in gcc_dets)
                 if len(gcc_azs) >= n_sources:
-                    matched = _match_sep_streams_to_doa(
+                    matched, sep_phat_ema = _match_sep_streams_to_doa(
                         sep_ring, mic_ring, gcc_azs[: max(n_sources, len(gcc_azs))],
-                        delay_hint_smp=int(separator._step_in),
+                        sep_phat_ema=sep_phat_ema,
+                        delay_hint_smp=int(delay_ticks * frame_aud),
                     )
                     if len(matched) == n_sources:
                         last_matched_azs = matched
