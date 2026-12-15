@@ -397,10 +397,10 @@ class CausalGazeTCN(nn.Module):
 
 
 def _compute_tcn_norm_stats(tr_seq: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Compute channel-wise normalization stats on train split, branched on 12-ch vs 6-ch."""
+    """Compute channel-wise normalization stats on train split, branched on 16-ch vs 6-ch."""
     n_ch = tr_seq.shape[2]
-    is_causal_12 = (n_ch == len(CAUSAL_GAZE_CHANNELS))
-    if not is_causal_12:
+    is_causal_16 = (n_ch == len(CAUSAL_GAZE_CHANNELS))
+    if not is_causal_16:
         mu = np.mean(tr_seq, axis=(0, 1), keepdims=True)
         sd = np.std(tr_seq, axis=(0, 1), keepdims=True)
         sd = np.where(sd > 1e-6, sd, 1.0)
@@ -435,9 +435,9 @@ def _compute_tcn_norm_stats(tr_seq: np.ndarray) -> tuple[np.ndarray, np.ndarray,
     return mu, sd, True
 
 
-def _apply_tcn_norm(arr: np.ndarray, mu: np.ndarray, sd: np.ndarray, is_causal_12: bool) -> np.ndarray:
+def _apply_tcn_norm(arr: np.ndarray, mu: np.ndarray, sd: np.ndarray, is_causal_16: bool) -> np.ndarray:
     out = ((arr - mu) / sd).astype(np.float32)
-    if is_causal_12:
+    if is_causal_16:
         v2 = arr[:, :, _CH_CAUSAL["gaze2d_valid"]] > 0.5
         v3 = arr[:, :, _CH_CAUSAL["gaze3d_valid"]] > 0.5
         vl = arr[:, :, _CH_CAUSAL["L_pupil_valid"]] > 0.5
