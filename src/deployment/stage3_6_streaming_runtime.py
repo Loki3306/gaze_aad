@@ -2773,7 +2773,11 @@ class DynamicCandidateRollingAdapter:
         ea_logits: torch.Tensor | None = None,
         eeg: torch.Tensor | None = None,
         audio: list[torch.Tensor] | None = None,
-        imu_seq: torch.Tensor | None = None,
+        imu_slow: torch.Tensor | None = None,
+        imu_fast: torch.Tensor | None = None,
+        has_imu: torch.Tensor | None = None,
+        source_ids: Sequence[Any] | None = None,
+        has_doa: bool = True,
     ) -> dict[str, Any]:
         self.selector.eval()
         with torch.no_grad():
@@ -2782,14 +2786,23 @@ class DynamicCandidateRollingAdapter:
                 ea_logits=ea_logits.to(self.device) if ea_logits is not None else None,
                 eeg=eeg.to(self.device) if eeg is not None else None,
                 audio=[a.to(self.device) for a in audio] if audio is not None else None,
-                imu_seq=imu_seq.to(self.device) if imu_seq is not None else None,
+                imu_slow=imu_slow.to(self.device) if imu_slow is not None else None,
+                imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
+                has_imu=has_imu.to(self.device) if has_imu is not None else None,
             )
             probs = out["probs"][0].detach().cpu().numpy()
             alpha = out["alpha"][0].detach().cpu().numpy()
-        ctrl_state = self.controller.update_attention(probs)
+        ctrl_state = self.controller.update_attention(
+            probs,
+            delta_t=self.hop_sec,
+            source_ids=source_ids,
+            has_doa=has_doa,
+        )
         return {
             "probs": probs,
             "alpha": alpha,
+            "alpha_gaze": out["alpha_gaze"][0].detach().cpu().numpy(),
+            "alpha_imu": out["alpha_imu"][0].detach().cpu().numpy(),
             "controller": ctrl_state,
         }
 

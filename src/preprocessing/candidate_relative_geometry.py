@@ -5,7 +5,8 @@ relationship vectors `r_k` for arbitrary K candidate audio sources in the
 user's headset coordinate frame:
   - Never uses world-frame yaw as a fixed-room speaker shortcut.
   - Never assumes fixed speaker count (works for any K >= 2).
-  - Cleanly zeros directional terms when gaze or DOA confidence is zero.
+  - Cleanly disables DOA-dependent features when `doa_conf == 0`, and
+    disables gaze/IMU features independently when those modalities are missing.
 """
 
 from __future__ import annotations
@@ -28,9 +29,13 @@ CANDIDATE_REL_FEATURE_NAMES: tuple[str, ...] = (
     "cos_align_last",
     "cross_norm_mean",
     "gaze_vel_toward_cand",
-    "head_motion_toward_cand",
     "dwell_near_cand",
     "align_stability",
+    "head_motion_toward_cand",
+    "head_motion_toward_cand_abs",
+    "head_acc_toward_cand",
+    "imu_gyro_mag_mean",
+    "imu_acc_mag_mean",
     "gaze_conf",
     "doa_conf",
     "imu_conf",
@@ -69,21 +74,15 @@ def compute_candidate_relative_features(
     doa_conf: torch.Tensor,
     *,
     imu_gyro_head: torch.Tensor | None = None,
+    imu_acc_head: torch.Tensor | None = None,
     imu_valid: torch.Tensor | None = None,
     fs: float = TARGET_FS,
     dwell_deg: float = 15.0,
 ) -> torch.Tensor:
-    """Compute SO(3)-invariant candidate-relative relationship tensor `(B, K, 10)`.
+    """Compute SO(3)-invariant candidate-relative relationship tensor `(B, K, 14)`.
 
-    Args:
-        gaze_dir_head: `(B, T, 3)` unit gaze vectors in headset frame.
-        gaze_valid: `(B, T)` float/bool mask in `{0, 1}`.
-        cand_dir_head: `(B, K, T, 3)` or `(B, K, 3)` candidate unit vectors in headset frame.
-        doa_conf: `(B, K)` candidate DOA confidence in `[0, 1]`.
-        imu_gyro_head: Optional `(B, T, 3)` angular velocity in headset frame.
-        imu_valid: Optional `(B, T)` IMU validity mask.
-    Returns:
-        `(B, K, 10)` matching `CANDIDATE_REL_FEATURE_NAMES`.
+    All directional inputs (`gaze_dir_head`, `cand_dir_head`, `imu_gyro_head`,
+    `imu_acc_head`) are strictly in the headset coordinate frame.
     """
     bsz, t_len, _ = gaze_dir_head.shape
     n_cand = cand_dir_head.shape[1]
@@ -101,63 +100,87 @@ def compute_candidate_relative_features(
     gv = gaze_valid.float()  # (B, T)
     gaze_conf = gv.mean(dim=1, keepdim=True).expand(bsz, n_cand)  # (B, K)
     doa_c = doa_conf.float().clamp(0.0, 1.0)  # (B, K)
-    both_ok = ((gaze_conf > 0.0) & (doa_c > 0.0)).float()  # (B, K)
+    gaze_doa_ok = ((gaze_conf > 0.0) & (doa_c > 0.0)).float()
 
     gv_exp = gv.unsqueeze(1)  # (B, 1, T)
     gv_sum = gv.sum(dim=1, keepdim=True).clamp(min=1.0)  # (B, 1)
 
-    # 1. Cosine alignment (SO(3)-invariant)
+    # 1. Gaze-source alignment & cross-product norm (SO(3)-invariant)
     cos_t = (g_exp * d_unit).sum(dim=-1)  # (B, K, T)
     cos_mean = (cos_t * gv_exp).sum(dim=-1) / gv_sum
-    # Last valid sample alignment (strictly causal)
     idx_t = torch.arange(t_len, device=device, dtype=torch.long).unsqueeze(0).expand(bsz, t_len)
-    last_idx = torch.where(gv > 0.5, idx_t, torch.zeros_like(idx_t)).argmax(dim=1)  # (B,)
-    cos_last = cos_t[torch.arange(bsz, device=device), :, last_idx]  # (B, K)
+    last_idx = torch.where(gv > 0.5, idx_t, torch.zeros_like(idx_t)).argmax(dim=1)
+    cos_last = cos_t[torch.arange(bsz, device=device), :, last_idx]
 
-    # 2. Cross-product magnitude ||g x d_k|| (SO(3)-invariant)
     cross_t = torch.linalg.cross(g_exp, d_unit, dim=-1)
     cross_norm = torch.linalg.norm(cross_t, dim=-1)
     cross_mean = (cross_norm * gv_exp).sum(dim=-1) / gv_sum
 
-    # 3. Gaze velocity toward candidate k
+    # 2. Gaze velocity toward candidate k
     if t_len >= 2:
-        dg = (gaze_dir_head[:, 1:, :] - gaze_dir_head[:, :-1, :]) * float(fs)  # (B, T-1, 3)
-        gv_pair = (gv[:, 1:] * gv[:, :-1]).unsqueeze(1)  # (B, 1, T-1)
-        g_vel_proj = (dg.unsqueeze(1) * d_unit[:, :, 1:, :]).sum(dim=-1)  # (B, K, T-1)
+        dg = (gaze_dir_head[:, 1:, :] - gaze_dir_head[:, :-1, :]) * float(fs)
+        gv_pair = (gv[:, 1:] * gv[:, :-1]).unsqueeze(1)
+        g_vel_proj = (dg.unsqueeze(1) * d_unit[:, :, 1:, :]).sum(dim=-1)
         vel_toward = (g_vel_proj * gv_pair).sum(dim=-1) / gv_pair.sum(dim=-1).clamp(min=1.0)
     else:
         vel_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
 
-    # 4. Head angular motion toward candidate k: det([omega, g, d_k]) = (omega x g) . d_k
+    # 3. Gaze dwell & stability near candidate k
+    cos_thresh = math.cos(math.radians(float(dwell_deg)))
+    dwell_near = (((cos_t >= cos_thresh).float()) * gv_exp).sum(dim=-1) / gv_sum
+    diff_sq = ((cos_t - cos_mean.unsqueeze(-1)) ** 2) * gv_exp
+    align_std = torch.sqrt((diff_sq.sum(dim=-1) / gv_sum).clamp(min=0.0))
+    align_stab = torch.where(gaze_doa_ok > 0.5, 1.0 / (1.0 + align_std), torch.zeros_like(align_std))
+
+    # 4. Candidate-relative IMU features in headset frame (all SO(3)-invariant)
     if imu_gyro_head is not None and imu_valid is not None:
         iv = imu_valid.float()
         imu_conf = iv.mean(dim=1, keepdim=True).expand(bsz, n_cand)
-        w_cross_g = torch.linalg.cross(imu_gyro_head, gaze_dir_head, dim=-1).unsqueeze(1)  # (B, 1, T, 3)
-        hm_t = (w_cross_g * d_unit).sum(dim=-1)  # (B, K, T)
+        imu_ok = (imu_conf > 0.0).float()
+        imu_doa_ok = ((imu_conf > 0.0) & (doa_c > 0.0)).float()
+        all_ok = ((gaze_conf > 0.0) & (imu_conf > 0.0) & (doa_c > 0.0)).float()
+
+        iv_sum = iv.sum(dim=1, keepdim=True).clamp(min=1.0)
+        gyro_mag = torch.linalg.norm(imu_gyro_head, dim=-1)  # (B, T)
+        imu_gyro_mag_mean = ((gyro_mag * iv).sum(dim=1, keepdim=True) / iv_sum).expand(bsz, n_cand) * imu_ok
+
+        # Angular velocity projected onto relative gaze-source axis: dot(omega, cross(g, d_k))
+        g_cross_d = torch.linalg.cross(g_exp, d_unit, dim=-1)  # (B, K, T, 3)
+        hm_t = (imu_gyro_head.unsqueeze(1) * g_cross_d).sum(dim=-1)  # (B, K, T)
         giv = (gv * iv).unsqueeze(1)
-        head_toward = (hm_t * giv).sum(dim=-1) / giv.sum(dim=-1).clamp(min=1.0)
+        giv_sum = giv.sum(dim=-1).clamp(min=1.0)
+        head_toward = ((hm_t * giv).sum(dim=-1) / giv_sum) * all_ok
+        head_toward_abs = ((torch.abs(hm_t) * giv).sum(dim=-1) / giv_sum) * all_ok
+
+        if imu_acc_head is not None:
+            acc_mag = torch.linalg.norm(imu_acc_head, dim=-1)
+            imu_acc_mag_mean = ((acc_mag * iv).sum(dim=1, keepdim=True) / iv_sum).expand(bsz, n_cand) * imu_ok
+            acc_proj = (imu_acc_head.unsqueeze(1) * d_unit).sum(dim=-1)  # (B, K, T)
+            head_acc_toward = ((acc_proj * iv.unsqueeze(1)).sum(dim=-1) / iv_sum) * imu_doa_ok
+        else:
+            imu_acc_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+            head_acc_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
     else:
         imu_conf = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
         head_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
-
-    # 5. Dwell fraction near candidate k
-    cos_thresh = math.cos(math.radians(float(dwell_deg)))
-    dwell_near = (((cos_t >= cos_thresh).float()) * gv_exp).sum(dim=-1) / gv_sum
-
-    # 6. Alignment stability: 1 / (1 + std(cos_t))
-    diff_sq = ((cos_t - cos_mean.unsqueeze(-1)) ** 2) * gv_exp
-    align_std = torch.sqrt((diff_sq.sum(dim=-1) / gv_sum).clamp(min=0.0))
-    align_stab = torch.where(both_ok > 0.5, 1.0 / (1.0 + align_std), torch.zeros_like(align_std))
+        head_toward_abs = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        head_acc_toward = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        imu_gyro_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
+        imu_acc_mag_mean = torch.zeros((bsz, n_cand), device=device, dtype=dtype)
 
     feats = torch.stack(
         [
-            cos_mean * both_ok,
-            cos_last * both_ok,
-            cross_mean * both_ok,
-            vel_toward * both_ok,
-            head_toward * both_ok,
-            dwell_near * both_ok,
-            align_stab * both_ok,
+            cos_mean * gaze_doa_ok,
+            cos_last * gaze_doa_ok,
+            cross_mean * gaze_doa_ok,
+            vel_toward * gaze_doa_ok,
+            dwell_near * gaze_doa_ok,
+            align_stab * gaze_doa_ok,
+            head_toward,
+            head_toward_abs,
+            head_acc_toward,
+            imu_gyro_mag_mean,
+            imu_acc_mag_mean,
             gaze_conf,
             doa_c,
             imu_conf,
