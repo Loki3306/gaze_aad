@@ -96,7 +96,6 @@ class GeminiIncrementalTranslator:
             config=types.GenerateContentConfig(
                 temperature=0.0,
                 max_output_tokens=48,
-                thinking_config=types.ThinkingConfig(thinking_budget=0),
             ),
         )
         out = (getattr(resp, "text", None) or "").strip()
