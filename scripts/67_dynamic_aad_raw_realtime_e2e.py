@@ -142,6 +142,21 @@ def _make_synthetic_raw_trial(
     }
 
 
+_RISK_AWARE_CONTROLLER_OVERRIDES: dict[str, Any] = {
+    "min_margin": 0.25,
+    "min_norm_certainty": 0.10,
+    "moderate_margin": 0.35,
+    "high_margin": 0.50,
+    "moderate_certainty": 0.18,
+    "high_certainty": 0.35,
+    "moderate_target_gain_db": 1.5,
+    "moderate_competitor_gain_db": -2.0,
+    "high_target_gain_db": 4.0,
+    "high_competitor_gain_db": -5.0,
+    "competitor_floor_db": -5.0,
+}
+
+
 def run_raw_realtime_e2e(
     *,
     ref_model: RefCAADModel,
@@ -150,6 +165,7 @@ def run_raw_realtime_e2e(
     out_dir: Path,
     filter_mode: str = "hmm",
     controller_mode: str = "A_conf",
+    controller_profile: str = "default",
     hop_sec: float = 0.5,
     frame_ms: float = 20.0,
     speedup: float = 1.0,
@@ -161,6 +177,7 @@ def run_raw_realtime_e2e(
     if speedup < 0:
         raise ValueError(f"speedup must be >= 0 (0 = unpaced fast-forward), got {speedup}")
 
+    ctrl_overrides = _RISK_AWARE_CONTROLLER_OVERRIDES if controller_profile == "risk_aware" else None
     melt = MELTCollector(run_id=f"stage6_raw_{filter_mode}_{controller_mode}")
     cfg = DynamicAADRuntimeConfig(
         k_max=4,
@@ -170,6 +187,8 @@ def run_raw_realtime_e2e(
         sample_rate_hz=16000,
         confirm_hits=1,
         audio_callback_budget_ms=5.0,
+        ema_tau_sec=2.0 if controller_profile == "risk_aware" else 5.0,
+        controller_cfg_overrides=ctrl_overrides,
     )
     runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
     pipe = RawDynamicAADPipeline(
@@ -308,10 +327,19 @@ def run_raw_realtime_e2e(
         int_sig = np.concatenate(int_chunks)
         si_raw = compute_si_sdr_db(raw_sig, tgt_sig)
         si_enh = compute_si_sdr_db(enh_sig, tgt_sig)
+        si_gain_act = float("nan")
+        if hop_timeline:
+            act_tk = min(len(enh_chunks) - 1, max(0, int(round((hop_timeline[0]["t_ms"] / 1000.0) / (frame_ms / 1000.0)))))
+            if len(enh_chunks) - act_tk > 10:
+                enh_act = np.concatenate(enh_chunks[act_tk:])
+                raw_act = np.concatenate(raw_chunks[act_tk:])
+                tgt_act = np.concatenate(tgt_chunks[act_tk:])
+                si_gain_act = float(compute_si_sdr_db(enh_act, tgt_act) - compute_si_sdr_db(raw_act, tgt_act))
         audio_metrics = {
             "si_sdr_raw_db": float(si_raw),
             "si_sdr_enhanced_db": float(si_enh),
             "si_sdr_gain_db": float(si_enh - si_raw),
+            "si_sdr_gain_active_db": si_gain_act,
             "tir_raw_db": float(compute_target_to_interference_ratio_db(tgt_sig, int_sig)),
         }
 
@@ -345,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--selector-ckpt", type=Path, default=None)
     p.add_argument("--filter-mode", choices=("ema", "hmm"), default="hmm")
     p.add_argument("--controller-mode", choices=("A_conf", "B_heintz", "C_hybrid"), default="A_conf")
+    p.add_argument("--controller-profile", choices=("default", "risk_aware"), default="default")
     p.add_argument("--hop-sec", type=float, default=0.5)
     p.add_argument("--duration-sec", type=float, default=15.0)
     p.add_argument("--speedup", type=float, default=1.0)
@@ -363,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             filter_mode=args.filter_mode,
             controller_mode=args.controller_mode,
+            controller_profile=args.controller_profile,
             hop_sec=args.hop_sec,
             speedup=args.speedup,
             data_label="SYNTHETIC_CI_SMOKE_ONLY_NOT_REAL_PERFORMANCE",
@@ -440,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         filter_mode=args.filter_mode,
         controller_mode=args.controller_mode,
+        controller_profile=args.controller_profile,
         hop_sec=args.hop_sec,
         speedup=args.speedup,
         data_label="REAL_RAW_MAESTRO_REPLAY",

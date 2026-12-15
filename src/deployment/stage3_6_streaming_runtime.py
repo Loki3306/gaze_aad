@@ -2833,6 +2833,7 @@ class DynamicAADRuntimeConfig:
     onset_hold_sec: float = 3.0
     enable_vqf: bool = True
     run_id: str = "dynamic_aad_streaming"
+    controller_cfg_overrides: dict[str, Any] | None = None
 
 
 class DynamicAADStreamingRuntime:
@@ -2906,6 +2907,7 @@ class DynamicAADStreamingRuntime:
                 mix_reference_k=self.cfg.mix_reference_k,
                 safety_peak=self.cfg.safety_peak,
                 temperature=temp_val,
+                **(self.cfg.controller_cfg_overrides or {}),
             ),
         )
         self.renderer = StreamMixerRenderer(

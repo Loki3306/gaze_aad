@@ -190,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--duration-sec", type=float, default=30.0)
     p.add_argument("--filter-mode", choices=("ema", "hmm"), default="hmm")
     p.add_argument("--controller-mode", choices=("A_conf", "B_heintz", "C_hybrid"), default="A_conf")
+    p.add_argument("--controller-profile", choices=("default", "risk_aware"), default="default")
     p.add_argument("--hf-workers", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -242,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     per_trial: list[dict[str, Any]] = []
-    print("trial        | f | tgt | hops | ctrl_acc | argmax_acc | maj | fin | si_sdr_gain | miss | cb_p99")
+    print("trial        | f | tgt | hops | ctrl_acc | argmax_acc | maj | fin | gain_30s | gain_act | miss | cb_p99")
     for idx, tr in enumerate(trials):
         if len(per_trial) >= args.n_trials:
             break
@@ -266,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=t_out,
             filter_mode=args.filter_mode,
             controller_mode=args.controller_mode,
+            controller_profile=args.controller_profile,
             hop_sec=args.hop_sec,
             speedup=0.0,
             data_label="REAL_DATA_BATCH_OUTER_TEST_20",
@@ -284,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
 
         am = summary.get("real_audio_metrics") or {}
         gain_db = float(am.get("si_sdr_gain_db", float("nan")))
+        gain_act_db = float(am.get("si_sdr_gain_active_db", float("nan")))
         cb_p99 = float(summary["audio_callback_stats"]["p99_ms"])
         miss = int(summary["deadline_missed"])
 
@@ -297,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             "si_sdr_raw_db": am.get("si_sdr_raw_db"),
             "si_sdr_enhanced_db": am.get("si_sdr_enhanced_db"),
             "si_sdr_gain_db": gain_db,
+            "si_sdr_gain_active_db": gain_act_db,
             "deadline_missed": miss,
             "hop_compute_p99_ms": float(summary["hop_compute_p99_ms"]),
             "cb_p99_ms": cb_p99,
@@ -306,12 +310,15 @@ def main(argv: list[str] | None = None) -> int:
             f"{tr['subject_str']}/{tr['trial_str']} | {tr['fold']} |  {tgt}  | {len(tl):4d} | "
             f"{row['hop_ctrl_acc']:8.3f} | {row['hop_argmax_acc']:10.3f} | "
             f" {int(row['trial_majority_correct'])}  |  {int(row['trial_final_correct'])}  | "
-            f"{gain_db:+11.3f} | {miss:4d} | {cb_p99:6.3f}"
+            f"{gain_db:+8.3f} | {gain_act_db:+8.3f} | {miss:4d} | {cb_p99:6.3f}"
         )
 
     agg = {
         "data_label": "REAL_DATA_BATCH_OUTER_TEST_20",
         "doa_source": "ORACLE_DOA_PROXY: MAESTRO_SPEAKER_AZIMUTH_DEG",
+        "filter_mode": args.filter_mode,
+        "controller_mode": args.controller_mode,
+        "controller_profile": args.controller_profile,
         "n_trials": len(per_trial),
         "hop_sec": float(args.hop_sec),
         "mean_hop_ctrl_acc": float(np.mean([r["hop_ctrl_acc"] for r in per_trial])),
@@ -320,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
         "trial_final_acc": float(np.mean([r["trial_final_correct"] for r in per_trial])),
         "mean_si_sdr_gain_db": float(np.nanmean([r["si_sdr_gain_db"] for r in per_trial])),
         "median_si_sdr_gain_db": float(np.nanmedian([r["si_sdr_gain_db"] for r in per_trial])),
+        "mean_si_sdr_gain_active_db": float(np.nanmean([r["si_sdr_gain_active_db"] for r in per_trial])),
+        "median_si_sdr_gain_active_db": float(np.nanmedian([r["si_sdr_gain_active_db"] for r in per_trial])),
         "total_deadline_missed": int(sum(r["deadline_missed"] for r in per_trial)),
         "max_cb_p99_ms": float(max(r["cb_p99_ms"] for r in per_trial)),
         "per_trial": per_trial,
