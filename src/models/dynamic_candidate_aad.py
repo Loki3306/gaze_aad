@@ -263,10 +263,13 @@ class DynamicCandidateAADNet(nn.Module):
         q_imu = q_vec[:, :, 2].clamp(0.0, 1.0)
 
         # 1. Candidate-relative gaze score (+ optional causal temporal TCN), gate = q_gaze * q_doa * sigmoid(f(q))
-        gaze_in = rel_feats[:, :, list(_GAZE_IDX)]
-        s_gaze = self.gaze_scorer(gaze_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
-        if self.rel_tcn is not None and rel_seq is not None:
-            s_gaze = s_gaze + self.rel_tcn(rel_seq.to(rel_feats.dtype)) * maskf
+        if bool((q_gaze > 0).any()):
+            gaze_in = rel_feats[:, :, list(_GAZE_IDX)]
+            s_gaze = self.gaze_scorer(gaze_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
+            if self.rel_tcn is not None and rel_seq is not None:
+                s_gaze = s_gaze + self.rel_tcn(rel_seq.to(rel_feats.dtype)) * maskf
+        else:
+            s_gaze = torch.zeros((bsz, n_cand), device=rel_feats.device, dtype=rel_feats.dtype)
         alpha_gaze = (
             torch.sigmoid(self.gaze_reliability_gate(q_vec.reshape(bsz * n_cand, 3)).view(bsz, n_cand))
             * q_gaze * q_doa * maskf
@@ -274,20 +277,23 @@ class DynamicCandidateAADNet(nn.Module):
 
         # 2. Candidate-relative IMU score + DualPathCausalIMUTCN embedding
         #    (h_imu gated by imu_conf over active slots only - independent of gaze_conf).
-        imu_rel_in = rel_feats[:, :, list(self._imu_idx)]
-        if self.imu_dual_encoder is not None:
-            if imu_slow is not None and imu_fast is not None:
-                h_imu, _, _ = self.imu_dual_encoder.encode(imu_slow, imu_fast, has_imu=has_imu)
+        if bool((q_imu > 0).any()):
+            imu_rel_in = rel_feats[:, :, list(self._imu_idx)]
+            if self.imu_dual_encoder is not None:
+                if imu_slow is not None and imu_fast is not None and (has_imu is None or bool(has_imu.any())):
+                    h_imu, _, _ = self.imu_dual_encoder.encode(imu_slow, imu_fast, has_imu=has_imu)
+                else:
+                    h_imu = torch.zeros((bsz, self.imu_embed_dim), device=rel_feats.device, dtype=rel_feats.dtype)
+                imu_conf_b = (q_imu * maskf).sum(dim=1, keepdim=True) / n_act  # (B, 1) continuous
+                h_imu = h_imu.to(rel_feats.dtype) * imu_conf_b
+                imu_in = torch.cat([imu_rel_in, h_imu.unsqueeze(1).expand(bsz, n_cand, -1)], dim=-1)
             else:
-                h_imu = torch.zeros((bsz, self.imu_embed_dim), device=rel_feats.device, dtype=rel_feats.dtype)
-            imu_conf_b = (q_imu * maskf).sum(dim=1, keepdim=True) / n_act  # (B, 1) continuous
-            h_imu = h_imu.to(rel_feats.dtype) * imu_conf_b
-            imu_in = torch.cat([imu_rel_in, h_imu.unsqueeze(1).expand(bsz, n_cand, -1)], dim=-1)
+                imu_in = imu_rel_in
+            s_imu = self.imu_scorer(imu_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
+            if self.imu_rel_tcn is not None and imu_rel_seq is not None:
+                s_imu = s_imu + self.imu_rel_tcn(imu_rel_seq.to(rel_feats.dtype)) * maskf
         else:
-            imu_in = imu_rel_in
-        s_imu = self.imu_scorer(imu_in.reshape(bsz * n_cand, -1)).view(bsz, n_cand) * maskf
-        if self.imu_rel_tcn is not None and imu_rel_seq is not None:
-            s_imu = s_imu + self.imu_rel_tcn(imu_rel_seq.to(rel_feats.dtype)) * maskf
+            s_imu = torch.zeros((bsz, n_cand), device=rel_feats.device, dtype=rel_feats.dtype)
         alpha_imu = (
             torch.sigmoid(self.imu_reliability_gate(q_vec.reshape(bsz * n_cand, 3)).view(bsz, n_cand))
             * q_imu * q_doa * maskf
