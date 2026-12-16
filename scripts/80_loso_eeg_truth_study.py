@@ -31,6 +31,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import copy
+from datetime import datetime
 import importlib
 import json
 from pathlib import Path
@@ -59,6 +60,14 @@ s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
 s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
 s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
 s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def _log(msg: str) -> None:
+    print(f"[{_ts()}] {msg}", flush=True)
 
 
 def verify_disjoint_indices(
@@ -358,7 +367,7 @@ def run_loso_study(
     epochs: int = 30,
     patience: int = 8,
     batch_size: int = 128,
-    streams_per_gpu: int = 2,
+    streams_per_gpu: int = 1,
     seed: int = 42,
     devices: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -409,6 +418,7 @@ def run_loso_study(
         per_subj_arr: list[tuple[str, dict[str, float]] | None] = [None] * n_subj
 
         def _loso_job(s_idx: int, dev_str: str, stream_obj: Any) -> None:
+            t_f0 = time.perf_counter()
             s_test = uniq_subjs[s_idx]
             n_val_s = 2 if n_subj >= 6 else 1
             val_subjs = {uniq_subjs[(s_idx + 1 + k) % n_subj] for k in range(n_val_s)}
@@ -433,11 +443,17 @@ def run_loso_study(
             )
             loso_logits[te_idx] = te_lg  # disjoint te_idx per subject -> zero race
             loso_states_arr[s_idx] = st
-            per_subj_arr[s_idx] = (
-                f"S{s_test:02d}",
-                compute_4way_and_2way_metrics(te_lg, y_all[te_idx], subjects[te_idx], trial_ids[te_idx]),
+            m_s = compute_4way_and_2way_metrics(te_lg, y_all[te_idx], subjects[te_idx], trial_ids[te_idx])
+            per_subj_arr[s_idx] = (f"S{s_test:02d}", m_s)
+            done_n = sum(1 for x in per_subj_arr if x is not None)
+            el = time.perf_counter() - t0
+            eta_s = (el / max(1, done_n)) * (n_subj - done_n)
+            _log(
+                f"LOSO {done_n:2d}/{n_subj} S{s_test:02d} ({dev_str}, {time.perf_counter()-t_f0:.1f}s) | "
+                f"4w={m_s['acc_4way_10s']:.3f} 2w={m_s['acc_2way_10s']:.3f} | stage ETA ~{eta_s:.0f}s"
             )
 
+        _log(f"Stage 2/4: Starting {n_subj}-fold LOSO across {devices} ({len(worker_slots)} worker slots, epochs={epochs}, patience={patience})")
         _run_jobs_lockfree(n_subj, worker_slots, _loso_job)
         loso_states = {uniq_subjs[i]: loso_states_arr[i] for i in range(n_subj) if loso_states_arr[i] is not None}
         report["loso_unseen_subject_8000"] = compute_4way_and_2way_metrics(loso_logits, y_all, subjects, trial_ids)
@@ -491,7 +507,11 @@ def run_loso_study(
             dd_logits = np.zeros((len(y_all), 4), dtype=np.float32)
             dd_eval_mask = np.zeros(len(y_all), dtype=bool)
 
+            t_dd0 = time.perf_counter()
+            dd_done = [0] * n_subj
+
             def _dd_job(s_idx: int, dev_str: str, stream_obj: Any) -> None:
+                t_f0 = time.perf_counter()
                 s_test = uniq_subjs[s_idx]
                 te_idx = np.where((subjects == s_test) & te_c_mask)[0]
                 va_idx = np.where((subjects != s_test) & va_c_mask)[0]
@@ -514,7 +534,12 @@ def run_loso_study(
                 )
                 dd_logits[te_idx] = te_lg
                 dd_eval_mask[te_idx] = True
+                dd_done[s_idx] = 1
+                done_n = sum(dd_done)
+                eta_s = ((time.perf_counter() - t_dd0) / max(1, done_n)) * (n_subj - done_n)
+                _log(f"Doubly-Disjoint {done_n:2d}/{n_subj} S{s_test:02d} ({dev_str}, {time.perf_counter()-t_f0:.1f}s) | stage ETA ~{eta_s:.0f}s")
 
+            _log(f"Stage 3/4: Starting {n_subj}-fold Doubly-Disjoint (Unseen Subj x Unseen Content)")
             _run_jobs_lockfree(n_subj, worker_slots, _dd_job)
             report["doubly_disjoint_unseen_subj_unseen_content"] = compute_4way_and_2way_metrics(
                 dd_logits, y_all, subjects, trial_ids, mask=dd_eval_mask
@@ -547,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--patience", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=128)
-    ap.add_argument("--streams-per-gpu", type=int, default=2)
+    ap.add_argument("--streams-per-gpu", type=int, default=1)
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/loso_truth_study"))
     args = ap.parse_args(argv)
 
@@ -742,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 dd_states_arr[p_idx] = st
 
+            _log(f"Stage 4/4: Training {len(needed_pairs)} fold-matched Doubly-Disjoint models + {n_picked} SepFormer L/R trials")
             _run_jobs_lockfree(len(needed_pairs), worker_slots, _train_dd_pair)
             dd_pair_states = {
                 needed_pairs[i]: dd_states_arr[i] for i in range(len(needed_pairs)) if dd_states_arr[i] is not None
