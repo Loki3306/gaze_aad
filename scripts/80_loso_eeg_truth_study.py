@@ -25,6 +25,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -200,7 +201,7 @@ def _train_pure_coupling_vram(
     cuda_stream: Any = None,
     epochs: int = 30,
     patience: int = 8,
-    batch_size: int = 256,
+    batch_size: int = 128,
     lr: float = 1e-3,
     weight_decay: float = 1e-4,
     seed: int = 42,
@@ -258,9 +259,9 @@ def _train_pure_coupling_vram(
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
                 va_outs = [
                     _fast_pure_coupling_forward(
-                        model, eeg_dev[va_t[s0 : s0 + 512]].float(), aud_bkmt_dev[va_t[s0 : s0 + 512]].float()
+                        model, eeg_dev[va_t[s0 : s0 + 128]].float(), aud_bkmt_dev[va_t[s0 : s0 + 128]].float()
                     ).float()
-                    for s0 in range(0, va_t.numel(), 512)
+                    for s0 in range(0, va_t.numel(), 128)
                 ]
                 va_lg = torch.cat(va_outs, dim=0)
                 va_y = y_dev[va_t]
@@ -282,9 +283,9 @@ def _train_pure_coupling_vram(
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
             te_outs = [
                 _fast_pure_coupling_forward(
-                    model, eeg_dev[te_t[s0 : s0 + 512]].float(), aud_bkmt_dev[te_t[s0 : s0 + 512]].float()
+                    model, eeg_dev[te_t[s0 : s0 + 128]].float(), aud_bkmt_dev[te_t[s0 : s0 + 128]].float()
                 ).float()
-                for s0 in range(0, te_t.numel(), 512)
+                for s0 in range(0, te_t.numel(), 128)
             ]
             te_lg_gpu = torch.cat(te_outs, dim=0)
         cpu_state = {k: v.detach().cpu() for k, v in best_state.items()}
@@ -356,8 +357,8 @@ def run_loso_study(
     manifest: dict[str, Any] | None,
     epochs: int = 30,
     patience: int = 8,
-    batch_size: int = 256,
-    streams_per_gpu: int = 3,
+    batch_size: int = 128,
+    streams_per_gpu: int = 2,
     seed: int = 42,
     devices: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -462,8 +463,15 @@ def run_loso_study(
                 perm_t = te_t[torch.from_numpy(local_rng.permutation(len(te_idx))).to(device=dev, dtype=torch.long)]
                 ab = aud_d[te_t].float()
                 z_e = torch.zeros_like(eeg_d[te_t].float())
-                z_out = _fast_pure_coupling_forward(m, z_e, ab).float().cpu().numpy()
-                p_out = _fast_pure_coupling_forward(m, eeg_d[perm_t].float(), ab).float().cpu().numpy()
+                e_p = eeg_d[perm_t].float()
+                z_out = torch.cat(
+                    [_fast_pure_coupling_forward(m, z_e[s0 : s0 + 128], ab[s0 : s0 + 128]).float() for s0 in range(0, len(te_idx), 128)],
+                    dim=0,
+                ).cpu().numpy()
+                p_out = torch.cat(
+                    [_fast_pure_coupling_forward(m, e_p[s0 : s0 + 128], ab[s0 : s0 + 128]).float() for s0 in range(0, len(te_idx), 128)],
+                    dim=0,
+                ).cpu().numpy()
             if use_cuda and stream_obj is not None:
                 stream_obj.synchronize()
             zero_lg[te_idx] = z_out
@@ -538,8 +546,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--n-rt-trials", type=int, default=10)
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--patience", type=int, default=8)
-    ap.add_argument("--batch-size", type=int, default=256)
-    ap.add_argument("--streams-per-gpu", type=int, default=3)
+    ap.add_argument("--batch-size", type=int, default=128)
+    ap.add_argument("--streams-per-gpu", type=int, default=2)
     ap.add_argument("--out-dir", type=Path, default=Path("/kaggle/working/loso_truth_study"))
     args = ap.parse_args(argv)
 
