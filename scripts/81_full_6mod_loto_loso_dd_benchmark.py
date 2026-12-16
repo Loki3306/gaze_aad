@@ -498,10 +498,13 @@ def main(argv: list[str] | None = None) -> int:
                 torch.from_numpy(g_unit[s0 : s0 + 2000]),
                 torch.from_numpy(g_val[s0 : s0 + 2000].astype(np.float32)),
                 torch.from_numpy(c_dirs_b[s0 : s0 + 2000]),
+                torch.from_numpy(doa_c[s0 : s0 + 2000]),
+                imu_gyro_head=torch.from_numpy(imu_gyro[s0 : s0 + 2000]),
+                imu_acc_head=torch.from_numpy(imu_acc[s0 : s0 + 2000]),
+                imu_valid=torch.from_numpy(imu_val[s0 : s0 + 2000]),
                 pupil_mean=torch.from_numpy(p_mean[s0 : s0 + 2000]),
                 pupil_valid=torch.from_numpy(p_valid[s0 : s0 + 2000]),
-                imu_gyro_head=torch.from_numpy(imu_gyro[s0 : s0 + 2000]),
-                imu_valid=torch.from_numpy(imu_val[s0 : s0 + 2000]),
+                include_gaze_speed=True,
                 fs=64.0, stride=4,
             ).numpy()
             for s0 in range(0, n_win, 2000)
