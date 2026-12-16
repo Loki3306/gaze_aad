@@ -133,7 +133,7 @@ def run_step1b_2mic_e2e(
         controller_cfg_overrides=ctrl_overrides,
     )
     runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
-    pipe = RawDynamicAADPipeline(ref_model=ref_model, runtime=runtime, device=device)
+    pipe = RawDynamicAADPipeline(ref_model=ref_model, runtime=runtime, device=device, n_audio_streams=k_src)
     pipe.reset(session_id="step1b_2mic_0")
     pipe.warmup()
 
@@ -286,6 +286,11 @@ def run_step1b_2mic_e2e(
         sf.write(str(out_dir / "beamformed_active.wav"), enh_act, 16000)
         sf.write(str(out_dir / "target_active.wav"), tgt_act, 16000)
 
+    hop_accs = [
+        int(np.argmax(np.asarray(h["probs"][:k_src], dtype=np.float64))) == target_idx
+        for h in hop_timeline
+        if h.get("probs")
+    ]
     summary = {
         "data_label": data_label,
         "doa_source": "CAUSAL_GCC_PHAT_2MIC (zero ORACLE_DOA_PROXY)",
@@ -295,6 +300,7 @@ def run_step1b_2mic_e2e(
         "doa_lock_t_ms": doa_lock_t_ms,
         "oracle_init": False,
         "n_active_hops": len(hop_timeline),
+        "hop_acc_vs_target": float(np.mean(hop_accs)) if hop_accs else float("nan"),
         "si_sdr_raw_active_db": float(si_raw),
         "si_sdr_beamformed_active_db": float(si_enh),
         "si_sdr_gain_active_db": float(si_enh - si_raw),
