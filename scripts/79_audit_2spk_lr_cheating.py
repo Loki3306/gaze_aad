@@ -12,11 +12,13 @@ attention decoding or an artifact/leakage by running:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib
 import json
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -37,12 +39,36 @@ s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
 s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
 
 
+class _StepCachedSepFn:
+    """Caches exact deterministic SepFormer step outputs for identical audio inputs."""
+
+    def __init__(self, inner_fn: Any) -> None:
+        self.inner_fn = inner_fn
+        self._cache: list[np.ndarray] = []
+        self._step = 0
+        self._recording = True
+
+    def start_replay(self) -> None:
+        self._step = 0
+        self._recording = False
+
+    def __call__(self, x_1d: np.ndarray) -> np.ndarray:
+        if self._recording:
+            out = self.inner_fn(x_1d)
+            self._cache.append(out.copy())
+            return out
+        idx = self._step
+        self._step += 1
+        return self._cache[idx]
+
+
 def run_adversarial_audit(
     *,
     trials_data: list[tuple[str, Any, Any, dict[str, Any]]],
     sep_fn: Any,
     out_dir: Path,
     device: str = "cpu",
+    sep_fns_by_device: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     n = len(trials_data)
@@ -54,10 +80,23 @@ def run_adversarial_audit(
         ("control_swapped_lr_az", [45.0, -45.0], "normal"),
     ]
 
-    results: dict[str, Any] = {}
-    for cond_name, azs, perturb in conditions:
-        rows: list[dict[str, Any]] = []
-        for idx, (label, ref_m, sel_m, base_td) in enumerate(trials_data):
+    # Parallelize across all available GPUs (each trial runs all 5 conditions, reusing cached SepFormer!)
+    dev_list = list(sep_fns_by_device.keys()) if sep_fns_by_device else [device]
+    n_workers = max(1, len(dev_list))
+    dev_locks = {d: threading.Lock() for d in dev_list}
+    rows_by_cond: dict[str, list[dict[str, Any]]] = {c[0]: [None] * n for c in conditions}  # type: ignore[list-item]
+
+    def _run_trial(idx: int) -> None:
+        label, ref_m, sel_m, base_td = trials_data[idx]
+        w_dev = dev_list[idx % n_workers]
+        w_sep_fn = sep_fns_by_device[w_dev] if sep_fns_by_device else sep_fn
+        # Deepcopy models onto worker device so parallel GPUs never contend
+        with dev_locks[w_dev]:
+            local_ref = copy.deepcopy(ref_m)
+            local_sel = copy.deepcopy(sel_m)
+        sep_cache: dict[tuple[float, ...], _StepCachedSepFn] = {}
+
+        for cond_name, azs, perturb in conditions:
             td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=True)
             if perturb == "zero_eeg":
                 td["eeg_500hz"] = np.zeros_like(td["eeg_500hz"])
@@ -66,51 +105,68 @@ def run_adversarial_audit(
                 donor_eeg = np.asarray(donor_td["eeg_500hz"], dtype=np.float32)
                 m = min(len(td["eeg_500hz"]), len(donor_eeg))
                 td["eeg_500hz"] = copy.deepcopy(donor_eeg[:m])
-                # Time-reverse if n == 1 so single-trial smoke still differs
                 if n == 1:
                     td["eeg_500hz"] = td["eeg_500hz"][::-1].copy()
             elif perturb == "zero_imu":
                 td["imu_acc"] = np.zeros_like(td["imu_acc"])
                 td["imu_gyro"] = np.zeros_like(td["imu_gyro"])
 
+            az_key = tuple(azs)
+            if az_key not in sep_cache:
+                cached_fn = _StepCachedSepFn(w_sep_fn)
+                sep_cache[az_key] = cached_fn
+            else:
+                cached_fn = sep_cache[az_key]
+                cached_fn.start_replay()
+
             sep = CausalOverlapNeuralSeparator(
-                sep_fn,
+                cached_fn,
                 CausalNeuralSeparatorConfig(
                     n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
                 ),
             )
-            res = s71.run_realtime_neural_aad_e2e(
-                ref_model=ref_m,
-                selector=sel_m,
-                separator=sep,
-                trial_data=td,
-                out_dir=out_dir / cond_name / label,
-                n_sources=2,
-                azimuths_deg=azs,
-                device=device,
-                save_wav=False,
-                data_label=cond_name.upper(),
-            )
-            rows.append(
-                {
-                    "trial": label,
-                    "target_idx": int(td["target_idx"]),
-                    "true_sep_idx": int(res["true_sep_idx"]),
-                    "hop_acc": float(res["hop_acc_vs_target"]),
-                    "seg_1s_db": float(res["seg_si_sdr_gain_active_db"]),
-                    "post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
-                    "oracle_db": float(res["oracle_sep_gain_active_db"]),
-                }
-            )
+            with dev_locks[w_dev]:
+                res = s71.run_realtime_neural_aad_e2e(
+                    ref_model=local_ref,
+                    selector=local_sel,
+                    separator=sep,
+                    trial_data=td,
+                    out_dir=out_dir / cond_name / label,
+                    n_sources=2,
+                    azimuths_deg=azs,
+                    device=w_dev,
+                    save_wav=False,
+                    data_label=cond_name.upper(),
+                )
+            rows_by_cond[cond_name][idx] = {
+                "trial": label,
+                "target_idx": int(td["target_idx"]),
+                "true_sep_idx": int(res["true_sep_idx"]),
+                "hop_acc": float(res["hop_acc_vs_target"]),
+                "seg_1s_db": float(res["seg_si_sdr_gain_active_db"]),
+                "post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
+                "oracle_db": float(res["oracle_sep_gain_active_db"]),
+            }
+
+    if n_workers > 1 and n > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            list(pool.map(_run_trial, range(n)))
+    else:
+        for i in range(n):
+            _run_trial(i)
+
+    results: dict[str, Any] = {}
+    for cond_name, _, _ in conditions:
+        rows = rows_by_cond[cond_name]
         accs = [r["hop_acc"] for r in rows]
-        pbs = [r["post_boost_db"] for r in rows]
+        pbs = [r["post_boost_db"] for r in rows if np.isfinite(r["post_boost_db"])]
         results[cond_name] = {
             "n_trials": len(rows),
             "hop_acc_mean": float(np.nanmean(accs)),
             "hop_acc_median": float(np.nanmedian(accs)),
             "hop_acc_min": float(np.nanmin(accs)),
             "hop_acc_max": float(np.nanmax(accs)),
-            "post_boost_mean_db": float(np.nanmean(pbs)),
+            "post_boost_mean_db": float(np.mean(pbs)) if pbs else float("nan"),
             "seg_1s_mean_db": float(np.nanmean([r["seg_1s_db"] for r in rows])),
             "rows": rows,
         }
@@ -211,11 +267,31 @@ def main(argv: list[str] | None = None) -> int:
             continue
         trials_data.append((f"{tr['subject_str']}_{tr['trial_str']}", ref_m, sel_m, td))
 
-    sb_dev = "cuda:0" if args.device == "cuda" else args.device
-    sep_fn = make_speechbrain_sepformer_fn(
-        model_id="speechbrain/sepformer-libri2mix", savedir=str(args.sep_dir), device=sb_dev
+    import torch
+
+    n_gpus = torch.cuda.device_count() if args.device.startswith("cuda") and torch.cuda.is_available() else 0
+    if n_gpus >= 2:
+        sep_fns_by_device = {
+            f"cuda:{g}": make_speechbrain_sepformer_fn(
+                model_id="speechbrain/sepformer-libri2mix", savedir=str(args.sep_dir), device=f"cuda:{g}"
+            )
+            for g in range(n_gpus)
+        }
+        sep_fn = sep_fns_by_device["cuda:0"]
+        print(f"Using {n_gpus} GPUs in parallel: {list(sep_fns_by_device.keys())}")
+    else:
+        sb_dev = "cuda:0" if args.device == "cuda" else args.device
+        sep_fn = make_speechbrain_sepformer_fn(
+            model_id="speechbrain/sepformer-libri2mix", savedir=str(args.sep_dir), device=sb_dev
+        )
+        sep_fns_by_device = None
+    rep = run_adversarial_audit(
+        trials_data=trials_data,
+        sep_fn=sep_fn,
+        out_dir=args.out_dir,
+        device=args.device,
+        sep_fns_by_device=sep_fns_by_device,
     )
-    rep = run_adversarial_audit(trials_data=trials_data, sep_fn=sep_fn, out_dir=args.out_dir, device=args.device)
     print("\n=== ADVERSARIAL AUDIT SUMMARY ===")
     for k, v in rep.items():
         print(
