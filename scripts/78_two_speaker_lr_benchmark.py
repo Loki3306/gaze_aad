@@ -160,6 +160,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-sepformer", action="store_true", help="Benchmark CPU MVDR+IPD only (Pi 5 mode)")
     ap.add_argument("--save-wav", action="store_true")
     ap.add_argument("--hf-root", type=Path, default=Path("/kaggle/working/hf_maestro_raw_cache"))
+    ap.add_argument(
+        "--oof-npz",
+        type=Path,
+        default=Path("/kaggle/input/datasets/lowk1ee/stage3-6-confirmatory-freeze-bundle/stage3_6_confirmatory_freeze/stage3_6_oof_predictions.npz"),
+    )
+    ap.add_argument("--split-manifest", type=Path, default=None)
     ap.add_argument("--h1b-dir", type=Path, default=None)
     ap.add_argument("--selector-dir", type=Path, default=None)
     ap.add_argument("--sep-dir", type=Path, default=Path("/kaggle/working/sb_2spk"))
@@ -191,24 +197,65 @@ def main(argv: list[str] | None = None) -> int:
     if args.h1b_dir is None or args.selector_dir is None:
         raise SystemExit("--h1b-dir and --selector-dir are required for real MAESTRO evaluation.")
 
-    # Load outer_test_20 manifest trials via script 68 helper
-    manifest_p = args.h1b_dir.parent.parent / "split_manifest_52_12_16_20.json"
-    if not manifest_p.exists():
-        raise SystemExit(f"Could not find split_manifest_52_12_16_20.json next to {args.h1b_dir}")
-    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-    outer_trials = manifest.get("outer_test_20", [])[: args.n_trials]
+    import os
+    from huggingface_hub import snapshot_download
 
-    trials_data = []
-    for tr in outer_trials:
-        fold = int(tr.get("fold", 0))
-        subj = str(tr["subject_str"])
-        tid = str(tr["trial_str"])
-        tgt = int(tr["target_idx"])
-        ref_m, sel_m = s68._load_fold_models(fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
-        td = s68._extract_raw_trial_from_hf(
-            hf_root=args.hf_root, subj_str=subj, trial_str=tid, target_idx=tgt, duration_sec=30.0
+    manifest_p = args.split_manifest or (args.h1b_dir.parent.parent / "split_manifest_52_12_16_20.json")
+    if not manifest_p.exists():
+        raise SystemExit(f"Could not find split_manifest_52_12_16_20.json at {manifest_p}")
+
+    # Request extra candidates in case any trial is missing a modality parquet on HF
+    cand_trials = s68.select_stratified_outer_trials(
+        oof_npz=args.oof_npz,
+        split_manifest=manifest_p,
+        n_trials=int(args.n_trials) + 10,
+        seed=42,
+    )
+    patterns: list[str] = []
+    for tr in cand_trials:
+        s_str, t_str = tr["subject_str"], tr["trial_str"]
+        patterns.extend(
+            [
+                f"data/eeg/subject={s_str}/trial={t_str}.parquet",
+                f"data/gaze/subject={s_str}/trial={t_str}.parquet",
+                f"data/imu/subject={s_str}/trial={t_str}.parquet",
+                f"media/timing/subject={s_str}/trial={t_str}.json",
+                f"media/audio/{t_str}/*.flac",
+            ]
         )
-        trials_data.append((f"{subj}_{tid}", ref_m, sel_m, td))
+    hf_root = Path(
+        snapshot_download(
+            repo_id="aspire-osu/maestro-eeg-dataset",
+            repo_type="dataset",
+            allow_patterns=patterns,
+            local_dir=str(args.hf_root),
+            max_workers=16,
+            token=os.environ.get("HF_TOKEN") or None,
+        )
+    )
+
+    fold_models: dict[int, tuple[Any, Any]] = {}
+    trials_data = []
+    for tr in cand_trials:
+        if len(trials_data) >= int(args.n_trials):
+            break
+        fold = int(tr["fold"])
+        if fold not in fold_models:
+            fold_models[fold] = s68._load_fold_models(
+                fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir
+            )
+        ref_m, sel_m = fold_models[fold]
+        try:
+            td = s68._extract_raw_trial_from_hf(
+                hf_root=hf_root,
+                subj_str=tr["subject_str"],
+                trial_str=tr["trial_str"],
+                target_idx=int(tr["target_idx"]),
+                duration_sec=30.0,
+            )
+        except FileNotFoundError:
+            continue
+        trials_data.append((f"{tr['subject_str']}_{tr['trial_str']}", ref_m, sel_m, td))
 
     sep_fn = None
     if not args.skip_sepformer:
