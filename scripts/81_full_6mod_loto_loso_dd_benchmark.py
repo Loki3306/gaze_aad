@@ -437,6 +437,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Missing required dataset arguments.")
 
     t_all0 = time.perf_counter()
+
+    def _ts(msg: str) -> None:
+        dt = time.perf_counter() - t_all0
+        print(f"[+{dt:6.1f}s] {msg}", flush=True)
+
+    _ts("Starting full 6-modality x 3-regime benchmark...")
     if torch.cuda.is_available():
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -450,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
         foo = io_pool.submit(lambda: np.load(str(args.oof_npz), allow_pickle=True))
         fme = io_pool.submit(lambda: np.load(str(args.meta_npz), allow_pickle=False))
         zb, zg, zi, zo, zm = fb2.result(), fgz.result(), fim.result(), foo.result(), fme.result()
+    _ts("Loaded all NPZ caches in parallel.")
 
     eeg_np = zb["eeg"].astype(np.float32)
     aud_np = zb["audio"].astype(np.float32)
@@ -558,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
     s80._run_jobs_lockfree(len(uniq_subjs), dd_slots, _dd_ref_job)
     dd_states = {uniq_subjs[i]: dd_states_arr[i] for i in range(len(uniq_subjs)) if dd_states_arr[i] is not None}
     del vram_dd
+    _ts(f"DD-LOSO RefCAADModel ready ({len(dd_states)} subjects). Running 18-cell offline matrix in VRAM...")
 
     # 1. Offline 6-Modality x 3-Regime Matrix
     off_res = run_offline_6mod_matrix(
@@ -577,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         devices=devs,
     )
     sel_ckpts = off_res["selector_ckpts"]
+    _ts("Finished 18-cell offline matrix. Starting real-time 2-speaker SepFormer E2E...")
 
     # 2. Real-Time 2-Speaker E2E (with REAL MAESTRO azimuths so Gaze/IMU align!) across all 18 cells
     rt_table: dict[str, Any] = {}
@@ -655,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
             for f in [sp.submit(_presep, s) for s in range(len(gpu_seps))]:
                 f.result()
         del gpu_seps
+        _ts(f"Pre-separated {n_rt} trials on {devs}. Replaying {len(MODALITIES)*3*n_rt} real-time runs across {n_cpu} CPU + {len(devs)} GPU workers...")
 
         # Preload LOTO H1b models
         loto_h1b = {
