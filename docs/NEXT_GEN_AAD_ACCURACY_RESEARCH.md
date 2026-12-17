@@ -1,0 +1,30 @@
+# Next-Generation Causal AAD Accuracy Roadmap (2024–2026 Literature Synthesis)
+
+This document records the research findings and controlled experimental roadmap designed to push our 6-channel causal EEG + Gaze + IMU AAD system beyond its current baseline (`LOTO 50.91% / LOSO 47.70% / DD-LOSO 45.31%` 4-way 10 s; `72.16% / 71.06% / 67.37%` 2-way 10 s).
+
+---
+
+## 1. Current Bottlenecks Diagnosed
+
+| Regime | EEG-only 4w 10s | Multimodal (`eeg+imu+gaze`) 4w 10s | Multimodal 2w 10s | Primary Bottleneck |
+| :--- | :---: | :---: | :---: | :--- |
+| **LOTO** | `41.44%` | `50.91%` | `72.16%` | Audio representation (8-band Gammatone only) + coarse 5-seg correlation |
+| **LOSO** | `37.97%` | `47.70%` | `71.06%` | Cross-subject 6-ch EEG spatial covariance shift (`-3.5%` drop) |
+| **DD-LOSO** | `34.50%` | `45.31%` | `67.37%` | Unseen subject + unseen story generalization (`-6.9%` drop vs LOTO) |
+
+---
+
+## 2. Literature-Backed Upgrades (2024–2026)
+
+1. **Experiment A — Causal Online Euclidean / Riemannian Alignment (`scripts/87_causal_ea_ablation.py`, `src/preprocessing/causal_ea.py`):**
+   - *Basis:* ICASSP 2026 EEG-AAD Challenge cross-subject/cross-session solutions (Euclidean Alignment / Riemannian Tangent-Space / Sequential Geodesic Adaptation).
+   - *Method:* For each subject's chronological windows $X_i \in \mathbb{R}^{6 \times T}$, maintain a strictly causal EMA spatial covariance $\bar{C}_i = (1-\alpha)\bar{C}_{i-1} + \alpha C_i$ with shrinkage $\tilde{C}_i = (1-\lambda)\bar{C}_i + \lambda \frac{\mathrm{tr}(\bar{C}_i)}{6}I_6$, and whiten $X_i \leftarrow \tilde{C}_i^{-1/2} X_i$ (zero future-trial leakage).
+   - *Control:* 1-factor ablation on `b2_packed_8000.npz` comparing identical `RefCAADModel` across LOTO, 16-fold LOSO, and 16-fold DD-LOSO.
+
+2. **Experiment B — Speech Foundation Features (`WavLM` / `HuBERT` + Spectral-Flux Onsets):**
+   - *Basis:* ICASSP 2024 Auditory EEG Challenge winning teams & 2024–2026 `WavLM`/`wav2vec 2.0` match-mismatch studies.
+   - *Method:* Augment 8-band Gammatone envelopes with causal/chunked intermediate-layer `WavLM` projections (16–32 dims) + half-wave rectified spectral-flux onsets.
+
+3. **Experiment C — Causal Cross-Attention / Mamba (`SWIM`-style) + Early Saccade-Gated Fusion:**
+   - *Basis:* `SWIM` (CNN + Mamba) & `VLAAI`/`Conformer` EEG-Audio decoders.
+   - *Method:* Replace 5-segment scalar Pearson correlation in `RefCAADModel` with causal `0–450 ms` lag cross-attention/SSM blocks, trained on multi-horizon (`2s + 5s + 10s`) InfoNCE with early Gaze/IMU saccade-gating.
