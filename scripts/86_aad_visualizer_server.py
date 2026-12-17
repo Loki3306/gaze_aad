@@ -25,6 +25,7 @@ import asyncio
 import importlib
 import json
 from pathlib import Path
+import struct
 import sys
 import threading
 import time
@@ -36,7 +37,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT := str(REPO_ROOT)) not in sys.path:
     sys.path.insert(0, ROOT)
 
+s84 = importlib.import_module("scripts.84_live_room_sep_server")
 s85 = importlib.import_module("scripts.85_local_stereo_room_sep")
+from src.deployment.maestro_live_runner import MaestroLiveRunner
 
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
@@ -71,10 +74,19 @@ def _az_el_to_xyz(az_deg: float, el_deg: float) -> list[float]:
 class AADTelemetryEngine:
     """Thread-safe 30 Hz state & signal generator bridging live audio + sensors + UI."""
 
-    def __init__(self, *, enable_audio: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        enable_audio: bool = True,
+        maestro_runner: MaestroLiveRunner | None = None,
+        maestro_kwargs: dict[str, Any] | None = None,
+    ) -> None:
         self.lock = threading.Lock()
         self.mode: str = "synthetic"  # "live_room" | "synthetic" | "replay"
         self.enable_audio = bool(enable_audio)
+        self.maestro_runner = maestro_runner
+        self._maestro_kwargs: dict[str, Any] = dict(maestro_kwargs or {})
+        self._replay_error: str | None = None
         self.sep = s85.StereoSpatialSeparator()
         self.sep.mode = "split"
         self.sep.auto_level = True
@@ -165,6 +177,16 @@ class AADTelemetryEngine:
             self._replay_idx = 0
         return len(self._replay_frames)
 
+    def ensure_maestro_runner(self) -> MaestroLiveRunner | None:
+        if self.maestro_runner is None:
+            try:
+                self.maestro_runner = MaestroLiveRunner(**self._maestro_kwargs)
+                self._replay_error = None
+            except Exception as exc:
+                self._replay_error = str(exc)
+                return None
+        return self.maestro_runner
+
     def apply_control(self, msg: dict[str, Any]) -> None:
         """Handle control messages from Web / iOS clients."""
         kind = msg.get("type", "")
@@ -173,6 +195,31 @@ class AADTelemetryEngine:
                 m = str(msg.get("mode", "synthetic"))
                 if m in ("live_room", "synthetic", "replay"):
                     self.mode = m
+                    if m == "replay":
+                        runner = self.ensure_maestro_runner()
+                        if runner is not None and runner.available_trials():
+                            try:
+                                runner.play()
+                            except Exception as exc:
+                                self._replay_error = str(exc)
+                    elif self.maestro_runner is not None:
+                        self.maestro_runner.pause()
+            elif kind == "replay_ctrl":
+                action = str(msg.get("action", ""))
+                runner = self.ensure_maestro_runner()
+                if runner is not None:
+                    try:
+                        if action == "play":
+                            runner.play()
+                        elif action == "pause":
+                            runner.pause()
+                        elif action == "restart":
+                            runner.restart()
+                        elif action == "select_trial" and msg.get("trial_id"):
+                            runner.select_trial(str(msg["trial_id"]))
+                        self._replay_error = None
+                    except Exception as exc:
+                        self._replay_error = str(exc)
             elif kind == "head_gaze":
                 # Live webcam / ARKit / manual pose update
                 if "euler_deg" in msg and len(msg["euler_deg"]) == 3:
@@ -193,6 +240,8 @@ class AADTelemetryEngine:
                 for k in ("eeg", "gaze", "imu"):
                     if k in msg:
                         self.mod_enabled[k] = bool(msg[k])
+                        if self.maestro_runner is not None:
+                            self.maestro_runner.set_mod_enabled(k, bool(msg[k]))
             elif kind == "set_audio":
                 if "steer_mode" in msg:
                     self.audio_steer_mode = str(msg["steer_mode"])
@@ -209,6 +258,15 @@ class AADTelemetryEngine:
 
     def step_telemetry(self) -> dict[str, Any]:
         """Advance state by one ~33 ms tick and return a `TelemetryFrame v1` dict."""
+        with self.lock:
+            mode_now = self.mode
+            runner = self.maestro_runner
+        if mode_now == "replay" and runner is not None:
+            pkt = runner.get_telemetry_frame()
+            if self._replay_error:
+                pkt["audio"]["audio_error"] = self._replay_error
+            return pkt
+
         now = time.perf_counter()
         with self.lock:
             dt = max(1e-3, min(0.1, now - self._last_tick))
@@ -362,13 +420,22 @@ class AADTelemetryEngine:
 
 
 def create_app(engine: AADTelemetryEngine) -> Any:
-    """Create aiohttp app serving `/ws/telemetry`, `/api/health`, and `web/dist`."""
+    """Create aiohttp app serving `/ws/telemetry`, `/ws/maestro-audio`, `/api/health`, and `web/dist`."""
     from aiohttp import WSMsgType, web
+    import queue as _queue
 
     clients: set[web.WebSocketResponse] = set()
+    audio_clients: set[web.WebSocketResponse] = set()
 
     async def health_handler(_req: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "mode": engine.mode, "clients": len(clients)})
+        return web.json_response(
+            {
+                "ok": True,
+                "mode": engine.mode,
+                "clients": len(clients),
+                "audio_clients": len(audio_clients),
+            }
+        )
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse()
@@ -393,6 +460,18 @@ def create_app(engine: AADTelemetryEngine) -> Any:
             clients.discard(ws)
         return ws
 
+    async def ws_audio_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        audio_clients.add(ws)
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            audio_clients.discard(ws)
+        return ws
+
     async def broadcast_loop(app: web.Application) -> None:
         try:
             while True:
@@ -410,19 +489,52 @@ def create_app(engine: AADTelemetryEngine) -> Any:
         except asyncio.CancelledError:
             pass
 
+    async def audio_broadcast_loop(app: web.Application) -> None:
+        try:
+            while True:
+                runner = engine.maestro_runner
+                if engine.mode == "replay" and runner is not None:
+                    while True:
+                        try:
+                            seq, raw_mix, enhanced = runner.audio_queue.get_nowait()
+                        except _queue.Empty:
+                            break
+                        if not audio_clients:
+                            continue
+                        raw_i16 = np.clip(np.round(raw_mix * 32767.0), -32768, 32767).astype("<i2")
+                        enh_i16 = np.clip(np.round(enhanced * 32767.0), -32768, 32767).astype("<i2")
+                        pkt = struct.pack("<I", int(seq)) + raw_i16.tobytes() + enh_i16.tobytes()
+                        dead: list[web.WebSocketResponse] = []
+                        for ws in list(audio_clients):
+                            try:
+                                await ws.send_bytes(pkt)
+                            except Exception:
+                                dead.append(ws)
+                        for d in dead:
+                            audio_clients.discard(d)
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            pass
+
     async def on_startup(app: web.Application) -> None:
         app["broadcaster"] = asyncio.create_task(broadcast_loop(app))
+        app["audio_broadcaster"] = asyncio.create_task(audio_broadcast_loop(app))
 
     async def on_cleanup(app: web.Application) -> None:
         app["broadcaster"].cancel()
+        app["audio_broadcaster"].cancel()
         await app["broadcaster"]
+        await app["audio_broadcaster"]
         engine.stop_live_audio()
+        if engine.maestro_runner is not None:
+            engine.maestro_runner.stop()
 
     app = web.Application()
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_get("/api/health", health_handler)
     app.router.add_get("/ws/telemetry", ws_handler)
+    app.router.add_get("/ws/maestro-audio", ws_audio_handler)
 
     if WEB_DIST_DIR.exists():
         async def index_handler(_req: web.Request) -> web.FileResponse:
@@ -448,6 +560,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mode", choices=["synthetic", "live_room", "replay"], default="synthetic")
     p.add_argument("--replay-dir", type=Path, default=None)
     p.add_argument("--no-audio", action="store_true")
+    p.add_argument("--h1b-dir", type=Path, default=None, help="Directory with H1b RefCAADModel fold_*.pt checkpoints")
+    p.add_argument("--selector-dir", type=Path, default=None, help="Directory with DynamicCandidateAADNet fold checkpoints")
+    p.add_argument("--oof-npz", type=Path, default=None, help="OOF .npz for stratified trial catalog")
+    p.add_argument("--split-manifest", type=Path, default=None, help="Split manifest JSON for fold-matched trial selection")
+    p.add_argument("--hf-root", type=Path, default=None, help="Local MAESTRO raw dataset root")
+    p.add_argument("--trial-id", type=str, default=None, help="Initial MAESTRO trial ID (e.g. S01/eval_001)")
+    p.add_argument("--sep-mode", choices=["oracle_streams", "sepformer"], default="oracle_streams")
+    p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--tunnel", action="store_true", help="Expose dashboard via cloudflared quick tunnel")
     return p.parse_args(argv)
 
 
@@ -455,19 +576,52 @@ def main(argv: list[str] | None = None) -> int:
     from aiohttp import web
 
     args = parse_args(argv)
-    engine = AADTelemetryEngine(enable_audio=not args.no_audio)
+    maestro_kwargs = {
+        "h1b_dir": args.h1b_dir,
+        "selector_dir": args.selector_dir,
+        "oof_npz": args.oof_npz,
+        "split_manifest": args.split_manifest,
+        "hf_root": args.hf_root,
+        "trial_id": args.trial_id,
+        "sep_mode": args.sep_mode,
+        "device": args.device,
+    }
+    runner: MaestroLiveRunner | None = None
+    if args.mode == "replay" or any(v is not None for v in (args.h1b_dir, args.selector_dir, args.hf_root, args.trial_id)):
+        runner = MaestroLiveRunner(**maestro_kwargs)
+
+    engine = AADTelemetryEngine(
+        enable_audio=not args.no_audio,
+        maestro_runner=runner,
+        maestro_kwargs=maestro_kwargs,
+    )
     engine.mode = args.mode
     if args.replay_dir is not None:
         n = engine.load_replay_dir(args.replay_dir)
         print(f"[replay] Loaded {n} frames from {args.replay_dir}")
+    if args.mode == "replay" and runner is not None:
+        runner.play()
+        print(f"[replay] Streaming MAESTRO trial {runner._current_trial_meta.get('trial_id')} ({args.sep_mode})")
     if args.mode == "live_room" and not args.no_audio:
         err = engine.start_live_audio()
         if err:
             print(f"[audio] Warning: {err}")
 
+    cf_proc = None
+    if args.tunnel:
+        cf_proc, public_url = s84.start_cloudflared_tunnel(args.port)
+        print("\n" + "=" * 68, flush=True)
+        print(f"  OPEN THIS IN YOUR BROWSER:  {public_url}", flush=True)
+        print("=" * 68 + "\n", flush=True)
+    else:
+        print(f"\n  AAD Visualizer Dashboard -> http://127.0.0.1:{args.port}\n", flush=True)
+
     app = create_app(engine)
-    print(f"\n  AAD Visualizer Dashboard -> http://127.0.0.1:{args.port}\n", flush=True)
-    web.run_app(app, host="127.0.0.1", port=args.port, print=None)
+    try:
+        web.run_app(app, host="127.0.0.1", port=args.port, print=None)
+    finally:
+        if cf_proc is not None:
+            cf_proc.terminate()
     return 0
 
 

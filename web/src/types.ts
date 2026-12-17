@@ -1,5 +1,14 @@
 export type AppMode = "synthetic" | "live_room" | "replay";
 
+export type AudioMonitorMode = "mute" | "enhanced" | "raw_mix";
+
+export type MaestroTrialId =
+  | "S02/eval_007"
+  | "S04/eval_016"
+  | "S06/eval_027"
+  | "S09/eval_002"
+  | "S13/eval_014";
+
 export interface TelemetryFrame {
   v: number;
   seq: number;
