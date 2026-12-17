@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--n-trials", type=int, default=30)
     p.add_argument("--duration-sec", type=float, default=30.0)
     p.add_argument("--configs", type=str, default="", help="Optional comma-separated config names to run.")
+    p.add_argument("--config-workers", type=int, default=4, help="Parallel CPU threads for replaying configs per trial.")
     p.add_argument("--resume", action="store_true", help="Resume from trial_results.jsonl in --out-dir.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "window_latency_study")
@@ -421,7 +422,18 @@ def main(argv: list[str] | None = None) -> int:
         for item in todo:
             q.put(item)
         write_lock = threading.Lock()
+        model_lock = threading.Lock()
+        fold_models_cache: dict[tuple[int, str], tuple[Any, Any]] = {}
         done_count = {"n": len(done_trials)}
+
+        def _get_models(fold: int, dev: str) -> tuple[Any, Any]:
+            key = (fold, dev)
+            with model_lock:
+                if key not in fold_models_cache:
+                    ref_m, sel_m = s68._load_fold_models(fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+                    ref_m = ref_m.to(dev).eval()
+                    fold_models_cache[key] = (ref_m, sel_m)
+                return fold_models_cache[key]
 
         def _worker(dev: str) -> None:
             sep = gpu_seps[dev]
@@ -432,19 +444,24 @@ def main(argv: list[str] | None = None) -> int:
                     return
                 tid = f"{tr['subject_str']}/{tr['trial_str']}"
                 t_tr0 = time.perf_counter()
-                ref_m, sel_m = s68._load_fold_models(fold=tr["fold"], h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+                ref_m, sel_m = _get_models(int(tr["fold"]), dev)
                 td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
                 tgt = int(base_td.get("target_idx", 0))
                 comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
                 azs = [all_az[i] for i in sorted([tgt, comp])]
 
                 cache = _extract_sep_and_doa_cache(separator=sep, trial_data=td, azimuths_deg=azs)
-                cfg_rows: dict[str, dict[str, Any]] = {}
-                for name, w_sec, fl_sec in configs:
-                    cfg_rows[name] = _replay_cached_trial(
+
+                def _run_one_cfg(cfg_item: tuple[str, float, float | None]) -> tuple[str, dict[str, Any]]:
+                    name, w_sec, fl_sec = cfg_item
+                    return name, _replay_cached_trial(
                         ref_model=ref_m, selector=sel_m, trial_data=td, cache=cache,
                         window_sec=w_sec, fast_lock_min_sec=fl_sec, device=dev,
                     )
+
+                cfg_workers = max(1, min(int(args.config_workers), len(configs)))
+                with ThreadPoolExecutor(max_workers=cfg_workers) as cfg_ex:
+                    cfg_rows = dict(cfg_ex.map(_run_one_cfg, configs))
                 with write_lock:
                     for name, row in cfg_rows.items():
                         results_by_cfg[name].append(row)
