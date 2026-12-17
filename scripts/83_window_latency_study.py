@@ -1,22 +1,28 @@
 """Detailed Multi-Trial Study of Window Size & Fast-Lock Horizons (0.5s..10s).
 
-Runs 2-Mic VirtualHeadsetArray + CausalGCCPhatDOA + SepFormer ONCE per trial,
-caching separated streams and DOA detections in memory, then replays all
-Fixed-Window (0.5, 1.0, 2.0, 5.0, 7.0, 10.0 s) and Gaze+IMU Fast-Lock
-(0.5, 1.0, 2.0, 5.0, 7.0 s -> 10.0 s) configurations at exact 0 ms skew.
+Runs 2-Mic VirtualHeadsetArray + CausalGCCPhatDOA + SepFormer ONCE per trial
+(parallelized across all available GPUs), caches separated streams and DOA
+detections in memory, and replays Fixed-Window and Gaze+IMU Fast-Lock configs
+with incremental JSONL checkpointing (--resume).
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
 import math
+import os
 from pathlib import Path
+import queue
 import sys
+import threading
 import time
 from typing import Any
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 import torch
@@ -299,11 +305,13 @@ def _replay_cached_trial(
 def _agg(rows: list[dict[str, Any]]) -> dict[str, Any]:
     fb = [r["first_boost_t_ms"] / 1000.0 for r in rows if r["first_boost_t_ms"] is not None]
     pb = [r["post_boost_gain_db"] for r in rows if np.isfinite(r["post_boost_gain_db"])]
+    accs = [r["hop_acc"] for r in rows if np.isfinite(r["hop_acc"])]
     return {
         "n_trials": len(rows),
         "n_boosted": len(fb),
         "hops": float(np.mean([r["n_active_hops"] for r in rows])),
-        "hop_acc": float(np.nanmean([r["hop_acc"] for r in rows])),
+        "hop_acc": float(np.mean(accs)) if accs else float("nan"),
+        "hop_acc_med": float(np.median(accs)) if accs else float("nan"),
         "first_boost_sec": float(np.mean(fb)) if fb else float("nan"),
         "seg_1s_db": float(np.nanmean([r["seg_1s_gain_db"] for r in rows])),
         "post_boost_db": float(np.mean(pb)) if pb else float("nan"),
@@ -321,18 +329,40 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--oof-npz", type=Path, default=None)
     p.add_argument("--split-manifest", type=Path, default=None)
     p.add_argument("--sep-dir", type=Path, default=ROOT / "outputs" / "sepformer_cache")
-    p.add_argument("--n-trials", type=int, default=10)
+    p.add_argument("--n-trials", type=int, default=30)
     p.add_argument("--duration-sec", type=float, default=30.0)
+    p.add_argument("--configs", type=str, default="", help="Optional comma-separated config names to run.")
+    p.add_argument("--resume", action="store_true", help="Resume from trial_results.jsonl in --out-dir.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "window_latency_study")
     args = p.parse_args(argv)
 
     t0_all = time.perf_counter()
-    configs: list[tuple[str, float, float | None]] = (
+    all_configs: list[tuple[str, float, float | None]] = (
         [(f"fixed_{w:g}s", w, None) for w in HORIZONS_SEC]
         + [(f"fastlock_{w:g}s", 10.0, w) for w in [0.5, 1.0, 2.0, 5.0, 7.0]]
     )
+    if args.configs.strip():
+        keep = {c.strip() for c in args.configs.split(",") if c.strip()}
+        configs = [c for c in all_configs if c[0] in keep]
+    else:
+        configs = all_configs
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = args.out_dir / "trial_results.jsonl"
     results_by_cfg: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _ in configs}
+    done_trials: set[str] = set()
+
+    if args.resume and jsonl_path.exists():
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            done_trials.add(rec["trial_id"])
+            for name, row in rec["configs"].items():
+                if name in results_by_cfg:
+                    results_by_cfg[name].append(row)
+        print(f"[RESUME] Loaded {len(done_trials)} completed trials from {jsonl_path}", flush=True)
 
     if args.synthetic_smoke:
         ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
@@ -353,46 +383,92 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Provide --hf-root, --h1b-dir, --selector-dir, --oof-npz (or --synthetic-smoke).")
         manifest = args.split_manifest or (args.oof_npz.parent / "split_manifest_52_12_16_20.json")
         trials = s68.select_stratified_outer_trials(oof_npz=args.oof_npz, split_manifest=manifest, n_trials=args.n_trials)
-        sep_fn = make_speechbrain_sepformer_fn(savedir=str(args.sep_dir), device=args.device)
-        sep = CausalOverlapNeuralSeparator(
-            sep_fn,
-            CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25),
-        )
+
+        if args.device.startswith("cuda") and torch.cuda.is_available():
+            devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+        else:
+            devices = [args.device]
+        print(f"Using {len(devices)} worker device(s): {devices} | configs={len(configs)}", flush=True)
+
+        # Build one SepFormer instance per GPU worker
+        gpu_seps: dict[str, CausalOverlapNeuralSeparator] = {}
+        for dev in devices:
+            sep_fn = make_speechbrain_sepformer_fn(savedir=str(args.sep_dir), device=dev)
+            gpu_seps[dev] = CausalOverlapNeuralSeparator(
+                sep_fn,
+                CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25),
+            )
+
+        # Filter trials with available raw files and not yet done
+        todo: list[tuple[dict[str, Any], dict[str, Any]]] = []
         all_az = [-67.5, -22.5, 22.5, 67.5]
-        done_n = 0
         for tr in trials:
-            if done_n >= args.n_trials:
+            if len(todo) + len(done_trials) >= args.n_trials:
                 break
+            tid = f"{tr['subject_str']}/{tr['trial_str']}"
+            if tid in done_trials:
+                continue
             try:
-                ref_m, sel_m = s68._load_fold_models(fold=tr["fold"], h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
                 base_td = s68._extract_raw_trial_from_hf(
                     hf_root=args.hf_root, subj_str=tr["subject_str"], trial_str=tr["trial_str"],
                     target_idx=tr["target_idx"], duration_sec=args.duration_sec,
                 )
             except FileNotFoundError:
                 continue
-            td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
-            tgt = int(base_td.get("target_idx", 0))
-            comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
-            azs = [all_az[i] for i in sorted([tgt, comp])]
+            todo.append((tr, base_td))
 
-            t_tr0 = time.perf_counter()
-            cache = _extract_sep_and_doa_cache(separator=sep, trial_data=td, azimuths_deg=azs)
-            for name, w_sec, fl_sec in configs:
-                results_by_cfg[name].append(_replay_cached_trial(
-                    ref_model=ref_m, selector=sel_m, trial_data=td, cache=cache,
-                    window_sec=w_sec, fast_lock_min_sec=fl_sec, device=args.device,
-                ))
-            done_n += 1
-            print(f"[+{time.perf_counter()-t0_all:6.1f}s] {done_n}/{args.n_trials} {tr['subject_str']}/{tr['trial_str']} az={azs} sep_p50={cache['sep_p50_ms']:.1f}ms (trial {time.perf_counter()-t_tr0:.1f}s)", flush=True)
+        q: queue.Queue[tuple[dict[str, Any], dict[str, Any]]] = queue.Queue()
+        for item in todo:
+            q.put(item)
+        write_lock = threading.Lock()
+        done_count = {"n": len(done_trials)}
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+        def _worker(dev: str) -> None:
+            sep = gpu_seps[dev]
+            while True:
+                try:
+                    tr, base_td = q.get_nowait()
+                except queue.Empty:
+                    return
+                tid = f"{tr['subject_str']}/{tr['trial_str']}"
+                t_tr0 = time.perf_counter()
+                ref_m, sel_m = s68._load_fold_models(fold=tr["fold"], h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+                td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+                tgt = int(base_td.get("target_idx", 0))
+                comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
+                azs = [all_az[i] for i in sorted([tgt, comp])]
+
+                cache = _extract_sep_and_doa_cache(separator=sep, trial_data=td, azimuths_deg=azs)
+                cfg_rows: dict[str, dict[str, Any]] = {}
+                for name, w_sec, fl_sec in configs:
+                    cfg_rows[name] = _replay_cached_trial(
+                        ref_model=ref_m, selector=sel_m, trial_data=td, cache=cache,
+                        window_sec=w_sec, fast_lock_min_sec=fl_sec, device=dev,
+                    )
+                with write_lock:
+                    for name, row in cfg_rows.items():
+                        results_by_cfg[name].append(row)
+                    with jsonl_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps({"trial_id": tid, "az": azs, "configs": cfg_rows}) + "\n")
+                    done_count["n"] += 1
+                    print(
+                        f"[+{time.perf_counter()-t0_all:6.1f}s] {done_count['n']}/{args.n_trials} {tid} ({dev}) "
+                        f"az={azs} sep_p50={cache['sep_p50_ms']:.1f}ms (trial {time.perf_counter()-t_tr0:.1f}s)",
+                        flush=True,
+                    )
+                q.task_done()
+
+        with ThreadPoolExecutor(max_workers=len(devices)) as ex:
+            futs = [ex.submit(_worker, d) for d in devices]
+            for f in futs:
+                f.result()
+
     summary = {name: _agg(rows) for name, rows in results_by_cfg.items() if rows}
     (args.out_dir / "window_study_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     print("\n=== CAUSAL REAL-TIME MULTIMODAL WINDOW & FAST-LOCK STUDY ===", flush=True)
-    print(f"{'config':>14s} | {'boosted':>7s} | {'hops':>5s} | {'hop_acc':>7s} | {'first_boost':>11s} | {'seg_1s':>8s} | {'post_boost':>10s} | {'global':>8s} | {'aad_p50':>7s}", flush=True)
-    print("-" * 102, flush=True)
+    print(f"{'config':>14s} | {'boosted':>7s} | {'hops':>5s} | {'hop_acc':>7s} | {'med_acc':>7s} | {'first_boost':>11s} | {'seg_1s':>8s} | {'post_boost':>10s} | {'global':>8s} | {'aad_p50':>7s}", flush=True)
+    print("-" * 112, flush=True)
     for name, _, _ in configs:
         if name not in summary:
             continue
@@ -400,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         fb = f"{s['first_boost_sec']:5.2f}s" if np.isfinite(s["first_boost_sec"]) else "   n/a"
         pb = f"{s['post_boost_db']:+7.2f}dB" if np.isfinite(s["post_boost_db"]) else "      n/a"
         print(
-            f"{name:>14s} | {s['n_boosted']:2d}/{s['n_trials']:<4d} | {s['hops']:5.1f} | {s['hop_acc']:7.3f} | {fb:>11s} | "
+            f"{name:>14s} | {s['n_boosted']:2d}/{s['n_trials']:<4d} | {s['hops']:5.1f} | {s['hop_acc']:7.3f} | {s['hop_acc_med']:7.3f} | {fb:>11s} | "
             f"{s['seg_1s_db']:+6.2f}dB | {pb:>10s} | {s['global_db']:+6.2f}dB | {s['aad_p50_ms']:5.1f}ms",
             flush=True,
         )
