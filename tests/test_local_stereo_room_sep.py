@@ -39,8 +39,35 @@ class TestLocalStereoRoomSep(unittest.TestCase):
         y = np.concatenate(outs, axis=0)[4096:]
         e_left_out = float(np.mean(y[:, 0] ** 2))
         e_right_out = float(np.mean(y[:, 1] ** 2))
-        self.assertGreater(e_left_out, 5.0 * e_right_out)
+        self.assertGreater(e_left_out, 10.0 * e_right_out)
         self.assertLess(sep.last_proc_ms, 5.0)
+
+    def test_auto_level_balances_loud_vs_quiet(self) -> None:
+        sep = s85.StereoSpatialSeparator()
+        sep.gain = 1.0
+        sep.auto_level = True
+        sr = sep.cfg.sr_hz
+        hop = sep.cfg.hop
+        t = np.arange(sr, dtype=np.float64) / sr
+
+        # Quiet right-side source (0.04 amp) vs loud left-side source (0.40 amp)
+        s_l = 0.40 * np.sin(2.0 * np.pi * 500.0 * t)
+        s_r = 0.04 * np.sin(2.0 * np.pi * 900.0 * t)
+
+        # Measure left-only output RMS vs right-only output RMS separately
+        sep.mode = "left"
+        for i in range(0, sr - hop, hop):
+            y_l = sep.process_hop(np.stack([s_l[i : i + hop], 0.7 * np.roll(s_l, 6)[i : i + hop]], axis=1))
+        rms_l = float(np.sqrt(np.mean(y_l[:, 0] ** 2)))
+
+        sep.reset()
+        sep.mode = "right"
+        for i in range(0, sr - hop, hop):
+            y_r = sep.process_hop(np.stack([0.7 * np.roll(s_r, 6)[i : i + hop], s_r[i : i + hop]], axis=1))
+        rms_r = float(np.sqrt(np.mean(y_r[:, 1] ** 2)))
+
+        # Despite 10x input amplitude difference, AGC brings them within 2x of each other
+        self.assertLess(max(rms_l, rms_r) / max(min(rms_l, rms_r), 1e-6), 2.0)
 
 
 if __name__ == "__main__":

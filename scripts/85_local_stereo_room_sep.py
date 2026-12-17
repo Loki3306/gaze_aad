@@ -33,13 +33,18 @@ class StereoSepConfig:
     sr_hz: int = 48000
     n_fft: int = 1024
     hop: int = 256
-    sharpness: float = 4.5
-    mask_floor: float = 0.05
-    smooth_alpha: float = 0.35
-    ipd_weight: float = 1.8
-    ild_weight: float = 1.2
+    sharpness: float = 8.0
+    mask_floor: float = 0.01
+    smooth_alpha: float = 0.45
+    ipd_weight: float = 2.2
+    ild_weight: float = 1.4
     ipd_low_hz: float = 180.0
     ipd_high_hz: float = 3500.0
+    agc_target_rms: float = 0.08
+    agc_alpha: float = 0.025
+    agc_noise_gate: float = 0.002
+    agc_max_gain: float = 8.0
+    agc_min_gain: float = 0.25
 
 
 class StereoSpatialSeparator:
@@ -54,8 +59,9 @@ class StereoSpatialSeparator:
         freqs = np.fft.rfftfreq(c.n_fft, d=1.0 / c.sr_hz)
         self._ipd_band = ((freqs >= c.ipd_low_hz) & (freqs <= c.ipd_high_hz)).astype(np.float64)
         self.mode: str = "split"  # "raw" | "split" | "left" | "right"
-        self.gain: float = 1.5
+        self.gain: float = 1.2
         self.swap_mic_lr: bool = False
+        self.auto_level: bool = True
         self.sharpness: float = c.sharpness
         self.reset()
 
@@ -66,6 +72,8 @@ class StereoSpatialSeparator:
         self._ola_r = np.zeros(c.n_fft, dtype=np.float64)
         self._mask_ema = np.full(c.n_fft // 2 + 1, 0.5, dtype=np.float64)
         self._ch_rms_ema = np.array([1e-3, 1e-3], dtype=np.float64)
+        self._agc_l_rms: float = c.agc_target_rms
+        self._agc_r_rms: float = c.agc_target_rms
         self.last_proc_ms: float = 0.0
         self.last_left_level: float = 0.0
         self.last_right_level: float = 0.0
@@ -115,10 +123,9 @@ class StereoSpatialSeparator:
         mL = np.clip(self._mask_ema, c.mask_floor, 1.0 - c.mask_floor)
         mR = 1.0 - mL
 
-        # Blend L and R capsules as reference mix, then apply directional masks
-        mix_spec = 0.5 * (L + R)
-        yL_frame = np.fft.irfft(mix_spec * mL, n=c.n_fft) * self._win / self._ola_norm
-        yR_frame = np.fft.irfft(mix_spec * mR, n=c.n_fft) * self._win / self._ola_norm
+        # Use each side's own mic capsule + sharper mask power for stronger suppression
+        yL_frame = np.fft.irfft(L * mL, n=c.n_fft) * self._win / self._ola_norm
+        yR_frame = np.fft.irfft(R * mR, n=c.n_fft) * self._win / self._ola_norm
 
         self._ola_l += yL_frame
         self._ola_r += yR_frame
@@ -130,8 +137,21 @@ class StereoSpatialSeparator:
         self._ola_r[: -c.hop] = self._ola_r[c.hop :]
         self._ola_r[-c.hop :] = 0.0
 
-        self.last_left_level = float(np.sqrt(np.mean(outL * outL)))
-        self.last_right_level = float(np.sqrt(np.mean(outR * outR)))
+        rms_l = float(np.sqrt(np.mean(outL * outL))) + 1e-9
+        rms_r = float(np.sqrt(np.mean(outR * outR))) + 1e-9
+        self.last_left_level = rms_l
+        self.last_right_level = rms_r
+
+        # Independent soft AGC so a louder Phone doesn't overshadow a quieter Tablet
+        if self.auto_level:
+            if rms_l > c.agc_noise_gate:
+                self._agc_l_rms = (1.0 - c.agc_alpha) * self._agc_l_rms + c.agc_alpha * rms_l
+            if rms_r > c.agc_noise_gate:
+                self._agc_r_rms = (1.0 - c.agc_alpha) * self._agc_r_rms + c.agc_alpha * rms_r
+            g_l = float(np.clip(c.agc_target_rms / max(self._agc_l_rms, 1e-6), c.agc_min_gain, c.agc_max_gain))
+            g_r = float(np.clip(c.agc_target_rms / max(self._agc_r_rms, 1e-6), c.agc_min_gain, c.agc_max_gain))
+            outL = outL * g_l
+            outR = outR * g_r
 
         g = float(self.gain)
         mode = self.mode
@@ -219,7 +239,7 @@ def launch_gui(sep: StereoSpatialSeparator, in_dev: int | None, out_dev: int | N
     root = tk.Tk()
     root.title("Local 48kHz Stereo Room Separator")
     root.configure(bg="#0d1117")
-    root.geometry("460x420")
+    root.geometry("460x455")
 
     tk.Label(
         root, text="Local 48 kHz Stereo Room Separator", fg="#e6edf3", bg="#0d1117",
@@ -260,13 +280,21 @@ def launch_gui(sep: StereoSpatialSeparator, in_dev: int | None, out_dev: int | N
         variable=swap_var, fg="#e6edf3", bg="#0d1117", selectcolor="#161b22",
         activebackground="#0d1117", activeforeground="#e6edf3",
         command=lambda: setattr(sep, "swap_mic_lr", bool(swap_var.get())),
-    ).pack(pady=(6, 2))
+    ).pack(pady=(6, 1))
+
+    agc_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        root, text="Auto-Level L & R (match Phone & Tablet loudness)",
+        variable=agc_var, fg="#e6edf3", bg="#0d1117", selectcolor="#161b22",
+        activebackground="#0d1117", activeforeground="#e6edf3",
+        command=lambda: setattr(sep, "auto_level", bool(agc_var.get())),
+    ).pack(pady=(1, 2))
 
     sliders = tk.Frame(root, bg="#0d1117")
     sliders.pack(fill="x", padx=18, pady=4)
     tk.Label(sliders, text="Separation Sharpness", fg="#8b949e", bg="#0d1117").pack(anchor="w")
     sharp_s = tk.Scale(
-        sliders, from_=1.0, to=10.0, resolution=0.5, orient="horizontal",
+        sliders, from_=1.0, to=20.0, resolution=0.5, orient="horizontal",
         bg="#0d1117", fg="#e6edf3", highlightthickness=0, troughcolor="#21262d",
         command=lambda v: setattr(sep, "sharpness", float(v)),
     )
