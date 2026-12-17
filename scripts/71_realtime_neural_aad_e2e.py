@@ -190,6 +190,8 @@ def run_realtime_neural_aad_e2e(
     save_wav: bool = True,
     data_label: str = "REALTIME_NEURAL_AAD_TOPOLOGY_C",
     s2st_engine: Any = None,
+    pace_realtime: bool = False,
+    on_hop_callback: Any = None,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -286,9 +288,14 @@ def run_realtime_neural_aad_e2e(
     cur_chosen_spk: str | None = None
     cur_conf: float = 0.0
     s2st_chunks: list[np.ndarray] = []
+    wall_t0 = time.perf_counter()
 
     for tk in range(n_ticks):
         t_sec = (tk + 1) * (frame_ms / 1000.0)
+        if pace_realtime:
+            rem_s = (wall_t0 + t_sec) - time.perf_counter()
+            if rem_s > 0.0005:
+                time.sleep(rem_s)
         t_ms = t_sec * 1000.0
         s0, s1 = tk * frame_aud, (tk + 1) * frame_aud
         if arr is not None and doa is not None and azimuths_deg is not None:
@@ -380,12 +387,14 @@ def run_realtime_neural_aad_e2e(
                     step_has_doa = True
                     gaze_imu_active = True
 
+            t_aad0 = time.perf_counter()
             res = pipe.step_if_ready(
                 t_ms=t_ms,
                 detections=step_dets,
                 has_doa=step_has_doa,
                 deadline_budget_ms=hop_sec * 1000.0,
             )
+            aad_hop_ms = (time.perf_counter() - t_aad0) * 1000.0
             if res.get("warmed_up"):
                 hop_timeline.append(res)
                 # Use ConfidenceAwareAudioController's continuous, confidence-aware gains (grows/lessens with margin & certainty)
@@ -397,6 +406,29 @@ def run_realtime_neural_aad_e2e(
                 cur_chosen_spk = res.get("chosen_speaker")
                 cur_conf = float(res.get("confidence_level", 0.0))
                 gain_trace.append({"t_ms": float(res["t_ms"]), "top": int(np.argmax(np.asarray(res["probs"][:n_sources]))), "gains_db": {k: round(20.0 * float(np.log10(max(v, 1e-6))), 2) for k, v in cur_gains.items()}, "margin": float(res["margin"]), "conf": float(res.get("confidence_level", 0.0))})
+            if on_hop_callback is not None:
+                step_log = separator.step_ms_log
+                cb_ms = float(sep_ms_list[-1]) if sep_ms_list else 0.0
+                on_hop_callback({
+                    "t_sec": float(t_sec),
+                    "t_phys_sec": float(t_phys_sec),
+                    "wall_sec": float(time.perf_counter() - wall_t0),
+                    "warmed_up": bool(res.get("warmed_up", False)),
+                    "has_doa": bool(step_has_doa),
+                    "est_azs": [round(float(a), 1) for a in last_matched_azs] if last_matched_azs is not None else None,
+                    "sep_last_ms": float(step_log[-1]) if step_log else 0.0,
+                    "sep_p50_ms": float(np.percentile(step_log, 50)) if step_log else 0.0,
+                    "sep_p99_ms": float(np.percentile(step_log, 99)) if step_log else 0.0,
+                    "algo_buf_ms": float(separator.algorithmic_latency_ms),
+                    "cb_ms": cb_ms,
+                    "aad_hop_ms": float(aad_hop_ms),
+                    "probs": [float(x) for x in (res.get("probs") or [])[:n_sources]],
+                    "margin": float(res.get("margin", 0.0)),
+                    "conf": float(res.get("confidence_level", 0.0)),
+                    "chosen_spk": res.get("chosen_speaker"),
+                    "top_idx": int(np.argmax(np.asarray(res["probs"][:n_sources]))) if res.get("warmed_up") and res.get("probs") else None,
+                    "gains_db": {k: round(20.0 * float(np.log10(max(v, 1e-6))), 2) for k, v in cur_gains.items()},
+                })
 
     runtime.end_session()
     out_dir.mkdir(parents=True, exist_ok=True)

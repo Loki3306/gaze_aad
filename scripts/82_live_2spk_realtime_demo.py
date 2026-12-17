@@ -1,0 +1,210 @@
+"""Live 1.0x Real-Time 2-Speaker Neural AAD Telemetry Runner.
+
+Streams a 2-speaker trial (real MAESTRO or synthetic smoke) at 20 ms tick cadence,
+printing live hop-by-hop latency, DOA, posterior probabilities, margin, certainty,
+and gain-controller telemetry every 0.5 s, then saving output WAVs and JSON summary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
+s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
+s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
+from src.deployment.neural_separator import (
+    CausalNeuralSeparatorConfig,
+    CausalOverlapNeuralSeparator,
+    make_speechbrain_sepformer_fn,
+)
+from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+from src.models.ref_c_aad import RefCAADModel
+
+
+def make_live_telemetry_printer() -> Any:
+    """Return a hop callback that prints live real-time latency and AAD metrics."""
+    header_printed = {"done": False}
+
+    def _on_hop(ev: dict[str, Any]) -> None:
+        if not header_printed["done"]:
+            print(
+                f"{'t_strm':>6s} | {'t_wall':>6s} | {'phase':>6s} | "
+                f"{'sep_ms':>7s} | {'sep_p99':>7s} | {'aad_ms':>6s} | {'cb_ms':>5s} | "
+                f"{'e2e_aud':>7s} | {'est_az':>13s} | {'probs':>12s} | {'margin':>6s} | {'gains_dB':>15s}",
+                flush=True,
+            )
+            print("-" * 126, flush=True)
+            header_printed["done"] = True
+
+        phase = "ACTIVE" if ev["warmed_up"] else "WARMUP"
+        az_s = str(ev["est_azs"]) if ev["est_azs"] is not None else "[-]"
+        probs = ev.get("probs") or []
+        p_s = f"[{probs[0]:.2f},{probs[1]:.2f}]" if len(probs) >= 2 else "[ - , - ]"
+        g = ev.get("gains_db") or {}
+        g_s = f"[{g.get('sep_0', 0.0):+5.1f},{g.get('sep_1', 0.0):+5.1f}]"
+        e2e_aud = float(ev["algo_buf_ms"]) + float(ev["sep_last_ms"]) + 20.0
+        print(
+            f"{ev['t_sec']:5.1f}s | {ev['wall_sec']:5.2f}s | {phase:>6s} | "
+            f"{ev['sep_last_ms']:6.1f}  | {ev['sep_p99_ms']:6.1f}  | {ev['aad_hop_ms']:5.1f}  | {ev['cb_ms']:4.1f}  | "
+            f"{e2e_aud:6.1f}  | {az_s:>13s} | {p_s:>12s} | {ev['margin']:6.3f} | {g_s:>15s}",
+            flush=True,
+        )
+
+    return _on_hop
+
+
+def run_live_demo(
+    *,
+    ref_model: RefCAADModel,
+    selector: DynamicCandidateAADNet,
+    separator: CausalOverlapNeuralSeparator,
+    trial_data: dict[str, Any],
+    azimuths_deg: list[float],
+    out_dir: Path,
+    device: str = "cpu",
+    pace_realtime: bool = True,
+    save_wav: bool = True,
+    data_label: str = "LIVE_2SPK_REALTIME",
+) -> dict[str, Any]:
+    """Execute one 2-speaker live streaming trial with real-time hop telemetry."""
+    t_wall_start = time.perf_counter()
+    summary = s71.run_realtime_neural_aad_e2e(
+        ref_model=ref_model,
+        selector=selector,
+        separator=separator,
+        trial_data=trial_data,
+        out_dir=out_dir,
+        n_sources=2,
+        azimuths_deg=azimuths_deg,
+        hop_sec=0.5,
+        frame_ms=20.0,
+        equal_rms=True,
+        align_sensors_to_separator=True,
+        device=device,
+        save_wav=save_wav,
+        data_label=data_label,
+        pace_realtime=pace_realtime,
+        on_hop_callback=make_live_telemetry_printer(),
+    )
+    summary["total_wall_sec"] = float(time.perf_counter() - t_wall_start)
+    summary["e2e_audio_p50_ms"] = float(summary["separator_algorithmic_latency_ms"]) + float(summary["separator_step_ms_p50"]) + 20.0
+    summary["e2e_audio_p99_ms"] = float(summary["separator_algorithmic_latency_ms"]) + float(summary["separator_step_ms_p99"]) + 20.0
+    (out_dir / "telemetry_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Live 1.0x real-time 2-speaker AAD + SepFormer demo.")
+    p.add_argument("--synthetic-smoke", action="store_true")
+    p.add_argument("--hf-root", type=Path, default=None)
+    p.add_argument("--h1b-dir", type=Path, default=None)
+    p.add_argument("--selector-dir", type=Path, default=None)
+    p.add_argument("--oof-npz", type=Path, default=None)
+    p.add_argument("--sep-dir", type=Path, default=ROOT / "outputs" / "sepformer_cache")
+    p.add_argument("--trial-id", type=str, default="S02/eval_007")
+    p.add_argument("--mode", choices=["lr_45", "real_az"], default="lr_45")
+    p.add_argument("--drop-gaze", action="store_true")
+    p.add_argument("--duration-sec", type=float, default=30.0)
+    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--no-pace", action="store_true", help="Run as fast as possible without 1.0x wall-clock sleep.")
+    p.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "live_2spk_demo")
+    args = p.parse_args(argv)
+
+    if args.synthetic_smoke:
+        ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
+        sel = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True).eval()
+        sep = CausalOverlapNeuralSeparator(
+            lambda x: np.stack([x * 0.7, x * 0.3], axis=0),
+            CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=16000, context_sec=1.0, step_sec=0.25),
+        )
+        td = s67._make_synthetic_raw_trial(duration_sec=args.duration_sec, target_idx=0, seed=42)
+        summary = run_live_demo(
+            ref_model=ref,
+            selector=sel,
+            separator=sep,
+            trial_data=td,
+            azimuths_deg=[-45.0, 45.0],
+            out_dir=args.out_dir,
+            device="cpu",
+            pace_realtime=not args.no_pace,
+            save_wav=False,
+            data_label="SYNTHETIC_LIVE_2SPK_DEMO",
+        )
+    else:
+        if not (args.hf_root and args.h1b_dir and args.selector_dir and args.oof_npz):
+            raise SystemExit("Provide --hf-root, --h1b-dir, --selector-dir, --oof-npz (or use --synthetic-smoke).")
+        trials = s68._select_outer_trials(args.oof_npz, max_trials=100)
+        subj_str, trial_str = args.trial_id.split("/", 1)
+        tr = next((t for t in trials if t["subject_str"] == subj_str and t["trial_str"] == trial_str), trials[0])
+        ref_m, sel_m = s68._load_fold_models(fold=tr["fold"], h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+        base_td = s68._extract_raw_trial_from_hf(
+            hf_root=args.hf_root,
+            subj_str=tr["subject_str"],
+            trial_str=tr["trial_str"],
+            target_idx=tr["target_idx"],
+            duration_sec=args.duration_sec,
+        )
+        td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=bool(args.drop_gaze))
+        if args.mode == "lr_45":
+            azs = [-45.0, 45.0]
+        else:
+            all_az = [-67.5, -22.5, 22.5, 67.5]
+            tgt = int(base_td.get("target_idx", 0))
+            comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
+            azs = [all_az[i] for i in sorted([tgt, comp])]
+
+        sep_fn = make_speechbrain_sepformer_fn(savedir=str(args.sep_dir), device=args.device)
+        sep = CausalOverlapNeuralSeparator(
+            sep_fn,
+            CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25),
+        )
+        print(f"=== LIVE 2-SPEAKER REAL-TIME RUN: {tr['subject_str']}/{tr['trial_str']} | mode={args.mode} az={azs} | device={args.device} ===", flush=True)
+        summary = run_live_demo(
+            ref_model=ref_m,
+            selector=sel_m,
+            separator=sep,
+            trial_data=td,
+            azimuths_deg=azs,
+            out_dir=args.out_dir,
+            device=args.device,
+            pace_realtime=not args.no_pace,
+            save_wav=True,
+            data_label=f"LIVE_2SPK_{args.mode.upper()}",
+        )
+
+    print("\n=== FINAL REAL-TIME SUMMARY ===", flush=True)
+    print(json.dumps({
+        "trial": args.trial_id if not args.synthetic_smoke else "synthetic",
+        "true_sep_idx": summary["true_sep_idx"],
+        "hop_acc_vs_target": round(float(summary["hop_acc_vs_target"]), 4),
+        "first_boost_t_ms": summary["first_boost_t_ms"],
+        "seg_1s_gain_db": round(float(summary["seg_si_sdr_gain_active_db"]), 2),
+        "post_boost_gain_db": round(float(summary["si_sdr_gain_post_boost_db"]), 2),
+        "global_20s_gain_db": round(float(summary["si_sdr_gain_active_db"]), 2),
+        "oracle_sep_gain_db": round(float(summary["oracle_sep_gain_active_db"]), 2),
+        "sep_step_p50_ms": round(float(summary["separator_step_ms_p50"]), 2),
+        "sep_step_p99_ms": round(float(summary["separator_step_ms_p99"]), 2),
+        "e2e_audio_p50_ms": round(float(summary["e2e_audio_p50_ms"]), 2),
+        "sep_frame_p99_ms": round(float(summary["sep_frame_p99_ms"]), 2),
+        "total_wall_sec": round(float(summary["total_wall_sec"]), 2),
+        "out_dir": str(args.out_dir),
+    }, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
