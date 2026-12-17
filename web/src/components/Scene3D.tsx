@@ -6,159 +6,295 @@ interface Scene3DProps {
   frameRef: React.MutableRefObject<TelemetryFrame | null>;
 }
 
+/**
+ * Builds an anatomical KEMAR-style mannequin bust + articulated head, jaw,
+ * nose bridge, brow ridge, pinnae (ears), ear-EEG sensors, and articulated
+ * eyes with eyelids and a subtle laser gaze frustum.
+ */
+function buildAnatomicalMannequin() {
+  const root = new THREE.Group();
+
+  const clayMat = new THREE.MeshStandardMaterial({
+    color: 0xb8c0cc,
+    roughness: 0.68,
+    metalness: 0.06,
+  });
+  const torsoMat = new THREE.MeshStandardMaterial({
+    color: 0x262c36,
+    roughness: 0.72,
+    metalness: 0.12,
+  });
+  const sensorMatL = new THREE.MeshStandardMaterial({
+    color: 0x5b8fb9,
+    emissive: 0x5b8fb9,
+    emissiveIntensity: 0.25,
+    roughness: 0.4,
+  });
+  const sensorMatR = new THREE.MeshStandardMaterial({
+    color: 0xb88b58,
+    emissive: 0xb88b58,
+    emissiveIntensity: 0.25,
+    roughness: 0.4,
+  });
+
+  // 1. Stationary Shoulders & Neck Base (reference frame for yaw)
+  const bustGroup = new THREE.Group();
+  const shoulders = new THREE.Mesh(new THREE.SphereGeometry(0.46, 36, 20), torsoMat);
+  shoulders.scale.set(1.32, 0.42, 0.66);
+  shoulders.position.set(0, -0.52, -0.02);
+  bustGroup.add(shoulders);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.135, 0.26, 28), clayMat);
+  neck.position.set(0, -0.26, -0.02);
+  bustGroup.add(neck);
+  root.add(bustGroup);
+
+  // 2. Articulated Head Group (rotates around C1/atlanto-occipital pivot)
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, -0.14, -0.01);
+  root.add(headPivot);
+
+  const headModel = new THREE.Group();
+  headModel.position.set(0, 0.14, 0.01);
+  headPivot.add(headModel);
+
+  // Cranium (elongated anatomical skull vault)
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.245, 40, 28), clayMat);
+  cranium.scale.set(0.84, 1.04, 1.0);
+  cranium.position.set(0, 0.06, -0.02);
+  headModel.add(cranium);
+
+  // Facial mask + Cheekbones
+  const faceMask = new THREE.Mesh(new THREE.CylinderGeometry(0.175, 0.135, 0.24, 32), clayMat);
+  faceMask.scale.set(0.95, 1.0, 0.85);
+  faceMask.position.set(0, -0.02, 0.075);
+  headModel.add(faceMask);
+
+  // Tapered Jaw & Chin
+  const jaw = new THREE.Mesh(new THREE.SphereGeometry(0.145, 28, 20), clayMat);
+  jaw.scale.set(0.86, 0.92, 0.96);
+  jaw.position.set(0, -0.12, 0.085);
+  headModel.add(jaw);
+
+  // Brow Ridge (gives realistic orbital depth)
+  const brow = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.032, 0.09), clayMat);
+  brow.position.set(0, 0.085, 0.185);
+  headModel.add(brow);
+
+  // Sculpted Nasal Bridge
+  const nosePts = [
+    new THREE.Vector2(0.0, 0.08),
+    new THREE.Vector2(0.026, 0.04),
+    new THREE.Vector2(0.034, -0.02),
+    new THREE.Vector2(0.022, -0.045),
+    new THREE.Vector2(0.0, -0.05),
+  ];
+  const nose = new THREE.Mesh(new THREE.LatheGeometry(nosePts, 16), clayMat);
+  nose.scale.set(0.75, 1.0, 1.25);
+  nose.rotation.x = 0.22;
+  nose.position.set(0, 0.0, 0.225);
+  headModel.add(nose);
+
+  // Anatomical Pinnae (Ears) + Ear-EEG Sensor Pods
+  [-1, 1].forEach((side) => {
+    const ear = new THREE.Mesh(new THREE.TorusGeometry(0.048, 0.016, 12, 24, Math.PI * 1.4), clayMat);
+    ear.rotation.y = side * (Math.PI / 2 - 0.18);
+    ear.rotation.z = -Math.PI * 0.2;
+    ear.position.set(side * 0.205, 0.0, -0.01);
+    headModel.add(ear);
+  });
+
+  // Thin EEG Headband Arc
+  const band = new THREE.Mesh(
+    new THREE.TorusGeometry(0.222, 0.008, 10, 40, Math.PI),
+    new THREE.MeshStandardMaterial({ color: 0x333b48, roughness: 0.5, metalness: 0.4 })
+  );
+  band.rotation.y = Math.PI / 2;
+  band.position.set(0, 0.06, -0.01);
+  headModel.add(band);
+
+  // 6-ch Ear-EEG Electrodes (FC5, T7, CP5 left; FC6, T8, CP6 right)
+  const eegCoords: [number, number, number, boolean][] = [
+    [-0.195, 0.09, 0.08, true],
+    [-0.212, 0.02, -0.01, true],
+    [-0.195, 0.08, -0.09, true],
+    [0.195, 0.09, 0.08, false],
+    [0.212, 0.02, -0.01, false],
+    [0.195, 0.08, -0.09, false],
+  ];
+  const eegMeshes: THREE.Mesh[] = [];
+  eegCoords.forEach(([x, y, z, isLeft]) => {
+    const m = new THREE.Mesh(
+      new THREE.SphereGeometry(0.014, 14, 14),
+      (isLeft ? sensorMatL : sensorMatR).clone()
+    );
+    m.position.set(x, y, z);
+    headModel.add(m);
+    eegMeshes.push(m);
+  });
+
+  // 3. Articulated Eyes + Eyelids (recessed beneath brow ridge)
+  const makeEye = (xOffset: number) => {
+    const socket = new THREE.Group();
+    socket.position.set(xOffset, 0.042, 0.185);
+
+    const eyeRot = new THREE.Group();
+    socket.add(eyeRot);
+
+    const sclera = new THREE.Mesh(
+      new THREE.SphereGeometry(0.028, 22, 18),
+      new THREE.MeshStandardMaterial({ color: 0xedf1f7, roughness: 0.18 })
+    );
+    const iris = new THREE.Mesh(
+      new THREE.CircleGeometry(0.014, 24),
+      new THREE.MeshBasicMaterial({ color: 0x3b6e8c })
+    );
+    iris.position.z = 0.0282;
+    const pupil = new THREE.Mesh(
+      new THREE.CircleGeometry(0.0065, 20),
+      new THREE.MeshBasicMaterial({ color: 0x090b0e })
+    );
+    pupil.position.z = 0.0286;
+    eyeRot.add(sclera, iris, pupil);
+
+    // Upper eyelid cap (closes on blink / gaze invalid)
+    const lid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.0305, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
+      clayMat
+    );
+    lid.rotation.x = -Math.PI * 0.38;
+    socket.add(lid);
+
+    headModel.add(socket);
+    return { eyeRot, pupil, lid };
+  };
+
+  const leftEye = makeEye(-0.068);
+  const rightEye = makeEye(0.068);
+
+  // 4. Subtle Gaze Axis + 15° Wireframe Cone
+  const gazePivot = new THREE.Group();
+  gazePivot.position.set(0, 0.042, 0.20);
+  const rayLen = 2.15;
+  const rayLineMat = new THREE.LineBasicMaterial({ color: 0x4d9478, transparent: true, opacity: 0.75 });
+  const rayLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, rayLen)]),
+    rayLineMat
+  );
+  const frustumGeo = new THREE.ConeGeometry(rayLen * Math.tan(THREE.MathUtils.degToRad(15)), rayLen, 24, 1, true);
+  frustumGeo.translate(0, -rayLen / 2, 0);
+  frustumGeo.rotateX(-Math.PI / 2);
+  const frustumMat = new THREE.MeshBasicMaterial({
+    color: 0x4d9478,
+    transparent: true,
+    opacity: 0.07,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const frustum = new THREE.Mesh(frustumGeo, frustumMat);
+  gazePivot.add(rayLine, frustum);
+  headModel.add(gazePivot);
+
+  return { root, headPivot, leftEye, rightEye, gazePivot, rayLineMat, frustumMat, eegMeshes };
+}
+
 export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [camPreset, setCamPreset] = useState<"shoulder" | "top" | "front">("shoulder");
   const camPresetRef = useRef(camPreset);
   camPresetRef.current = camPreset;
 
-  const [hudText, setHudText] = useState("Yaw 0.0° | Gaze 0.0°");
+  const [hudText, setHudText] = useState("Head [0.0°, 0.0°, 0.0°] | Gaze [0.0°, 0.0°]");
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(46, container.clientWidth / container.clientHeight, 0.1, 50);
-    camera.position.set(0, 1.55, -2.55);
-    camera.lookAt(0, 0.15, 1.1);
+    const camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 50);
+    camera.position.set(0, 1.35, -2.35);
+    camera.lookAt(0, 0.0, 1.0);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
-    // Lighting
-    scene.add(new THREE.AmbientLight(0x9bb5d6, 0.9));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
-    keyLight.position.set(2.5, 4.0, -2.0);
-    scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.65);
-    rimLight.position.set(-2.5, 1.5, 3.0);
-    scene.add(rimLight);
+    // Studio 3-point neutral lighting
+    scene.add(new THREE.AmbientLight(0xdbe2ec, 0.55));
+    const key = new THREE.DirectionalLight(0xfff8f0, 1.1);
+    key.position.set(2.2, 3.5, 1.8);
+    scene.add(key);
+    const fill = new THREE.DirectionalLight(0x9fb8d8, 0.5);
+    fill.position.set(-2.5, 1.2, 1.5);
+    scene.add(fill);
+    const back = new THREE.DirectionalLight(0x7c96b8, 0.45);
+    back.position.set(0, 2.0, -3.0);
+    scene.add(back);
 
-    // Acoustic floor radar grid
-    const grid = new THREE.GridHelper(7, 14, 0x22304a, 0x131d2e);
-    grid.position.y = -0.65;
+    // Floor reference plane & polar azimuth ring (2.1 m radius, ticks every 15°)
+    const grid = new THREE.GridHelper(6, 12, 0x202733, 0x13171f);
+    grid.position.y = -0.68;
     scene.add(grid);
 
-    // Semicircular azimuth arc (2.2 m radius)
-    const arcPts: THREE.Vector3[] = [];
-    for (let deg = -90; deg <= 90; deg += 5) {
+    const ringPts: THREE.Vector3[] = [];
+    for (let deg = -90; deg <= 90; deg += 3) {
       const r = THREE.MathUtils.degToRad(deg);
-      arcPts.push(new THREE.Vector3(2.2 * Math.sin(r), -0.64, 2.2 * Math.cos(r)));
+      ringPts.push(new THREE.Vector3(2.1 * Math.sin(r), -0.67, 2.1 * Math.cos(r)));
     }
-    const arcLine = new THREE.Line(
-      new THREE.BufferGeometry().setFromPoints(arcPts),
-      new THREE.LineBasicMaterial({ color: 0x334e75 })
+    scene.add(
+      new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(ringPts),
+        new THREE.LineBasicMaterial({ color: 0x354052 })
+      )
     );
-    scene.add(arcLine);
-
-    // Head group (rotates with head quaternion)
-    const headGroup = new THREE.Group();
-    scene.add(headGroup);
-
-    const headMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.32, 32, 24),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.15 })
-    );
-    headMesh.scale.set(0.86, 1.05, 0.96);
-    headGroup.add(headMesh);
-
-    // Nose cone indicator (+Z forward)
-    const nose = new THREE.Mesh(
-      new THREE.ConeGeometry(0.055, 0.14, 16),
-      new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.5 })
-    );
-    nose.rotation.x = Math.PI / 2;
-    nose.position.set(0, -0.02, 0.33);
-    headGroup.add(nose);
-
-    // 6-ch ear-EEG electrode markers (FC5, T7, CP5 left cyan; FC6, T8, CP6 right amber)
-    const eegCoords: [number, number, number, number][] = [
-      [-0.27, 0.11, 0.10, 0x38bdf8],  // FC5
-      [-0.29, 0.00, 0.00, 0x38bdf8],  // T7
-      [-0.27, 0.10, -0.11, 0x38bdf8], // CP5
-      [0.27, 0.11, 0.10, 0xf59e0b],   // FC6
-      [0.29, 0.00, 0.00, 0xf59e0b],   // T8
-      [0.27, 0.10, -0.11, 0xf59e0b],  // CP6
-    ];
-    const eegSpheres: THREE.Mesh[] = [];
-    eegCoords.forEach(([x, y, z, col]) => {
-      const m = new THREE.Mesh(
-        new THREE.SphereGeometry(0.026, 12, 12),
-        new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.45 })
+    for (let deg = -90; deg <= 90; deg += 15) {
+      const r = THREE.MathUtils.degToRad(deg);
+      const rIn = deg % 45 === 0 ? 1.94 : 2.02;
+      const tick = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(rIn * Math.sin(r), -0.67, rIn * Math.cos(r)),
+          new THREE.Vector3(2.1 * Math.sin(r), -0.67, 2.1 * Math.cos(r)),
+        ]),
+        new THREE.LineBasicMaterial({ color: deg % 45 === 0 ? 0x56647a : 0x2a3342 })
       );
-      m.position.set(x, y, z);
-      headGroup.add(m);
-      eegSpheres.push(m);
-    });
+      scene.add(tick);
+    }
 
-    // Articulated Left & Right Eyeballs
-    const makeEye = (xOffset: number) => {
-      const pivot = new THREE.Group();
-      pivot.position.set(xOffset, 0.06, 0.25);
-      const sclera = new THREE.Mesh(
-        new THREE.SphereGeometry(0.048, 20, 16),
-        new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.2 })
-      );
-      const iris = new THREE.Mesh(
-        new THREE.CircleGeometry(0.024, 20),
-        new THREE.MeshBasicMaterial({ color: 0x0ea5e9 })
-      );
-      iris.position.z = 0.048;
-      const pupil = new THREE.Mesh(
-        new THREE.CircleGeometry(0.012, 16),
-        new THREE.MeshBasicMaterial({ color: 0x020617 })
-      );
-      pupil.position.z = 0.049;
-      pivot.add(sclera, iris, pupil);
-      headGroup.add(pivot);
-      return { pivot, pupil };
-    };
-    const leftEye = makeEye(-0.10);
-    const rightEye = makeEye(0.10);
+    const mannequin = buildAnatomicalMannequin();
+    scene.add(mannequin.root);
 
-    // 3D Gaze Cone extending forward from cyclopean eye
-    const gazePivot = new THREE.Group();
-    gazePivot.position.set(0, 0.06, 0.26);
-    const coneLen = 2.25;
-    const coneGeo = new THREE.ConeGeometry(coneLen * Math.tan(THREE.MathUtils.degToRad(15)), coneLen, 28, 1, true);
-    coneGeo.translate(0, -coneLen / 2, 0);
-    coneGeo.rotateX(-Math.PI / 2);
-    const gazeMat = new THREE.MeshBasicMaterial({
-      color: 0x34d399,
-      transparent: true,
-      opacity: 0.16,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const gazeCone = new THREE.Mesh(coneGeo, gazeMat);
-    gazePivot.add(gazeCone);
-    headGroup.add(gazePivot);
-
-    // Speaker nodes (2 speakers on 2.2 m arc)
-    const makeSpeaker = (col: number) => {
+    // Minimalist directional acoustic transducers (speakers)
+    const makeTransducer = (col: number) => {
       const grp = new THREE.Group();
-      const core = new THREE.Mesh(
-        new THREE.SphereGeometry(0.15, 24, 18),
-        new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.35 })
+      const body = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.11, 0.13, 0.18, 24),
+        new THREE.MeshStandardMaterial({ color: 0x1e242e, roughness: 0.4, metalness: 0.5 })
       );
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(0.19, 0.24, 32),
-        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.65 })
+      body.rotation.x = Math.PI / 2;
+      const faceRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.06, 0.095, 28),
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide })
       );
-      ring.rotation.x = -Math.PI / 2;
-      grp.add(core, ring);
+      faceRing.position.z = -0.092;
+      const pulseRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.14, 0.155, 32),
+        new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+      );
+      pulseRing.rotation.x = -Math.PI / 2;
+      pulseRing.position.y = -0.1;
+      grp.add(body, faceRing, pulseRing);
       scene.add(grp);
-      return { grp, core, ring };
+      return { grp, pulseRing };
     };
-    const spkNodes = [makeSpeaker(0x38bdf8), makeSpeaker(0xf59e0b)];
+    const spkNodes = [makeTransducer(0x5b8fb9), makeTransducer(0xb88b58)];
 
-    // Attention beam line from head to active speaker
-    const beamMat = new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.9 });
+    // Thin attention vector line
     const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, 2)]);
-    const beamLine = new THREE.Line(beamGeo, beamMat);
+    const beamLine = new THREE.Line(
+      beamGeo,
+      new THREE.LineBasicMaterial({ color: 0x4d9478, transparent: true, opacity: 0.7 })
+    );
     scene.add(beamLine);
 
     const onResize = () => {
@@ -176,20 +312,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
     const animate = () => {
       rafId = requestAnimationFrame(animate);
 
-      // Smooth camera preset
       const preset = camPresetRef.current;
       const desiredPos =
         preset === "top"
-          ? new THREE.Vector3(0, 4.4, 0.85)
+          ? new THREE.Vector3(0, 4.1, 0.9)
           : preset === "front"
-          ? new THREE.Vector3(0, 0.55, 3.2)
-          : new THREE.Vector3(0, 1.55, -2.55);
+          ? new THREE.Vector3(0, 0.35, 2.75)
+          : new THREE.Vector3(0, 1.35, -2.35);
       camera.position.lerp(desiredPos, 0.12);
-      camera.lookAt(0, 0.05, preset === "front" ? 0.0 : 1.0);
+      camera.lookAt(0, -0.05, preset === "front" ? 0.0 : 0.95);
 
       const f = frameRef.current;
       if (f) {
-        // Head quaternion [w, x, y, z] -> Three.js (x, y, z, w) with yaw negated for screen-left/right
         const [yaw, pitch, roll] = f.head.euler_deg;
         const eul = new THREE.Euler(
           THREE.MathUtils.degToRad(pitch),
@@ -198,55 +332,56 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
           "YXZ"
         );
         targetQuat.setFromEuler(eul);
-        headGroup.quaternion.slerp(targetQuat, 0.35);
+        mannequin.headPivot.quaternion.slerp(targetQuat, 0.35);
 
-        // Eye rotation in head local frame
         const gazYaw = THREE.MathUtils.degToRad(-f.gaze.az_deg);
         const gazPitch = THREE.MathUtils.degToRad(f.gaze.el_deg);
-        leftEye.pivot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
-        rightEye.pivot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
-        gazePivot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
+        mannequin.leftEye.eyeRot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
+        mannequin.rightEye.eyeRot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
+        mannequin.gazePivot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
+
+        // Eyelid blink animation
+        const lidAngle = f.gaze.valid ? -Math.PI * 0.38 : Math.PI * 0.05;
+        mannequin.leftEye.lid.rotation.x = lidAngle;
+        mannequin.rightEye.lid.rotation.x = lidAngle;
 
         const pScale = THREE.MathUtils.clamp(f.gaze.pupil_mm / 3.4, 0.65, 1.45);
-        leftEye.pupil.scale.setScalar(pScale);
-        rightEye.pupil.scale.setScalar(pScale);
-        gazeMat.color.setHex(f.gaze.valid ? 0x34d399 : 0x64748b);
-        gazeMat.opacity = f.gaze.valid ? 0.18 : 0.05;
+        mannequin.leftEye.pupil.scale.setScalar(pScale);
+        mannequin.rightEye.pupil.scale.setScalar(pScale);
 
-        // EEG electrode pulse
+        mannequin.rayLineMat.color.setHex(f.gaze.valid ? 0x4d9478 : 0x475569);
+        mannequin.frustumMat.color.setHex(f.gaze.valid ? 0x4d9478 : 0x475569);
+        mannequin.frustumMat.opacity = f.gaze.valid ? 0.08 : 0.02;
+
         f.eeg.samples_64hz.forEach((chArr, idx) => {
           const val = chArr.length ? Math.abs(chArr[chArr.length - 1]) : 0;
-          const mat = eegSpheres[idx].material as THREE.MeshStandardMaterial;
-          mat.emissiveIntensity = f.eeg.enabled ? 0.3 + Math.min(1.5, val * 1.4) : 0.05;
+          const mat = mannequin.eegMeshes[idx].material as THREE.MeshStandardMaterial;
+          mat.emissiveIntensity = f.eeg.enabled ? 0.2 + Math.min(0.9, val * 0.8) : 0.02;
         });
 
-        // Speakers on 2.2 m arc
         const active = f.aad.active_spk;
         f.audio.est_az_deg.slice(0, 2).forEach((azDeg, k) => {
           const rad = THREE.MathUtils.degToRad(azDeg);
-          const x = 2.2 * Math.sin(rad);
-          const z = 2.2 * Math.cos(rad);
-          spkNodes[k].grp.position.set(x, 0.0, z);
+          const x = 2.1 * Math.sin(rad);
+          const z = 2.1 * Math.cos(rad);
+          spkNodes[k].grp.position.set(x, -0.05, z);
+          spkNodes[k].grp.lookAt(0, -0.05, 0);
           const rms = f.audio.spk_rms[k] ?? 0.02;
-          const ringScale = 1.0 + Math.min(1.4, rms * 14.0);
-          spkNodes[k].ring.scale.setScalar(ringScale);
-          const coreMat = spkNodes[k].core.material as THREE.MeshStandardMaterial;
-          coreMat.emissiveIntensity = k === active ? 0.85 : 0.18;
-          spkNodes[k].core.scale.setScalar(k === active ? 1.18 : 0.92);
+          spkNodes[k].pulseRing.scale.setScalar(1.0 + Math.min(1.1, rms * 10.0));
+          spkNodes[k].grp.scale.setScalar(k === active ? 1.12 : 0.92);
         });
 
-        // Attention beam
         const actAz = THREE.MathUtils.degToRad(f.audio.est_az_deg[active] ?? 0);
         const posArr = beamGeo.attributes.position as THREE.BufferAttribute;
-        posArr.setXYZ(0, 0, 0.05, 0.25);
-        posArr.setXYZ(1, 2.2 * Math.sin(actAz), 0.0, 2.2 * Math.cos(actAz));
+        posArr.setXYZ(0, 0, 0.04, 0.2);
+        posArr.setXYZ(1, 2.1 * Math.sin(actAz), -0.05, 2.1 * Math.cos(actAz));
         posArr.needsUpdate = true;
 
         const nowMs = performance.now();
         if (nowMs - lastHud > 100) {
           lastHud = nowMs;
           setHudText(
-            `Head [${yaw.toFixed(1)}°, ${pitch.toFixed(1)}°, ${roll.toFixed(1)}°] | Gaze [${f.gaze.az_deg.toFixed(1)}°, ${f.gaze.el_deg.toFixed(1)}°] | Locked: Spk ${active + 1}`
+            `HEAD [${yaw.toFixed(1)}°, ${pitch.toFixed(1)}°, ${roll.toFixed(1)}°]  EYE [${f.gaze.az_deg.toFixed(1)}°, ${f.gaze.el_deg.toFixed(1)}°]  LOCK: S${active + 1}`
           );
         }
       }
@@ -268,15 +403,17 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
   return (
     <div className="scene-wrap" ref={mountRef}>
       <div className="scene-overlay">
-        {(["shoulder", "top", "front"] as const).map((p) => (
-          <button
-            key={p}
-            className={`btn ${camPreset === p ? "active" : ""}`}
-            onClick={() => setCamPreset(p)}
-          >
-            {p === "shoulder" ? "Over-Shoulder" : p === "top" ? "Top Radar" : "Front"}
-          </button>
-        ))}
+        <div className="seg-group">
+          {(["shoulder", "top", "front"] as const).map((p) => (
+            <button
+              key={p}
+              className={`seg-btn ${camPreset === p ? "active" : ""}`}
+              onClick={() => setCamPreset(p)}
+            >
+              {p === "shoulder" ? "3/4 View" : p === "top" ? "Top Polar" : "Front"}
+            </button>
+          ))}
+        </div>
       </div>
       <div className="scene-stats">{hudText}</div>
     </div>

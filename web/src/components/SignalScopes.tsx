@@ -5,7 +5,7 @@ interface SignalScopesProps {
   frameRef: React.MutableRefObject<TelemetryFrame | null>;
 }
 
-const MAX_PTS = 240; // ~4s @ 60Hz
+const MAX_PTS = 240;
 
 export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
   const eegCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -15,8 +15,8 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
 
   useEffect(() => {
     const eegBuf: number[][] = Array.from({ length: 6 }, () => new Array(MAX_PTS).fill(0));
-    const imuBuf: number[][] = Array.from({ length: 4 }, () => new Array(MAX_PTS).fill(0)); // gx, gy, gz, yaw
-    const gazeBuf: number[][] = Array.from({ length: 3 }, () => new Array(MAX_PTS).fill(0)); // az, el, world_az
+    const imuBuf: number[][] = Array.from({ length: 4 }, () => new Array(MAX_PTS).fill(0));
+    const gazeBuf: number[][] = Array.from({ length: 3 }, () => new Array(MAX_PTS).fill(0));
     let lastSeq = -1;
     let rafId = 0;
 
@@ -41,21 +41,29 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      // Grid lines
-      ctx.strokeStyle = "#162133";
+      // Vertical graticule
+      ctx.strokeStyle = "#141820";
       ctx.lineWidth = 1;
+      for (let gx = 0; gx < w; gx += 64) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, h);
+        ctx.stroke();
+      }
+
       const rows = series.length;
       const rowH = h / rows;
       for (let r = 0; r < rows; r++) {
         const cy = (r + 0.5) * rowH;
+        ctx.strokeStyle = "#181d26";
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(0, cy);
         ctx.lineTo(w, cy);
         ctx.stroke();
 
-        // Trace
         ctx.strokeStyle = colors[r % colors.length];
-        ctx.lineWidth = 1.4;
+        ctx.lineWidth = 1.25;
         ctx.beginPath();
         const arr = series[r];
         for (let i = 0; i < arr.length; i++) {
@@ -66,11 +74,9 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         }
         ctx.stroke();
 
-        // Label
-        ctx.fillStyle = colors[r % colors.length];
+        ctx.fillStyle = "#8a94a6";
         ctx.font = "10px Consolas, monospace";
         ctx.fillText(labels[r], 6, r * rowH + 12);
-        ctx.strokeStyle = "#162133";
       }
     };
 
@@ -82,26 +88,35 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
+      ctx.strokeStyle = "#141820";
+      ctx.lineWidth = 1;
+      for (let y = 30; y < h - 20; y += 30) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+
       const g0 = f?.audio.gammatone_8band[0] ?? new Array(8).fill(0);
       const g1 = f?.audio.gammatone_8band[1] ?? new Array(8).fill(0);
-      const barW = (w - 36) / 8;
+      const barW = (w - 40) / 8;
       for (let b = 0; b < 8; b++) {
-        const x = 18 + b * barW;
-        const h0 = Math.min(1, g0[b] ?? 0) * (h - 32);
-        const h1 = Math.min(1, g1[b] ?? 0) * (h - 32);
-        ctx.fillStyle = "#38bdf8";
-        ctx.fillRect(x + 2, h - 18 - h0, barW * 0.4, h0);
-        ctx.fillStyle = "#f59e0b";
-        ctx.fillRect(x + barW * 0.46, h - 18 - h1, barW * 0.4, h1);
-        ctx.fillStyle = "#8b9bb4";
+        const x = 20 + b * barW;
+        const h0 = Math.min(1, g0[b] ?? 0) * (h - 36);
+        const h1 = Math.min(1, g1[b] ?? 0) * (h - 36);
+        ctx.fillStyle = "#5b8fb9";
+        ctx.fillRect(x + 4, h - 20 - h0, barW * 0.36, h0);
+        ctx.fillStyle = "#b88b58";
+        ctx.fillRect(x + barW * 0.44, h - 20 - h1, barW * 0.36, h1);
+        ctx.fillStyle = "#7b8494";
         ctx.font = "10px Consolas, monospace";
-        ctx.fillText(`B${b + 1}`, x + barW * 0.25, h - 5);
+        ctx.fillText(`ERB${b + 1}`, x + barW * 0.16, h - 6);
       }
-      ctx.fillStyle = "#38bdf8";
+      ctx.fillStyle = "#5b8fb9";
       ctx.font = "10px Consolas, monospace";
-      ctx.fillText("Spk 1 (Phone/L)", 8, 12);
-      ctx.fillStyle = "#f59e0b";
-      ctx.fillText("Spk 2 (Tab/R)", 125, 12);
+      ctx.fillText("CH-A (LEFT)", 10, 13);
+      ctx.fillStyle = "#b88b58";
+      ctx.fillText("CH-B (RIGHT)", 96, 13);
     };
 
     const render = () => {
@@ -129,21 +144,21 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         eegCanvasRef.current,
         eegBuf,
         ["FC5", "T7", "CP5", "FC6", "T8", "CP6"],
-        ["#38bdf8", "#38bdf8", "#38bdf8", "#f59e0b", "#f59e0b", "#f59e0b"],
+        ["#5b8fb9", "#5b8fb9", "#5b8fb9", "#b88b58", "#b88b58", "#b88b58"],
         1.8
       );
       drawTraces(
         imuCanvasRef.current,
         imuBuf,
-        ["ω_yaw(°/s)", "ω_pitch", "ω_roll", "Head Yaw(°)"],
-        ["#a78bfa", "#38bdf8", "#34d399", "#f472b6"],
+        ["ω_YAW", "ω_PITCH", "ω_ROLL", "YAW_DEG"],
+        ["#8d84b8", "#5b8fb9", "#4d9478", "#b88b58"],
         90.0
       );
       drawTraces(
         gazeCanvasRef.current,
         gazeBuf,
-        ["Eye Az(°)", "Eye El(°)", "World Gaze(°)"],
-        ["#34d399", "#38bdf8", "#f59e0b"],
+        ["EYE_AZ", "EYE_EL", "WORLD_AZ"],
+        ["#4d9478", "#5b8fb9", "#b88b58"],
         75.0
       );
       drawGammatone(audCanvasRef.current, f);
@@ -156,29 +171,29 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
     <div className="scopes-grid">
       <div className="card">
         <div className="card-title">
-          <span>6-Channel Ear-EEG (64 Hz Causal)</span>
-          <span style={{ color: "var(--cyan)" }}>FC5/T7/CP5 | FC6/T8/CP6</span>
+          <span>6-Channel Ear-EEG</span>
+          <span className="mono">64 Hz · FC5/T7/CP5 | FC6/T8/CP6</span>
         </div>
         <canvas ref={eegCanvasRef} width={640} height={165} className="scope-canvas" />
       </div>
       <div className="card">
         <div className="card-title">
-          <span>6-Axis Head IMU &amp; World Yaw</span>
-          <span style={{ color: "var(--purple)" }}>VQF6D @ 64 Hz</span>
+          <span>6-Axis Head IMU &amp; Orientation</span>
+          <span className="mono">VQF6D · 64 Hz</span>
         </div>
         <canvas ref={imuCanvasRef} width={640} height={165} className="scope-canvas" />
       </div>
       <div className="card">
         <div className="card-title">
-          <span>3D Eye Gaze &amp; World Azimuth</span>
-          <span style={{ color: "var(--green)" }}>Tobii / Webcam Iris</span>
+          <span>Ocular Gaze &amp; World Azimuth</span>
+          <span className="mono">Head + Eye Vector</span>
         </div>
         <canvas ref={gazeCanvasRef} width={640} height={165} className="scope-canvas" />
       </div>
       <div className="card">
         <div className="card-title">
-          <span>8-Band Gammatone Envelopes</span>
-          <span style={{ color: "var(--amber)" }}>50–5000 Hz ERB</span>
+          <span>Cochlear Gammatone Envelopes</span>
+          <span className="mono">8-Band ERB · 50–5000 Hz</span>
         </div>
         <canvas ref={audCanvasRef} width={640} height={165} className="scope-canvas" />
       </div>

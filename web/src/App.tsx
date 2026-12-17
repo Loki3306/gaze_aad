@@ -57,29 +57,28 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <h1>Gaze-AAD Multimodal Visualizer</h1>
-          <span className={`pill ${connected ? "ok" : "err"}`}>
-            {connected ? "LIVE WS 30Hz" : "DISCONNECTED"}
+          <h1>Multimodal AAD Telemetry Workstation</h1>
+          <span className={`status-dot ${connected ? "ok" : ""}`}>
+            {connected ? "STREAM 30Hz" : "OFFLINE"}
           </span>
           {snap?.audio.audio_error && (
-            <span className="pill err">Audio: {snap.audio.audio_error.slice(0, 32)}</span>
+            <span className="status-dot">Audio: {snap.audio.audio_error.slice(0, 32)}</span>
           )}
         </div>
 
-        <div className="mode-tabs">
+        <div className="seg-group">
           {(
             [
-              ["synthetic", "Interactive Simulator"],
-              ["live_room", "Live Room 48kHz Audio"],
+              ["synthetic", "Simulator"],
+              ["live_room", "Live 48kHz Room"],
               ["replay", "MAESTRO Replay"],
             ] as [AppMode, string][]
           ).map(([m, label]) => (
             <button
               key={m}
-              className={`btn ${mode === m ? "active" : ""}`}
+              className={`seg-btn ${mode === m ? "active" : ""}`}
               onClick={() => {
                 setMode(m);
                 sendCtrl({ type: "set_mode", mode: m });
@@ -92,27 +91,26 @@ export default function App() {
 
         <div className="hud-pills">
           <div className="hud-chip">
-            Sep <b>{snap?.latency.sep_ms.toFixed(1) ?? "-"} ms</b>
+            SEP <b>{snap?.latency.sep_ms.toFixed(1) ?? "-"}ms</b>
           </div>
           <div className="hud-chip">
-            DSP <b>{snap?.latency.dsp_ms.toFixed(1) ?? "-"} ms</b>
+            DSP <b>{snap?.latency.dsp_ms.toFixed(1) ?? "-"}ms</b>
           </div>
           <div className="hud-chip">
-            NN <b>{snap?.latency.nn_ms.toFixed(1) ?? "-"} ms</b>
+            NN <b>{snap?.latency.nn_ms.toFixed(1) ?? "-"}ms</b>
           </div>
           <div className="hud-chip">
-            E2E <b>{snap?.latency.e2e_ms.toFixed(0) ?? "-"} ms</b>
+            E2E <b>{snap?.latency.e2e_ms.toFixed(0) ?? "-"}ms</b>
           </div>
         </div>
       </header>
 
-      {/* Center: 3D Head/Eyes + Multimodal Fusion & Controls */}
       <section className="main-grid">
         <div className="card">
           <div className="card-title">
-            <span>3D Head, Eye Gaze &amp; Acoustic Arena</span>
-            <span style={{ color: "var(--green)" }}>
-              Spk 1: {snap?.audio.est_az_deg[0] ?? -45}° | Spk 2: {snap?.audio.est_az_deg[1] ?? 45}°
+            <span>Anatomical Head-Eye Spatial Stage</span>
+            <span className="mono">
+              S1 {snap?.audio.est_az_deg[0] ?? -45}° · S2 {snap?.audio.est_az_deg[1] ?? 45}°
             </span>
           </div>
           <Scene3D frameRef={frameRef} />
@@ -120,27 +118,25 @@ export default function App() {
 
         <div className="card" style={{ overflowY: "auto" }}>
           <div className="card-title">
-            <span>Multimodal Attention &amp; Steering</span>
-            <span>Margin: {snap?.aad.margin.toFixed(3) ?? "0.000"}</span>
+            <span>Fusion &amp; Acoustic Gain Controller</span>
+            <span className="mono">MARGIN {snap?.aad.margin.toFixed(3) ?? "0.000"}</span>
           </div>
 
-          {/* Attention Posterior */}
           <div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", marginBottom: 4 }}>
-              <span style={{ color: "var(--cyan)" }}>
-                Spk 1 (Phone/L): <b>{p0}%</b> ({snap?.aad.gains_db[0].toFixed(1) ?? "0.0"} dB)
+            <div className="mono" style={{ display: "flex", justifyContent: "space-between", fontSize: "0.73rem", marginBottom: 4 }}>
+              <span style={{ color: "var(--ch-a)" }}>
+                S1 (LEFT) {p0}% · {snap?.aad.gains_db[0].toFixed(1) ?? "0.0"} dB
               </span>
-              <span style={{ color: "var(--amber)" }}>
-                Spk 2 (Tab/R): <b>{p1}%</b> ({snap?.aad.gains_db[1].toFixed(1) ?? "0.0"} dB)
+              <span style={{ color: "var(--ch-b)" }}>
+                S2 (RIGHT) {p1}% · {snap?.aad.gains_db[1].toFixed(1) ?? "0.0"} dB
               </span>
             </div>
             <div className="bar-track" style={{ display: "flex" }}>
-              <div className="bar-fill" style={{ width: `${p0}%`, background: "var(--cyan)" }} />
-              <div className="bar-fill" style={{ width: `${p1}%`, background: "var(--amber)" }} />
+              <div className="bar-fill" style={{ width: `${p0}%`, background: "var(--ch-a)" }} />
+              <div className="bar-fill" style={{ width: `${p1}%`, background: "var(--ch-b)" }} />
             </div>
           </div>
 
-          {/* Modality Logits & Dropout Toggles */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 6 }}>
             {(["eeg", "gaze", "imu"] as const).map((mod) => {
               const on = snap?.aad.mod_enabled[mod] ?? true;
@@ -149,11 +145,13 @@ export default function App() {
               return (
                 <button
                   key={mod}
-                  className={`btn ${on ? "good" : ""}`}
+                  className={`btn ${on ? "sage" : ""}`}
                   onClick={() => sendCtrl({ type: "set_modalities", [mod]: !on })}
                 >
-                  {mod.toUpperCase()} {on ? "ON" : "OFF"}
-                  <div style={{ fontSize: "0.68rem", opacity: 0.85 }}>
+                  <div style={{ fontSize: "0.72rem", fontWeight: 600 }}>
+                    {mod.toUpperCase()} · {on ? "ON" : "OFF"}
+                  </div>
+                  <div className="mono" style={{ fontSize: "0.66rem", color: "var(--mut)", marginTop: 2 }}>
                     [{valArr?.[0]?.toFixed(2) ?? "0"}, {valArr?.[1]?.toFixed(2) ?? "0"}]
                   </div>
                 </button>
@@ -161,12 +159,11 @@ export default function App() {
             })}
           </div>
 
-          {/* Manual Head & Eye Controls */}
           <div className="ctrl-row">
             <div className="slider-box">
               <label>
                 <span>Head Yaw</span>
-                <span>{yawSlider}°</span>
+                <span className="mono">{yawSlider}°</span>
               </label>
               <input
                 type="range"
@@ -183,7 +180,7 @@ export default function App() {
             <div className="slider-box">
               <label>
                 <span>Eye Gaze Azimuth</span>
-                <span>{gazeSlider}°</span>
+                <span className="mono">{gazeSlider}°</span>
               </label>
               <input
                 type="range"
@@ -199,17 +196,17 @@ export default function App() {
             </div>
           </div>
 
-          {/* Live Room Audio Controls */}
           <div style={{ borderTop: "1px solid var(--bd)", paddingTop: 8 }}>
-            <div style={{ fontSize: "0.76rem", color: "var(--mut)", marginBottom: 4 }}>
-              Live 48kHz Audio Routing ({snap?.audio.sep_mode ?? "split"}):
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--mut)", marginBottom: 5 }}>
+              <span>48 kHz Spatial Routing</span>
+              <span className="mono">MODE: {(snap?.audio.sep_mode ?? "split").toUpperCase()}</span>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(5,1fr)", gap: 4, marginBottom: 6 }}>
+            <div className="seg-group" style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(5,1fr)", marginBottom: 8 }}>
               {(["auto", "split", "left", "right", "raw"] as const).map((sm) => (
                 <button
                   key={sm}
-                  className={`btn ${steerMode === sm ? "active" : ""}`}
-                  style={{ padding: "4px 6px", fontSize: "0.72rem" }}
+                  className={`seg-btn ${steerMode === sm ? "active" : ""}`}
+                  style={{ fontSize: "0.70rem", padding: "4px 2px" }}
                   onClick={() => {
                     setSteerMode(sm);
                     sendCtrl({ type: "set_audio", steer_mode: sm });
@@ -222,8 +219,8 @@ export default function App() {
             <div className="ctrl-row">
               <div className="slider-box">
                 <label>
-                  <span>Sharpness</span>
-                  <span>{sharpness}</span>
+                  <span>Spatial Sharpness</span>
+                  <span className="mono">{sharpness}</span>
                 </label>
                 <input
                   type="range"
@@ -240,8 +237,8 @@ export default function App() {
               </div>
               <div className="slider-box">
                 <label>
-                  <span>Gain</span>
-                  <span>{gain.toFixed(1)}x</span>
+                  <span>Output Gain</span>
+                  <span className="mono">{gain.toFixed(1)}x</span>
                 </label>
                 <input
                   type="range"
@@ -263,7 +260,6 @@ export default function App() {
         </div>
       </section>
 
-      {/* Bottom: 60 FPS Signal Oscilloscopes */}
       <SignalScopes frameRef={frameRef} />
     </div>
   );

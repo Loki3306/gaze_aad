@@ -8,7 +8,7 @@ interface WebcamTrackerProps {
 export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [active, setActive] = useState(false);
-  const [status, setStatus] = useState("Webcam Off (use sliders or enable)");
+  const [status, setStatus] = useState("Camera idle");
   const onPoseRef = useRef(onPose);
   onPoseRef.current = onPose;
 
@@ -21,7 +21,7 @@ export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
 
     (async () => {
       try {
-        setStatus("Loading MediaPipe FaceLandmarker...");
+        setStatus("Initializing FaceLandmarker...");
         const vision = await FilesetResolver.forVisionTasks(
           "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm"
         );
@@ -44,7 +44,7 @@ export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
         if (cancelled || !videoRef.current) return;
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
-        setStatus("Tracking Head + Eyes Live");
+        setStatus("Tracking active (Head + Iris)");
 
         let lastTs = -1;
         const loop = () => {
@@ -60,20 +60,17 @@ export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
           const mat = res.facialTransformationMatrixes?.[0]?.data;
           const lms = res.faceLandmarks?.[0];
           if (mat && lms && lms.length >= 474) {
-            // 4x4 column-major matrix -> extract yaw, pitch, roll in degrees
             const r00 = mat[0], r01 = mat[4], r02 = mat[8];
             const r12 = mat[9], r22 = mat[10];
             const pitch = -Math.asin(Math.max(-1, Math.min(1, r12))) * (180 / Math.PI);
             const yaw = Math.atan2(r02, r22) * (180 / Math.PI);
             const roll = Math.atan2(r01, r00) * (180 / Math.PI);
 
-            // Iris horizontal/vertical offset relative to left eye corners (33, 133) & iris center (468)
             const cOut = lms[33], cIn = lms[133], iris = lms[468];
             const eyeW = Math.max(1e-4, Math.abs(cIn.x - cOut.x));
             const relX = (iris.x - 0.5 * (cOut.x + cIn.x)) / eyeW;
             const gazeAz = Math.max(-40, Math.min(40, -relX * 85));
 
-            // Simple blink check using eyelid gap (159 vs 145)
             const lidGap = Math.abs(lms[159].y - lms[145].y) / eyeW;
             const valid = lidGap > 0.08;
             onPoseRef.current([yaw, pitch, roll], [gazeAz, 0], valid);
@@ -81,7 +78,7 @@ export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
         };
         loop();
       } catch (err) {
-        setStatus(`Webcam error: ${String(err).slice(0, 60)}`);
+        setStatus(`Camera unavailable: ${String(err).slice(0, 48)}`);
         setActive(false);
       }
     })();
@@ -95,26 +92,27 @@ export const WebcamTracker: React.FC<WebcamTrackerProps> = ({ onPose }) => {
   }, [active]);
 
   return (
-    <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#0b111c", padding: 8, borderRadius: 8, border: "1px solid var(--bd)" }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 10, background: "var(--well)", padding: 8, borderRadius: 4, border: "1px solid var(--bd)" }}>
       <video
         ref={videoRef}
         muted
         playsInline
         style={{
-          width: 88,
-          height: 66,
-          borderRadius: 6,
-          background: "#020617",
+          width: 78,
+          height: 58,
+          borderRadius: 3,
+          background: "#000",
           objectFit: "cover",
           transform: "scaleX(-1)",
           display: active ? "block" : "none",
+          border: "1px solid var(--bd)",
         }}
       />
       <div style={{ flex: 1 }}>
-        <div style={{ fontSize: "0.78rem", fontWeight: 700 }}>Webcam Head &amp; Eye Tracker</div>
-        <div style={{ fontSize: "0.72rem", color: "var(--mut)", marginBottom: 4 }}>{status}</div>
-        <button className={`btn ${active ? "good" : ""}`} onClick={() => setActive((v) => !v)}>
-          {active ? "Stop Webcam" : "Enable Webcam Tracking"}
+        <div style={{ fontSize: "0.75rem", fontWeight: 600 }}>Optical Head &amp; Gaze Sensor (Webcam)</div>
+        <div className="mono" style={{ fontSize: "0.69rem", color: "var(--mut)", marginBottom: 5 }}>{status}</div>
+        <button className={`btn ${active ? "sage" : ""}`} onClick={() => setActive((v) => !v)}>
+          {active ? "Stop Camera" : "Enable Camera Tracking"}
         </button>
       </div>
     </div>
