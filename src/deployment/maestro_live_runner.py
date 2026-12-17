@@ -448,7 +448,7 @@ class MaestroLiveRunner:
             sep_fn = make_speechbrain_sepformer_fn(device=self.device)
             self._separator = CausalOverlapNeuralSeparator(
                 sep_fn,
-                CausalNeuralSeparatorConfig(sample_rate_hz=16000, n_sources=2),
+                CausalNeuralSeparatorConfig(input_sr_hz=16000, n_sources=2),
             )
         return self._separator
 
@@ -710,10 +710,12 @@ class MaestroLiveRunner:
             if self.sep_mode == "sepformer" and self._boundary is not None:
                 streams = self._boundary.separate(raw_mix)
                 enhanced = self._boundary.mixer.render(streams, self._cur_gains).astype(np.float64)
+                log = getattr(self._boundary.separator, "step_ms_log", None)
+                self._latest_sep_ms = float(log[-1]) if log else (time.perf_counter() - t_sep0) * 1000.0
             else:
                 streams = {"sep_0": chunk2[0], "sep_1": chunk2[1]}
                 enhanced = self._mixer.render(streams, self._cur_gains).astype(np.float64)
-            self._latest_sep_ms = (time.perf_counter() - t_sep0) * 1000.0
+                self._latest_sep_ms = (time.perf_counter() - t_sep0) * 1000.0
 
             sep_arr = np.stack([streams["sep_0"], streams["sep_1"]], axis=0)
             self._sep_ring = np.concatenate([self._sep_ring[:, frame_aud:], sep_arr], axis=1)
@@ -836,7 +838,9 @@ class MaestroLiveRunner:
                     self._latest_alpha_imu = [float(x) for x in res["alpha_imu"][:2]]
                     self._latest_margin = float(res["margin"])
                     self._latest_active_spk = int(np.argmax(np.asarray(self._latest_probs)))
-                    self._latest_gains_db = [float(x) for x in res["gains_db"][:2]]
+                    self._latest_gains_db = [
+                        round(20.0 * math.log10(max(self._cur_gains[f"sep_{k}"], 1e-6)), 2) for k in range(2)
+                    ]
                     self._latest_nn_ms = float(res.get("ref_caad_ms", 0.0)) + float(res.get("dynamic_selector_ms", 0.0))
                     self._latest_e2e_ms = float(res.get("total_hop_ms", 0.0)) + self._latest_sep_ms
 

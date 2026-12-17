@@ -237,6 +237,38 @@ class TestMaestroLiveRunner(unittest.TestCase):
         finally:
             runner.stop()
 
+    def test_sepformer_mode_e2e_mocked_separator(self) -> None:
+        from unittest.mock import patch
+
+        if not H1B_DIR.exists() or not SELECTOR_DIR.exists():
+            self.skipTest("Extracted fold checkpoints not found under data_cache/models/")
+
+        def _fake_sep_fn(x_1d: np.ndarray) -> np.ndarray:
+            return np.stack([0.6 * x_1d, 0.4 * x_1d], axis=0).astype(np.float64)
+
+        with patch("src.deployment.neural_separator.make_speechbrain_sepformer_fn", return_value=_fake_sep_fn):
+            runner = MaestroLiveRunner(
+                h1b_dir=H1B_DIR,
+                selector_dir=SELECTOR_DIR,
+                sep_mode="sepformer",
+                device="cpu",
+                hop_sec=0.5,
+                frame_ms=20.0,
+                duration_sec=3.0,
+                loop=False,
+            )
+            try:
+                trial = _make_synthetic_maestro_trial(duration_sec=3.0)
+                runner.load_trial_data(trial, fold=0, trial_id="S04/eval_016")
+                for _ in range(130):
+                    runner.step_tick()
+                pkt = runner.get_telemetry_frame()
+                self.assertEqual(pkt["audio"]["sep_mode"], "sepformer")
+                self.assertGreater(pkt["latency"]["sep_ms"], 0.0)
+                self.assertEqual(len(pkt["aad"]["gains_db"]), 2)
+            finally:
+                runner.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
