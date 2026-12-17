@@ -151,19 +151,19 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
       headPivot.add(mesh);
     });
 
-    // 6-ch ear-EEG sensors around temporal/mastoid regions
+    // 6-ch ear-EEG sensors flush against temporal/mastoid regions of head.glb
     const eegCoords: [number, number, number, number][] = [
-      [-0.175, 0.08, 0.05, 0x2b6cb0],
-      [-0.185, 0.01, -0.02, 0x2b6cb0],
-      [-0.170, 0.06, -0.09, 0x2b6cb0],
-      [0.175, 0.08, 0.05, 0xb7791f],
-      [0.185, 0.01, -0.02, 0xb7791f],
-      [0.170, 0.06, -0.09, 0xb7791f],
+      [-0.118, 0.165, 0.035, 0x2b6cb0],
+      [-0.128, 0.125, -0.006, 0x2b6cb0],
+      [-0.118, 0.150, -0.048, 0x2b6cb0],
+      [0.118, 0.165, 0.035, 0xb7791f],
+      [0.128, 0.125, -0.006, 0xb7791f],
+      [0.118, 0.150, -0.048, 0xb7791f],
     ];
     const eegMeshes: THREE.Mesh[] = [];
     eegCoords.forEach(([x, y, z, col]) => {
       const m = new THREE.Mesh(
-        new THREE.SphereGeometry(0.012, 14, 14),
+        new THREE.SphereGeometry(0.009, 14, 14),
         new THREE.MeshStandardMaterial({ color: col, emissive: col, emissiveIntensity: 0.2 })
       );
       m.position.set(x, y, z);
@@ -171,34 +171,34 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
       eegMeshes.push(m);
     });
 
-    // Articulated Eye Gaze Indicators (aligned to orbital plane of head.glb)
+    // Sleek Eye Gaze Indicators aligned to exact orbital sockets of head.glb
     const makeEye = (xOffset: number) => {
       const rot = new THREE.Group();
-      rot.position.set(xOffset, 0.055, 0.165);
+      rot.position.set(xOffset, 0.126, 0.136);
       const sclera = new THREE.Mesh(
-        new THREE.SphereGeometry(0.022, 20, 16),
-        new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.15 })
+        new THREE.SphereGeometry(0.015, 20, 16),
+        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.2 })
       );
       const iris = new THREE.Mesh(
-        new THREE.CircleGeometry(0.011, 20),
+        new THREE.CircleGeometry(0.0085, 20),
         new THREE.MeshBasicMaterial({ color: 0x2b6cb0 })
       );
-      iris.position.z = 0.0222;
+      iris.position.z = 0.0152;
       const pupil = new THREE.Mesh(
-        new THREE.CircleGeometry(0.0055, 16),
+        new THREE.CircleGeometry(0.0042, 16),
         new THREE.MeshBasicMaterial({ color: 0x0f172a })
       );
-      pupil.position.z = 0.0225;
+      pupil.position.z = 0.0155;
       rot.add(sclera, iris, pupil);
       headPivot.add(rot);
       return { rot, pupil };
     };
-    const leftEye = makeEye(-0.056);
-    const rightEye = makeEye(0.056);
+    const leftEye = makeEye(-0.042);
+    const rightEye = makeEye(0.042);
 
-    // Subtle Gaze Vector + 15° Frustum
+    // Subtle Gaze Vector + 15° Frustum originating at nasal bridge / eye plane
     const gazePivot = new THREE.Group();
-    gazePivot.position.set(0, 0.055, 0.17);
+    gazePivot.position.set(0, 0.126, 0.145);
     const rayLen = 2.0;
     const rayLineMat = new THREE.LineBasicMaterial({ color: 0x2f855a, transparent: true, opacity: 0.78 });
     const rayLine = new THREE.Line(
@@ -262,6 +262,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
     let rafId = 0;
     let lastHud = 0;
     let lastPresetVer = 0;
+    let smoothGazYaw = 0;
+    let smoothGazPitch = 0;
     const targetQuat = new THREE.Quaternion();
 
     const animate = () => {
@@ -293,13 +295,15 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
           "YXZ"
         );
         targetQuat.setFromEuler(eul);
-        headPivot.quaternion.slerp(targetQuat, 0.35);
+        headPivot.quaternion.slerp(targetQuat, 0.14);
 
-        const gazYaw = THREE.MathUtils.degToRad(-f.gaze.az_deg);
-        const gazPitch = THREE.MathUtils.degToRad(f.gaze.el_deg);
-        leftEye.rot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
-        rightEye.rot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
-        gazePivot.rotation.set(gazPitch, gazYaw, 0, "YXZ");
+        const targetGazYaw = THREE.MathUtils.degToRad(-f.gaze.az_deg);
+        const targetGazPitch = THREE.MathUtils.degToRad(f.gaze.el_deg);
+        smoothGazYaw = THREE.MathUtils.lerp(smoothGazYaw, targetGazYaw, 0.18);
+        smoothGazPitch = THREE.MathUtils.lerp(smoothGazPitch, targetGazPitch, 0.18);
+        leftEye.rot.rotation.set(smoothGazPitch, smoothGazYaw, 0, "YXZ");
+        rightEye.rot.rotation.set(smoothGazPitch, smoothGazYaw, 0, "YXZ");
+        gazePivot.rotation.set(smoothGazPitch, smoothGazYaw, 0, "YXZ");
 
         const pScale = THREE.MathUtils.clamp(f.gaze.pupil_mm / 3.4, 0.65, 1.45);
         leftEye.pupil.scale.setScalar(pScale);
@@ -329,7 +333,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
 
         const actAz = THREE.MathUtils.degToRad(f.audio.est_az_deg[active] ?? 0);
         const posArr = beamGeo.attributes.position as THREE.BufferAttribute;
-        posArr.setXYZ(0, 0, 0.05, 0.17);
+        posArr.setXYZ(0, 0, 0.126, 0.145);
         posArr.setXYZ(1, R_ARC * Math.sin(actAz), -0.04, R_ARC * Math.cos(actAz));
         posArr.needsUpdate = true;
 

@@ -381,6 +381,8 @@ class MaestroLiveRunner:
         self._latest_est_az = [-67.5, -22.5]
         self._latest_spk_rms = [0.0, 0.0]
         self._latest_pupil_mm = 3.4
+        self._last_valid_gaz_az = 0.0
+        self._last_valid_gaz_el = 0.0
         self._latest_omega_dps = [0.0, 0.0, 0.0]
         self._latest_accel_mps2 = [0.0, 0.0, 9.81]
         self._latest_sep_ms = 0.0
@@ -598,6 +600,8 @@ class MaestroLiveRunner:
         self._latest_est_az = list(self._azimuths_deg)
         self._latest_spk_rms = [0.0, 0.0]
         self._latest_pupil_mm = 3.4
+        self._last_valid_gaz_az = 0.0
+        self._last_valid_gaz_el = 0.0
         self._latest_omega_dps = [0.0, 0.0, 0.0]
         self._latest_accel_mps2 = [0.0, 0.0, 9.81]
         while not self.audio_queue.empty():
@@ -893,15 +897,18 @@ class MaestroLiveRunner:
                 quat = [1.0, 0.0, 0.0, 0.0]
                 yaw_deg, pitch_deg, roll_deg = 0.0, 0.0, 0.0
 
-            # Real GazeTracker 64 Hz state
+            # Real GazeTracker 64 Hz state (hold last valid gaze angle across blinks to prevent 0-deg snaps)
             if self._pipe is not None and self._pipe.gaze_tracker.ring.total_written > 0:
                 gw = self._pipe.gaze_tracker.ring.read_window_ending_at(
                     self._pipe.gaze_tracker.ring.total_written, 1
                 )[0]
                 gx, gy, gz = float(gw[0]), float(gw[1]), float(gw[2])
                 g_valid = bool(gw[3] > 0.5)
-                gaz_az = float(np.degrees(np.arctan2(gx, gz))) if g_valid else 0.0
-                gaz_el = float(np.degrees(np.arcsin(np.clip(gy, -1.0, 1.0)))) if g_valid else 0.0
+                if g_valid:
+                    self._last_valid_gaz_az = float(np.degrees(np.arctan2(gx, gz)))
+                    self._last_valid_gaz_el = float(np.degrees(np.arcsin(np.clip(gy, -1.0, 1.0))))
+                gaz_az = self._last_valid_gaz_az
+                gaz_el = self._last_valid_gaz_el
             else:
                 gx, gy, gz, g_valid, gaz_az, gaz_el = 0.0, 0.0, 1.0, False, 0.0, 0.0
 
