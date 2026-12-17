@@ -252,7 +252,7 @@ def run_realtime_neural_aad_e2e(
         controller_cfg_overrides=ctrl_overrides,
     )
     runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
-    win_smp = max(64, int(round(float(window_sec) * 64.0)))
+    win_smp = max(32, int(round(float(window_sec) * 64.0)))
     pipe = RawDynamicAADPipeline(
         ref_model=ref_model,
         runtime=runtime,

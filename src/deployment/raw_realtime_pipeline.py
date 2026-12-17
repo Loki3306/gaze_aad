@@ -271,7 +271,8 @@ class RawDynamicAADPipeline:
 
         # 3. Frozen RefCAADModel pure couple_logits (ramped in smoothly during fast-lock)
         t0 = time.perf_counter()
-        if cur_win < 128:
+        min_eeg_smp = 128 if self.fast_lock_min_samples is not None else 74
+        if cur_win < min_eeg_smp:
             s_ea = torch.zeros((1, self.n_audio_streams), dtype=torch.float32, device=self.device)
         else:
             eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
