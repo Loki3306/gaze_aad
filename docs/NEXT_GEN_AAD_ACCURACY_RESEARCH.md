@@ -16,10 +16,15 @@ This document records the research findings and controlled experimental roadmap 
 
 ## 2. Literature-Backed Upgrades (2024–2026)
 
-1. **Experiment A — Causal Online Euclidean / Riemannian Alignment (`scripts/87_causal_ea_ablation.py`, `src/preprocessing/causal_ea.py`):**
-   - *Basis:* ICASSP 2026 EEG-AAD Challenge cross-subject/cross-session solutions (Euclidean Alignment / Riemannian Tangent-Space / Sequential Geodesic Adaptation).
-   - *Method:* For each subject's chronological windows $X_i \in \mathbb{R}^{6 \times T}$, maintain a strictly causal EMA spatial covariance $\bar{C}_i = (1-\alpha)\bar{C}_{i-1} + \alpha C_i$ with shrinkage $\tilde{C}_i = (1-\lambda)\bar{C}_i + \lambda \frac{\mathrm{tr}(\bar{C}_i)}{6}I_6$, and whiten $X_i \leftarrow \tilde{C}_i^{-1/2} X_i$ (zero future-trial leakage).
-   - *Control:* 1-factor ablation on `b2_packed_8000.npz` comparing identical `RefCAADModel` across LOTO, 16-fold LOSO, and 16-fold DD-LOSO.
+1. **Experiment A — Causal Online Euclidean / Riemannian Alignment (`scripts/87_causal_ea_ablation.py`, `src/preprocessing/causal_ea.py`) — [TESTED: NEGATIVE ON 6-CH MONTAGE, DO NOT REPEAT]:**
+   - *Basis:* ICASSP 2026 EEG-AAD Challenge cross-subject/cross-session solutions (Euclidean Alignment / Riemannian Tangent-Space).
+   - *Method:* Per-subject chronological causal EMA spatial covariance whitening $\tilde{C}_i^{-1/2} X_i$ (`ema_alpha=0.08`, `shrinkage=0.05`).
+   - *Observed Result (Kaggle T4 x2, full 8,000 windows, LOTO 5-fold, `470.7s`):*
+     - **4-way 10 s:** `41.44%` (Baseline) $\rightarrow$ **`36.23%`** (`-5.21%` degradation)
+     - **4-way 30 s:** `53.69%` (Baseline) $\rightarrow$ **`45.19%`** (`-8.50%` degradation)
+     - **2-way 10 s:** `64.95%` (Baseline) $\rightarrow$ **`60.64%`** (`-4.31%` degradation)
+     - **2-way 30 s:** `75.38%` (Baseline) $\rightarrow$ **`67.81%`** (`-7.57%` degradation)
+   - *Mechanistic Root Cause:* Unlike 64-channel dense scalp caps (where spatial whitening removes local volume conduction), on our sparse 6-channel bilateral montage (`FC5, T7, CP5` vs `FC6, T8, CP6`), full $6 \times 6$ whitening forces inter-hemispheric and fronto-temporal covariances to $I_6$, destroying the auditory dipole projection and hemispheric lateralization cues needed by `RefCAADModel`'s spatial stem. **Conclusion: Reject full-matrix EA for sparse 6-ch EEG.**
 
 2. **Experiment B — Speech Foundation Features (`WavLM` / `HuBERT` + Spectral-Flux Onsets):**
    - *Basis:* ICASSP 2024 Auditory EEG Challenge winning teams & 2024–2026 `WavLM`/`wav2vec 2.0` match-mismatch studies.
