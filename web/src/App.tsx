@@ -365,9 +365,12 @@ export default function App() {
                     color: "var(--fg)",
                   }}
                 >
-                  {(bundle?.trial_id && !MAESTRO_TRIALS.includes(bundle.trial_id as MaestroTrialId)
-                    ? [bundle.trial_id, ...MAESTRO_TRIALS]
-                    : MAESTRO_TRIALS
+                  {Array.from(
+                    new Set([
+                      ...(bundle?.trial_id ? [bundle.trial_id] : []),
+                      ...(bundle?.available_trials ?? []),
+                      ...MAESTRO_TRIALS,
+                    ])
                   ).map((id) => (
                     <option key={id} value={id}>
                       {id}

@@ -144,6 +144,8 @@ def auto_discover_maestro_paths(
             if (cand / "data" / "eeg").exists():
                 hf_root = cand
                 break
+        if hf_root is None:
+            hf_root = d_root / "hf_maestro_raw_cache"
 
     return MaestroDiscoveredPaths(
         h1b_dir=h1b_dir,
@@ -1045,6 +1047,7 @@ class MaestroLiveRunner:
             "sep_mode": sep_mode,
             "duration_sec": round(n_ticks * (self.frame_ms / 1000.0), 2),
             "fps": round(fps, 3),
+            "available_trials": self.available_trials(),
             "frames": _sanitize_json(frames),
         }
         (out_dir / "telemetry.json").write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")

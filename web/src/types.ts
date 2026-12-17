@@ -78,5 +78,6 @@ export interface ReplayBundle {
   sep_mode: string;
   duration_sec: number;
   fps: number;
+  available_trials?: string[];
   frames: TelemetryFrame[];
 }
