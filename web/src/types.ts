@@ -60,4 +60,23 @@ export interface TelemetryFrame {
     nn_ms: number;
     e2e_ms: number;
   };
+  replay?: {
+    trial_id: string | null;
+    fold: number | null;
+    target_slot: number;
+    playing: boolean;
+    t_trial_sec: number;
+    duration_sec: number;
+    available_trials?: string[];
+  };
+}
+
+export interface ReplayBundle {
+  trial_id: string;
+  fold: number;
+  target_slot: number;
+  sep_mode: string;
+  duration_sec: number;
+  fps: number;
+  frames: TelemetryFrame[];
 }

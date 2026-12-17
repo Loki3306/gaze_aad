@@ -28,6 +28,7 @@ import re
 import threading
 import time
 from typing import Any, Callable
+import wave
 
 import numpy as np
 import pandas as pd
@@ -962,3 +963,70 @@ class MaestroLiveRunner:
                     "available_trials": self.available_trials(),
                 },
             }
+
+    @staticmethod
+    def _write_wav_pcm16(path: Path, x: np.ndarray, sr: int = 16000) -> None:
+        arr = np.asarray(x, dtype=np.float64).reshape(-1)
+        rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+        if rms > 1e-6:
+            arr = arr * (0.16 / rms)
+        if float(np.max(np.abs(arr))) > 0.95:
+            arr = np.tanh(arr * 1.1)
+        pcm = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm.tobytes())
+
+    def export_replay_bundle(self, out_dir: Path) -> Path:
+        """Run the loaded trial unpaced end-to-end and write raw_mix.wav, enhanced.wav, telemetry.json."""
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            if self._trial_data is None:
+                raise RuntimeError("No MAESTRO trial loaded.")
+            was_playing = self._playing
+            self._playing = False
+            self._reset_cursors_locked()
+            n_ticks = int(self._n_ticks)
+            meta = dict(self._current_trial_meta)
+            target_slot = int(self._target_slot)
+            sep_mode = str(self.sep_mode)
+            fps = 1000.0 / float(self.frame_ms)
+
+        raw_chunks: list[np.ndarray] = []
+        enh_chunks: list[np.ndarray] = []
+        frames: list[dict[str, Any]] = []
+
+        for _ in range(n_ticks):
+            self.step_tick()
+            while True:
+                try:
+                    _, raw_c, enh_c = self.audio_queue.get_nowait()
+                    raw_chunks.append(raw_c)
+                    enh_chunks.append(enh_c)
+                except queue.Empty:
+                    break
+            frames.append(self.get_telemetry_frame())
+
+        raw_all = np.concatenate(raw_chunks) if raw_chunks else np.zeros(16000, dtype=np.float64)
+        enh_all = np.concatenate(enh_chunks) if enh_chunks else np.zeros(16000, dtype=np.float64)
+        self._write_wav_pcm16(out_dir / "raw_mix.wav", raw_all, sr=16000)
+        self._write_wav_pcm16(out_dir / "enhanced.wav", enh_all, sr=16000)
+
+        bundle = {
+            "trial_id": meta.get("trial_id"),
+            "fold": meta.get("fold"),
+            "target_slot": target_slot,
+            "sep_mode": sep_mode,
+            "duration_sec": round(n_ticks * (self.frame_ms / 1000.0), 2),
+            "fps": round(fps, 3),
+            "frames": frames,
+        }
+        (out_dir / "telemetry.json").write_text(json.dumps(bundle), encoding="utf-8")
+
+        with self._lock:
+            self._reset_cursors_locked()
+            self._playing = was_playing
+        return out_dir

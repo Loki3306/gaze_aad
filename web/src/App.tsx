@@ -2,19 +2,55 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Scene3D } from "./components/Scene3D";
 import { SignalScopes } from "./components/SignalScopes";
 import { WebcamTracker } from "./components/WebcamTracker";
-import { AppMode, AudioMonitorMode, MaestroTrialId, TelemetryFrame } from "./types";
+import { AppMode, AudioMonitorMode, MaestroTrialId, ReplayBundle, TelemetryFrame } from "./types";
 
 const MAESTRO_TRIALS: MaestroTrialId[] = [
-  "S02/eval_007",
   "S04/eval_016",
+  "S02/eval_007",
   "S06/eval_027",
   "S09/eval_002",
   "S13/eval_014",
 ];
 
+function EvidenceBar({
+  label,
+  v0,
+  v1,
+  scale = 2.0,
+}: {
+  label: string;
+  v0: number;
+  v1: number;
+  scale?: number;
+}) {
+  const pct0 = Math.min(100, (Math.abs(v0) / scale) * 100);
+  const pct1 = Math.min(100, (Math.abs(v1) / scale) * 100);
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+      <div className="mono" style={{ display: "flex", justifyContent: "space-between", fontSize: "0.70rem" }}>
+        <span style={{ color: "var(--mut)", fontWeight: 600 }}>{label}</span>
+        <span>
+          <span style={{ color: "var(--ch-a)" }}>S1 {v0 >= 0 ? "+" : ""}{v0.toFixed(2)}</span>
+          {" · "}
+          <span style={{ color: "var(--ch-b)" }}>S2 {v1 >= 0 ? "+" : ""}{v1.toFixed(2)}</span>
+        </span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+        <div className="bar-track" style={{ height: 5 }}>
+          <div className="bar-fill" style={{ width: `${pct0}%`, background: "var(--ch-a)", opacity: v0 >= 0 ? 1 : 0.4 }} />
+        </div>
+        <div className="bar-track" style={{ height: 5 }}>
+          <div className="bar-fill" style={{ width: `${pct1}%`, background: "var(--ch-b)", opacity: v1 >= 0 ? 1 : 0.4 }} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const frameRef = useRef<TelemetryFrame | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const modeRef = useRef<AppMode>("synthetic");
 
   const [connected, setConnected] = useState(false);
   const [snap, setSnap] = useState<TelemetryFrame | null>(null);
@@ -24,14 +60,22 @@ export default function App() {
   const [sharpness, setSharpness] = useState(8.0);
   const [gain, setGain] = useState(1.2);
   const [steerMode, setSteerMode] = useState("auto");
-  const [trialId, setTrialId] = useState<MaestroTrialId>("S02/eval_007");
-  const [replayPlaying, setReplayPlaying] = useState(true);
-  const [audioMonitor, setAudioMonitor] = useState<AudioMonitorMode>("mute");
-  const audioMonitorRef = useRef<AudioMonitorMode>("mute");
+
+  // Synchronized MAESTRO Replay bundle + dual A/B HTMLAudioElements
+  const [trialId, setTrialId] = useState<string>("S04/eval_016");
+  const [bundle, setBundle] = useState<ReplayBundle | null>(null);
+  const [bundleLoading, setBundleLoading] = useState(false);
+  const [bundleError, setBundleError] = useState<string | null>(null);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [playTime, setPlayTime] = useState(0);
+  const [audioMonitor, setAudioMonitor] = useState<AudioMonitorMode>("enhanced");
+
+  const enhAudioRef = useRef<HTMLAudioElement | null>(null);
+  const rawAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
-    audioMonitorRef.current = audioMonitor;
-  }, [audioMonitor]);
+    modeRef.current = mode;
+  }, [mode]);
 
   const sendCtrl = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -40,89 +84,165 @@ export default function App() {
     }
   }, []);
 
+  // Telemetry WebSocket (drives synthetic / live_room, and detects initial server mode)
   useEffect(() => {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws/telemetry`);
     wsRef.current = ws;
 
     let lastUiUpdate = 0;
+    let initDone = false;
     ws.onopen = () => setConnected(true);
     ws.onclose = () => setConnected(false);
     ws.onmessage = (ev) => {
       const data = JSON.parse(ev.data) as TelemetryFrame;
+      if (!initDone) {
+        initDone = true;
+        setMode(data.mode);
+        modeRef.current = data.mode;
+        if (data.replay?.trial_id) {
+          setTrialId(data.replay.trial_id);
+        }
+      }
+      if (modeRef.current === "replay") return;
       frameRef.current = data;
       const now = performance.now();
       if (now - lastUiUpdate > 85) {
         lastUiUpdate = now;
         setSnap(data);
-        setMode(data.mode);
       }
     };
     return () => ws.close();
   }, []);
 
-  const audioActive = mode === "replay" && audioMonitor !== "mute";
-
+  // Fetch cached/computed ReplayBundle whenever in replay mode & trialId changes
   useEffect(() => {
-    if (!audioActive) return;
+    if (mode !== "replay") return;
+    let cancelled = false;
+    setBundleLoading(true);
+    setBundleError(null);
+    setReplayPlaying(false);
+    setPlayTime(0);
 
-    const ctx = new AudioContext({ sampleRate: 16000 });
-    if (ctx.state === "suspended") {
-      void ctx.resume();
-    }
-
-    let nextPlayTime = 0;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws/maestro-audio`);
-    ws.binaryType = "arraybuffer";
-
-    ws.onmessage = (ev) => {
-      if (!(ev.data instanceof ArrayBuffer)) return;
-      const buf = ev.data;
-      if (buf.byteLength <= 4 || (buf.byteLength - 4) % 4 !== 0) return;
-
-      const selected = audioMonitorRef.current;
-      if (selected === "mute") return;
-
-      const n = (buf.byteLength - 4) / 4;
-      // Packet layout: <I uint32 seq (4B) + int16[N] raw_mix + int16[N] enhanced
-      const srcInt16 =
-        selected === "raw_mix"
-          ? new Int16Array(buf, 4, n)
-          : new Int16Array(buf, 4 + n * 2, n);
-
-      const audioBuf = ctx.createBuffer(1, n, 16000);
-      const ch = audioBuf.getChannelData(0);
-      for (let i = 0; i < n; i++) {
-        ch[i] = Math.tanh((srcInt16[i] / 32768) * 2.2);
-      }
-
-      const now = ctx.currentTime;
-      // 550 ms playout buffer so SepFormer (150ms) + AAD hop (160ms) + tunnel jitter never underrun
-      if (nextPlayTime < now + 0.02 || nextPlayTime > now + 1.8) {
-        nextPlayTime = now + 0.55;
-      }
-
-      const srcNode = ctx.createBufferSource();
-      srcNode.buffer = audioBuf;
-      srcNode.connect(ctx.destination);
-      srcNode.start(nextPlayTime);
-      nextPlayTime += audioBuf.duration;
-    };
+    fetch(`/api/replay/bundle?trial_id=${encodeURIComponent(trialId)}`)
+      .then(async (res) => {
+        if (!res.ok) {
+          const txt = await res.text();
+          throw new Error(txt || `HTTP ${res.status}`);
+        }
+        return (await res.json()) as ReplayBundle;
+      })
+      .then((b) => {
+        if (cancelled) return;
+        setBundle(b);
+        if (b.frames.length > 0) {
+          frameRef.current = b.frames[0];
+          setSnap(b.frames[0]);
+        }
+        setBundleLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBundleError(String(err));
+        setBundleLoading(false);
+      });
 
     return () => {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close();
+      cancelled = true;
+    };
+  }, [mode, trialId]);
+
+  // Keep A/B audio elements' mute state synced
+  useEffect(() => {
+    const enh = enhAudioRef.current;
+    const raw = rawAudioRef.current;
+    if (!enh || !raw) return;
+    enh.muted = audioMonitor !== "enhanced";
+    raw.muted = audioMonitor !== "raw_mix";
+  }, [audioMonitor, bundle]);
+
+  // Hardware-clock 60 FPS animation loop driven by audio currentTime in replay mode
+  useEffect(() => {
+    if (mode !== "replay" || !bundle || bundle.frames.length === 0) return;
+    let rafId = 0;
+    let lastUi = 0;
+
+    const tick = () => {
+      rafId = requestAnimationFrame(tick);
+      const enh = enhAudioRef.current;
+      const raw = rawAudioRef.current;
+      const t = enh ? enh.currentTime : 0;
+      if (raw && Math.abs(raw.currentTime - t) > 0.04) {
+        raw.currentTime = t;
       }
-      if (ctx.state !== "closed") {
-        void ctx.close();
+      const idx = Math.min(bundle.frames.length - 1, Math.max(0, Math.floor(t * bundle.fps)));
+      const frame = bundle.frames[idx];
+      frameRef.current = frame;
+
+      const now = performance.now();
+      if (now - lastUi > 65) {
+        lastUi = now;
+        setSnap(frame);
+        setPlayTime(t);
+        if (enh && enh.ended) {
+          setReplayPlaying(false);
+        }
       }
     };
-  }, [audioActive]);
+    tick();
+    return () => cancelAnimationFrame(rafId);
+  }, [mode, bundle]);
+
+  const toggleReplayPlay = useCallback(() => {
+    const enh = enhAudioRef.current;
+    const raw = rawAudioRef.current;
+    if (!enh || !raw || !bundle) return;
+    if (enh.paused) {
+      if (enh.currentTime >= (bundle.duration_sec - 0.05)) {
+        enh.currentTime = 0;
+      }
+      raw.currentTime = enh.currentTime;
+      void enh.play();
+      void raw.play();
+      setReplayPlaying(true);
+    } else {
+      enh.pause();
+      raw.pause();
+      setReplayPlaying(false);
+    }
+  }, [bundle]);
+
+  const restartReplay = useCallback(() => {
+    const enh = enhAudioRef.current;
+    const raw = rawAudioRef.current;
+    if (!enh || !raw) return;
+    enh.currentTime = 0;
+    raw.currentTime = 0;
+    setPlayTime(0);
+    if (bundle && bundle.frames.length > 0) {
+      frameRef.current = bundle.frames[0];
+      setSnap(bundle.frames[0]);
+    }
+    void enh.play();
+    void raw.play();
+    setReplayPlaying(true);
+  }, [bundle]);
+
+  const seekReplay = useCallback(
+    (tSec: number) => {
+      const enh = enhAudioRef.current;
+      const raw = rawAudioRef.current;
+      if (enh) enh.currentTime = tSec;
+      if (raw) raw.currentTime = tSec;
+      setPlayTime(tSec);
+      if (bundle && bundle.frames.length > 0) {
+        const idx = Math.min(bundle.frames.length - 1, Math.max(0, Math.floor(tSec * bundle.fps)));
+        frameRef.current = bundle.frames[idx];
+        setSnap(bundle.frames[idx]);
+      }
+    },
+    [bundle]
+  );
 
   const handleWebcamPose = useCallback(
     (euler: [number, number, number], gazeAzEl: [number, number], valid: boolean) => {
@@ -131,8 +251,15 @@ export default function App() {
     [sendCtrl]
   );
 
-  const p0 = ((snap?.aad.probs[0] ?? 0.5) * 100).toFixed(1);
-  const p1 = ((snap?.aad.probs[1] ?? 0.5) * 100).toFixed(1);
+  const p0Num = (snap?.aad.probs[0] ?? 0.5) * 100;
+  const p1Num = (snap?.aad.probs[1] ?? 0.5) * 100;
+  const p0 = p0Num.toFixed(1);
+  const p1 = p1Num.toFixed(1);
+  const activeSpk = snap?.aad.active_spk ?? 0;
+  const confPct = Math.max(p0Num, p1Num).toFixed(1);
+  const margin = snap?.aad.margin ?? 0;
+  const targetSlot = bundle?.target_slot ?? snap?.replay?.target_slot;
+  const isMatch = targetSlot !== undefined && targetSlot === activeSpk;
 
   return (
     <div className="app-shell">
@@ -140,11 +267,16 @@ export default function App() {
         <div className="brand">
           <h1>Multimodal AAD Telemetry Workstation</h1>
           <span className={`status-dot ${connected ? "ok" : ""}`}>
-            {connected ? "STREAM 30Hz" : "OFFLINE"}
+            {mode === "replay"
+              ? bundleLoading
+                ? "COMPUTING TRIAL..."
+                : replayPlaying
+                ? "REPLAY SYNC"
+                : "REPLAY READY"
+              : connected
+              ? "STREAM 30Hz"
+              : "OFFLINE"}
           </span>
-          {snap?.audio.audio_error && (
-            <span className="status-dot">Audio: {snap.audio.audio_error.slice(0, 32)}</span>
-          )}
         </div>
 
         <div className="seg-group">
@@ -160,6 +292,7 @@ export default function App() {
               className={`seg-btn ${mode === m ? "active" : ""}`}
               onClick={() => {
                 setMode(m);
+                modeRef.current = m;
                 sendCtrl({ type: "set_mode", mode: m });
               }}
             >
@@ -197,8 +330,10 @@ export default function App() {
 
         <div className="card" style={{ overflowY: "auto" }}>
           <div className="card-title">
-            <span>Fusion &amp; Acoustic Gain Controller</span>
-            <span className="mono">MARGIN {snap?.aad.margin.toFixed(3) ?? "0.000"}</span>
+            <span>
+              {mode === "replay" ? "Real MAESTRO Model Decision & Output" : "Fusion & Acoustic Gain Controller"}
+            </span>
+            <span className="mono">MARGIN {margin.toFixed(3)}</span>
           </div>
 
           {mode === "replay" && (
@@ -213,33 +348,11 @@ export default function App() {
                 gap: 7,
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                <span
-                  style={{
-                    fontSize: "0.72rem",
-                    fontWeight: 600,
-                    color: "var(--mut)",
-                    textTransform: "uppercase",
-                    letterSpacing: "0.5px",
-                  }}
-                >
-                  MAESTRO Replay
-                </span>
-                <span className="mono" style={{ fontSize: "0.69rem", color: "var(--mut)" }}>
-                  {snap?.phase ?? "READY"} · t={snap?.t_sec.toFixed(1) ?? "0.0"}s
-                </span>
-              </div>
-
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <select
                   aria-label="MAESTRO Trial"
                   value={trialId}
-                  onChange={(e) => {
-                    const next = e.target.value as MaestroTrialId;
-                    setTrialId(next);
-                    setReplayPlaying(true);
-                    sendCtrl({ type: "replay_ctrl", action: "select_trial", trial_id: next });
-                  }}
+                  onChange={(e) => setTrialId(e.target.value)}
                   className="mono"
                   style={{
                     flex: 1,
@@ -252,7 +365,10 @@ export default function App() {
                     color: "var(--fg)",
                   }}
                 >
-                  {MAESTRO_TRIALS.map((id) => (
+                  {(bundle?.trial_id && !MAESTRO_TRIALS.includes(bundle.trial_id as MaestroTrialId)
+                    ? [bundle.trial_id, ...MAESTRO_TRIALS]
+                    : MAESTRO_TRIALS
+                  ).map((id) => (
                     <option key={id} value={id}>
                       {id}
                     </option>
@@ -261,45 +377,57 @@ export default function App() {
 
                 <button
                   type="button"
+                  disabled={bundleLoading || !bundle}
                   className={`btn ${replayPlaying ? "active" : "sage"}`}
-                  style={{ padding: "4px 10px", fontSize: "0.73rem" }}
-                  onClick={() => {
-                    const next = !replayPlaying;
-                    setReplayPlaying(next);
-                    sendCtrl({ type: "replay_ctrl", action: next ? "play" : "pause" });
-                  }}
+                  style={{ padding: "4px 12px", fontSize: "0.74rem", fontWeight: 600 }}
+                  onClick={toggleReplayPlay}
                 >
-                  {replayPlaying ? "Pause" : "Play"}
+                  {bundleLoading ? "Loading..." : replayPlaying ? "Pause" : "Play"}
                 </button>
 
                 <button
                   type="button"
+                  disabled={bundleLoading || !bundle}
                   className="btn"
                   style={{ padding: "4px 10px", fontSize: "0.73rem" }}
-                  onClick={() => {
-                    setReplayPlaying(true);
-                    sendCtrl({ type: "replay_ctrl", action: "restart" });
-                  }}
+                  onClick={restartReplay}
                 >
                   Restart
                 </button>
               </div>
 
+              <div className="slider-box">
+                <label>
+                  <span className="mono">
+                    t = {playTime.toFixed(1)}s / {(bundle?.duration_sec ?? 30).toFixed(1)}s · Fold{" "}
+                    {bundle?.fold ?? 0} · {bundle?.sep_mode ?? "sepformer"}
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={bundle?.duration_sec ?? 30}
+                  step={0.1}
+                  value={playTime}
+                  onChange={(e) => seekReplay(Number(e.target.value))}
+                />
+              </div>
+
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontSize: "0.71rem", color: "var(--mut)" }}>Audio Monitor</span>
+                <span style={{ fontSize: "0.72rem", color: "var(--mut)", fontWeight: 600 }}>Audio Output</span>
                 <div className="seg-group" style={{ flex: 1, display: "grid", gridTemplateColumns: "repeat(3, 1fr)" }}>
                   {(
                     [
+                      ["enhanced", "AAD Enhanced"],
+                      ["raw_mix", "Raw 2-Spk Mix"],
                       ["mute", "Mute"],
-                      ["enhanced", "Enhanced"],
-                      ["raw_mix", "Raw Mix"],
                     ] as [AudioMonitorMode, string][]
                   ).map(([am, label]) => (
                     <button
                       key={am}
                       type="button"
                       className={`seg-btn ${audioMonitor === am ? "active" : ""}`}
-                      style={{ fontSize: "0.70rem", padding: "3px 6px" }}
+                      style={{ fontSize: "0.70rem", padding: "4px 6px" }}
                       onClick={() => setAudioMonitor(am)}
                     >
                       {label}
@@ -307,144 +435,224 @@ export default function App() {
                   ))}
                 </div>
               </div>
+
+              {bundleError && (
+                <div className="mono" style={{ fontSize: "0.70rem", color: "var(--warn)" }}>
+                  Error: {bundleError}
+                </div>
+              )}
+
+              {bundle && (
+                <>
+                  <audio
+                    ref={enhAudioRef}
+                    preload="auto"
+                    src={`/api/replay/audio?trial_id=${encodeURIComponent(bundle.trial_id)}&track=enhanced`}
+                  />
+                  <audio
+                    ref={rawAudioRef}
+                    preload="auto"
+                    src={`/api/replay/audio?trial_id=${encodeURIComponent(bundle.trial_id)}&track=raw`}
+                  />
+                </>
+              )}
             </div>
           )}
 
-          <div>
-            <div className="mono" style={{ display: "flex", justifyContent: "space-between", fontSize: "0.73rem", marginBottom: 4 }}>
+          {/* Prominent Model Confidence & Gain Decision Card */}
+          <div
+            style={{
+              background: "var(--panel-alt)",
+              border: "1px solid var(--bd)",
+              borderRadius: 5,
+              padding: "8px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div className="mono" style={{ fontSize: "0.78rem", fontWeight: 700 }}>
+                PREDICTION:{" "}
+                <span style={{ color: activeSpk === 0 ? "var(--ch-a)" : "var(--ch-b)" }}>
+                  SPEAKER {activeSpk + 1} ({confPct}%)
+                </span>
+              </div>
+              {targetSlot !== undefined && (
+                <span
+                  className="status-dot ok"
+                  style={{
+                    color: isMatch ? "var(--sage)" : "var(--warn)",
+                    borderColor: isMatch ? "var(--sage)" : "var(--warn)",
+                  }}
+                >
+                  GT: S{targetSlot + 1} · {isMatch ? "MATCH" : "MISS"}
+                </span>
+              )}
+            </div>
+
+            <div className="mono" style={{ display: "flex", justifyContent: "space-between", fontSize: "0.73rem" }}>
               <span style={{ color: "var(--ch-a)" }}>
-                S1 (LEFT) {p0}% · {snap?.aad.gains_db[0].toFixed(1) ?? "0.0"} dB
+                S1 {p0}% · Gain {snap?.aad.gains_db[0].toFixed(1) ?? "0.0"} dB
               </span>
               <span style={{ color: "var(--ch-b)" }}>
-                S2 (RIGHT) {p1}% · {snap?.aad.gains_db[1].toFixed(1) ?? "0.0"} dB
+                S2 {p1}% · Gain {snap?.aad.gains_db[1].toFixed(1) ?? "0.0"} dB
               </span>
             </div>
-            <div className="bar-track" style={{ display: "flex" }}>
+            <div className="bar-track" style={{ display: "flex", height: 8 }}>
               <div className="bar-fill" style={{ width: `${p0}%`, background: "var(--ch-a)" }} />
               <div className="bar-fill" style={{ width: `${p1}%`, background: "var(--ch-b)" }} />
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 6 }}>
-            {(["eeg", "gaze", "imu"] as const).map((mod) => {
-              const on = snap?.aad.mod_enabled[mod] ?? true;
-              const valArr =
-                mod === "eeg" ? snap?.aad.s_ea : mod === "gaze" ? snap?.aad.s_gaze : snap?.aad.s_imu;
-              return (
-                <button
-                  key={mod}
-                  className={`btn ${on ? "sage" : ""}`}
-                  onClick={() => sendCtrl({ type: "set_modalities", [mod]: !on })}
-                >
-                  <div style={{ fontSize: "0.72rem", fontWeight: 600 }}>
-                    {mod.toUpperCase()} · {on ? "ON" : "OFF"}
-                  </div>
-                  <div className="mono" style={{ fontSize: "0.66rem", color: "var(--mut)", marginTop: 2 }}>
-                    [{valArr?.[0]?.toFixed(2) ?? "0"}, {valArr?.[1]?.toFixed(2) ?? "0"}]
-                  </div>
-                </button>
-              );
-            })}
+          {/* Per-Modality Contribution Breakdown */}
+          <div
+            style={{
+              background: "var(--panel-alt)",
+              border: "1px solid var(--bd)",
+              borderRadius: 5,
+              padding: "8px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <EvidenceBar
+              label="EEG-AUDIO COUPLING (s_EA)"
+              v0={snap?.aad.s_ea[0] ?? 0}
+              v1={snap?.aad.s_ea[1] ?? 0}
+            />
+            <EvidenceBar
+              label={`EYE GAZE (α=${(snap?.aad.alpha_gaze ?? 0).toFixed(2)} · s_G)`}
+              v0={snap?.aad.s_gaze[0] ?? 0}
+              v1={snap?.aad.s_gaze[1] ?? 0}
+            />
+            <EvidenceBar
+              label={`HEAD IMU (α=${(snap?.aad.alpha_imu ?? 0).toFixed(2)} · s_M)`}
+              v0={snap?.aad.s_imu[0] ?? 0}
+              v1={snap?.aad.s_imu[1] ?? 0}
+            />
           </div>
 
-          <div className="ctrl-row">
-            <div className="slider-box">
-              <label>
-                <span>Head Yaw</span>
-                <span className="mono">{yawSlider}°</span>
-              </label>
-              <input
-                type="range"
-                min={-60}
-                max={60}
-                value={yawSlider}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setYawSlider(v);
-                  sendCtrl({ type: "head_gaze", euler_deg: [v, 0, 0] });
-                }}
-              />
-            </div>
-            <div className="slider-box">
-              <label>
-                <span>Eye Gaze Azimuth</span>
-                <span className="mono">{gazeSlider}°</span>
-              </label>
-              <input
-                type="range"
-                min={-45}
-                max={45}
-                value={gazeSlider}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setGazeSlider(v);
-                  sendCtrl({ type: "head_gaze", gaze_az_el_deg: [v, 0], gaze_valid: true });
-                }}
-              />
-            </div>
-          </div>
-
-          <div style={{ borderTop: "1px solid var(--bd)", paddingTop: 8 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--mut)", marginBottom: 5 }}>
-              <span>48 kHz Spatial Routing</span>
-              <span className="mono">MODE: {(snap?.audio.sep_mode ?? "split").toUpperCase()}</span>
-            </div>
-            <div className="seg-group" style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(5,1fr)", marginBottom: 8 }}>
-              {(["auto", "split", "left", "right", "raw"] as const).map((sm) => (
-                <button
-                  key={sm}
-                  className={`seg-btn ${steerMode === sm ? "active" : ""}`}
-                  style={{ fontSize: "0.70rem", padding: "4px 2px" }}
-                  onClick={() => {
-                    setSteerMode(sm);
-                    sendCtrl({ type: "set_audio", steer_mode: sm });
-                  }}
-                >
-                  {sm.toUpperCase()}
-                </button>
-              ))}
-            </div>
-            <div className="ctrl-row">
-              <div className="slider-box">
-                <label>
-                  <span>Spatial Sharpness</span>
-                  <span className="mono">{sharpness}</span>
-                </label>
-                <input
-                  type="range"
-                  min={1}
-                  max={20}
-                  step={0.5}
-                  value={sharpness}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setSharpness(v);
-                    sendCtrl({ type: "set_audio", sharpness: v });
-                  }}
-                />
+          {mode !== "replay" && (
+            <>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 6 }}>
+                {(["eeg", "gaze", "imu"] as const).map((mod) => {
+                  const on = snap?.aad.mod_enabled[mod] ?? true;
+                  return (
+                    <button
+                      key={mod}
+                      className={`btn ${on ? "sage" : ""}`}
+                      onClick={() => sendCtrl({ type: "set_modalities", [mod]: !on })}
+                    >
+                      <div style={{ fontSize: "0.72rem", fontWeight: 600 }}>
+                        {mod.toUpperCase()} · {on ? "ON" : "OFF"}
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
-              <div className="slider-box">
-                <label>
-                  <span>Output Gain</span>
-                  <span className="mono">{gain.toFixed(1)}x</span>
-                </label>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={5}
-                  step={0.1}
-                  value={gain}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    setGain(v);
-                    sendCtrl({ type: "set_audio", gain: v });
-                  }}
-                />
-              </div>
-            </div>
-          </div>
 
-          <WebcamTracker onPose={handleWebcamPose} />
+              <div className="ctrl-row">
+                <div className="slider-box">
+                  <label>
+                    <span>Head Yaw</span>
+                    <span className="mono">{yawSlider}°</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={-60}
+                    max={60}
+                    value={yawSlider}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setYawSlider(v);
+                      sendCtrl({ type: "head_gaze", euler_deg: [v, 0, 0] });
+                    }}
+                  />
+                </div>
+                <div className="slider-box">
+                  <label>
+                    <span>Eye Gaze Azimuth</span>
+                    <span className="mono">{gazeSlider}°</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={-45}
+                    max={45}
+                    value={gazeSlider}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setGazeSlider(v);
+                      sendCtrl({ type: "head_gaze", gaze_az_el_deg: [v, 0], gaze_valid: true });
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ borderTop: "1px solid var(--bd)", paddingTop: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72rem", color: "var(--mut)", marginBottom: 5 }}>
+                  <span>48 kHz Spatial Routing</span>
+                  <span className="mono">MODE: {(snap?.audio.sep_mode ?? "split").toUpperCase()}</span>
+                </div>
+                <div className="seg-group" style={{ width: "100%", display: "grid", gridTemplateColumns: "repeat(5,1fr)", marginBottom: 8 }}>
+                  {(["auto", "split", "left", "right", "raw"] as const).map((sm) => (
+                    <button
+                      key={sm}
+                      className={`seg-btn ${steerMode === sm ? "active" : ""}`}
+                      style={{ fontSize: "0.70rem", padding: "4px 2px" }}
+                      onClick={() => {
+                        setSteerMode(sm);
+                        sendCtrl({ type: "set_audio", steer_mode: sm });
+                      }}
+                    >
+                      {sm.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+                <div className="ctrl-row">
+                  <div className="slider-box">
+                    <label>
+                      <span>Spatial Sharpness</span>
+                      <span className="mono">{sharpness}</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={1}
+                      max={20}
+                      step={0.5}
+                      value={sharpness}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setSharpness(v);
+                        sendCtrl({ type: "set_audio", sharpness: v });
+                      }}
+                    />
+                  </div>
+                  <div className="slider-box">
+                    <label>
+                      <span>Output Gain</span>
+                      <span className="mono">{gain.toFixed(1)}x</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={5}
+                      step={0.1}
+                      value={gain}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setGain(v);
+                        sendCtrl({ type: "set_audio", gain: v });
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <WebcamTracker onPose={handleWebcamPose} />
+            </>
+          )}
         </div>
       </section>
 

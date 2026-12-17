@@ -43,6 +43,7 @@ from src.deployment.maestro_live_runner import MaestroLiveRunner
 
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
+REPLAY_CACHE_DIR = REPO_ROOT / "data_cache" / "replay_bundles"
 
 
 def _euler_to_quat_wxyz(yaw_deg: float, pitch_deg: float, roll_deg: float) -> list[float]:
@@ -529,10 +530,47 @@ def create_app(engine: AADTelemetryEngine) -> Any:
         if engine.maestro_runner is not None:
             engine.maestro_runner.stop()
 
+    bundle_lock = asyncio.Lock()
+
+    async def _ensure_bundle(trial_id: str | None) -> Path:
+        async with bundle_lock:
+            runner = engine.ensure_maestro_runner()
+            if runner is None:
+                raise RuntimeError(engine._replay_error or "MAESTRO runner unavailable")
+            loop = asyncio.get_running_loop()
+            if trial_id and trial_id != runner._current_trial_meta.get("trial_id"):
+                await loop.run_in_executor(None, runner.select_trial, trial_id)
+            tid = str(runner._current_trial_meta.get("trial_id") or "custom_trial")
+            bdir = REPLAY_CACHE_DIR / f"{tid.replace('/', '_')}_{runner.sep_mode}"
+            needed = (bdir / "telemetry.json", bdir / "raw_mix.wav", bdir / "enhanced.wav")
+            if not all(p.exists() for p in needed):
+                await loop.run_in_executor(None, runner.export_replay_bundle, bdir)
+            return bdir
+
+    async def replay_bundle_handler(req: web.Request) -> web.Response:
+        trial_id = req.query.get("trial_id") or None
+        try:
+            bdir = await _ensure_bundle(trial_id)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.FileResponse(bdir / "telemetry.json", headers={"Content-Type": "application/json"})
+
+    async def replay_audio_handler(req: web.Request) -> web.Response:
+        trial_id = req.query.get("trial_id") or None
+        track = req.query.get("track", "enhanced")
+        try:
+            bdir = await _ensure_bundle(trial_id)
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        wav_path = bdir / ("raw_mix.wav" if track == "raw" else "enhanced.wav")
+        return web.FileResponse(wav_path, headers={"Content-Type": "audio/wav"})
+
     app = web.Application()
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_get("/api/health", health_handler)
+    app.router.add_get("/api/replay/bundle", replay_bundle_handler)
+    app.router.add_get("/api/replay/audio", replay_audio_handler)
     app.router.add_get("/ws/telemetry", ws_handler)
     app.router.add_get("/ws/maestro-audio", ws_audio_handler)
 
@@ -600,8 +638,12 @@ def main(argv: list[str] | None = None) -> int:
         n = engine.load_replay_dir(args.replay_dir)
         print(f"[replay] Loaded {n} frames from {args.replay_dir}")
     if args.mode == "replay" and runner is not None:
-        runner.play()
-        print(f"[replay] Streaming MAESTRO trial {runner._current_trial_meta.get('trial_id')} ({args.sep_mode})")
+        tid = str(runner._current_trial_meta.get("trial_id") or "custom_trial")
+        bdir = REPLAY_CACHE_DIR / f"{tid.replace('/', '_')}_{args.sep_mode}"
+        print(f"[replay] Pre-computing 30s causal pipeline bundle for {tid} ({args.sep_mode})...", flush=True)
+        t_pre = time.perf_counter()
+        runner.export_replay_bundle(bdir)
+        print(f"[replay] Bundle ready in {time.perf_counter() - t_pre:.1f}s -> {bdir}", flush=True)
     if args.mode == "live_room" and not args.no_audio:
         err = engine.start_live_audio()
         if err:

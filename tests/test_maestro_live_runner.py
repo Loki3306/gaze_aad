@@ -269,6 +269,58 @@ class TestMaestroLiveRunner(unittest.TestCase):
             finally:
                 runner.stop()
 
+    def test_export_replay_bundle_and_http_endpoints(self) -> None:
+        import tempfile
+        from aiohttp.test_utils import TestClient, TestServer
+
+        if not H1B_DIR.exists() or not SELECTOR_DIR.exists():
+            self.skipTest("Extracted fold checkpoints not found under data_cache/models/")
+
+        s86 = _load_server_module()
+
+        runner = MaestroLiveRunner(
+            h1b_dir=H1B_DIR,
+            selector_dir=SELECTOR_DIR,
+            sep_mode="oracle_streams",
+            device="cpu",
+            hop_sec=0.5,
+            frame_ms=20.0,
+            duration_sec=2.0,
+            loop=False,
+        )
+        try:
+            trial = _make_synthetic_maestro_trial(duration_sec=2.0)
+            runner.load_trial_data(trial, fold=0, trial_id="S02/eval_007")
+            with tempfile.TemporaryDirectory() as tmp:
+                bdir = runner.export_replay_bundle(Path(tmp) / "bundle")
+                self.assertTrue((bdir / "raw_mix.wav").exists())
+                self.assertTrue((bdir / "enhanced.wav").exists())
+                self.assertTrue((bdir / "telemetry.json").exists())
+                bjson = json.loads((bdir / "telemetry.json").read_text(encoding="utf-8"))
+                self.assertEqual(bjson["trial_id"], "S02/eval_007")
+                self.assertEqual(len(bjson["frames"]), 100)
+
+                async def _http() -> None:
+                    old_cache = s86.REPLAY_CACHE_DIR
+                    s86.REPLAY_CACHE_DIR = Path(tmp) / "cache"
+                    try:
+                        eng = s86.AADTelemetryEngine(enable_audio=False, maestro_runner=runner)
+                        eng.mode = "replay"
+                        app = s86.create_app(eng)
+                        async with TestClient(TestServer(app)) as client:
+                            r1 = await client.get("/api/replay/bundle?trial_id=S02/eval_007")
+                            self.assertEqual(r1.status, 200)
+                            r2 = await client.get("/api/replay/audio?trial_id=S02/eval_007&track=enhanced")
+                            self.assertEqual(r2.status, 200)
+                            wav_bytes = await r2.read()
+                            self.assertEqual(wav_bytes[:4], b"RIFF")
+                    finally:
+                        s86.REPLAY_CACHE_DIR = old_cache
+
+                asyncio.run(_http())
+        finally:
+            runner.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
