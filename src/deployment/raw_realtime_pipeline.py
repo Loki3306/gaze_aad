@@ -101,6 +101,7 @@ class RawDynamicAADPipeline:
         eeg_channels: Sequence[str] = FROZEN_H1B_CHANNELS,
         device: str | torch.device = "cpu",
         window_samples_64hz: int = 640,
+        fast_lock_min_sec: float | None = None,
         include_gaze_free_yaw: bool = False,
         n_audio_streams: int = 4,
     ) -> None:
@@ -108,6 +109,11 @@ class RawDynamicAADPipeline:
         self.ref_model = ref_model.to(self.device).eval()
         self.runtime = runtime
         self.window_samples = int(window_samples_64hz)
+        self.fast_lock_min_samples = (
+            max(32, int(round(float(fast_lock_min_sec) * 64.0)))
+            if fast_lock_min_sec is not None
+            else None
+        )
         self.include_gaze_free_yaw = bool(include_gaze_free_yaw)
         self.n_audio_streams = int(n_audio_streams)
 
@@ -206,9 +212,10 @@ class RawDynamicAADPipeline:
         has_doa: bool = True,
         deadline_budget_ms: float = 500.0,
     ) -> dict[str, Any]:
-        """Run full causal inference if >=10s (640 samples) exist in both EEG & Audio rings."""
+        """Run causal inference once >= min_samples exist (progressive fast-lock if enabled)."""
         avail_64 = min(self.eeg_ring.total_written, *(r.total_written for r in self.aud_rings))
-        if avail_64 < self.window_samples:
+        min_samples = self.window_samples if self.fast_lock_min_samples is None else min(self.window_samples, self.fast_lock_min_samples)
+        if avail_64 < min_samples:
             # Keep per-hop DSP accumulators bounded to the current 500 ms hop rather than summing all 10s of warm-up
             self._eeg_dsp_ms_accum = 0.0
             self._aud_dsp_ms_accum = 0.0
@@ -217,28 +224,29 @@ class RawDynamicAADPipeline:
 
         t_hop0 = time.perf_counter()
         end_64 = int(avail_64)
+        cur_win = min(self.window_samples, end_64)
         new_samples = max(1, end_64 - self._last_hop_end_64)
 
-        # 1. Finalize causal 10s EEG + Audio windows
+        # 1. Finalize causal EEG + Audio windows (growing up to self.window_samples)
         t0 = time.perf_counter()
-        eeg_raw_w = self.eeg_ring.read_window_ending_at(end_64, self.window_samples)
-        eeg_new = self.eeg_ring.read_window_ending_at(end_64, min(new_samples, self.window_samples))
+        eeg_raw_w = self.eeg_ring.read_window_ending_at(end_64, cur_win)
+        eeg_new = self.eeg_ring.read_window_ending_at(end_64, min(new_samples, cur_win))
         eeg_norm_w, _ = self.eeg_prep.finalize_window(eeg_raw_w, new_hop_64hz_tc=eeg_new, end_sample_64=end_64)
         eeg_norm_w = np.nan_to_num(eeg_norm_w, nan=0.0, posinf=0.0, neginf=0.0)
         eeg_fin_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
-        aud_raw_ws = [r.read_window_ending_at(end_64, self.window_samples) for r in self.aud_rings]
-        aud_news = [r.read_window_ending_at(end_64, min(new_samples, self.window_samples)) for r in self.aud_rings]
+        aud_raw_ws = [r.read_window_ending_at(end_64, cur_win) for r in self.aud_rings]
+        aud_news = [r.read_window_ending_at(end_64, min(new_samples, cur_win)) for r in self.aud_rings]
         aud_norm_ws = self.aud_prep.finalize_candidate_windows(aud_raw_ws, new_hops_ktm=aud_news)
         k_act = len(detections) if (detections and 1 <= len(detections) <= self.n_audio_streams) else None
         _, aud_qm = apply_causal_window_candidate_transforms(aud_norm_ws, np.arange(self.n_audio_streams, dtype=np.int64), active_k=k_act)
         aud_fin_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 2. Snapshot Gaze + IMU 10s causal windows
+        # 2. Snapshot Gaze + IMU causal windows
         t0 = time.perf_counter()
-        g_dir_np, g_val_np = self.gaze_tracker.read_window(end_64, self.window_samples)
-        imu_out = self.imu_prep.read_window(end_64, self.window_samples)
+        g_dir_np, g_val_np = self.gaze_tracker.read_window(end_64, cur_win)
+        imu_out = self.imu_prep.read_window(end_64, cur_win)
         slow_w = np.nan_to_num(np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         fast_w = np.nan_to_num(np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         has_imu_b = bool(imu_out["has_imu"])
@@ -261,12 +269,18 @@ class RawDynamicAADPipeline:
             iv_np.fill(0.0)
         gi_snap_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 3. Frozen RefCAADModel pure couple_logits (include_spatial_head=False)
+        # 3. Frozen RefCAADModel pure couple_logits (ramped in smoothly during fast-lock)
         t0 = time.perf_counter()
-        eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
-        aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(self.n_audio_streams)]
-        with torch.no_grad():
-            s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
+        if cur_win < 128:
+            s_ea = torch.zeros((1, self.n_audio_streams), dtype=torch.float32, device=self.device)
+        else:
+            eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
+            aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(self.n_audio_streams)]
+            with torch.no_grad():
+                s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
+            if self.fast_lock_min_samples is not None and cur_win < self.window_samples:
+                w_ea = float(cur_win - 128) / float(max(1, self.window_samples - 128))
+                s_ea = s_ea * w_ea
         ref_caad_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + HMM + Controller)

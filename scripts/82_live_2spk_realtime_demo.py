@@ -80,6 +80,7 @@ def run_live_demo(
     save_wav: bool = True,
     data_label: str = "LIVE_2SPK_REALTIME",
     window_sec: float = 10.0,
+    fast_lock_min_sec: float | None = None,
     quiet_hops: bool = False,
 ) -> dict[str, Any]:
     """Execute one 2-speaker live streaming trial with real-time hop telemetry."""
@@ -102,6 +103,7 @@ def run_live_demo(
         pace_realtime=pace_realtime,
         on_hop_callback=None if quiet_hops else make_live_telemetry_printer(),
         window_sec=window_sec,
+        fast_lock_min_sec=fast_lock_min_sec,
     )
     summary["total_wall_sec"] = float(time.perf_counter() - t_wall_start)
     summary["e2e_audio_p50_ms"] = float(summary["separator_algorithmic_latency_ms"]) + float(summary["separator_step_ms_p50"]) + 20.0
@@ -124,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--drop-gaze", action="store_true")
     p.add_argument("--duration-sec", type=float, default=30.0)
     p.add_argument("--window-sec", type=float, default=10.0)
+    p.add_argument("--fast-lock-sec", type=float, default=None, help="Enable Gaze+IMU fast-lock starting at this many seconds, growing EEG to --window-sec.")
     p.add_argument("--window-sweep", type=str, default="", help="Comma-separated window lengths in seconds, e.g. 1,2,5,7,10")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-pace", action="store_true", help="Run as fast as possible without 1.0x wall-clock sleep.")
@@ -150,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
             save_wav=False,
             data_label="SYNTHETIC_LIVE_2SPK_DEMO",
             window_sec=args.window_sec,
+            fast_lock_min_sec=args.fast_lock_sec,
         )
     else:
         if not (args.hf_root and args.h1b_dir and args.selector_dir and args.oof_npz):
@@ -227,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             save_wav=True,
             data_label=f"LIVE_2SPK_{args.mode.upper()}",
             window_sec=args.window_sec,
+            fast_lock_min_sec=args.fast_lock_sec,
         )
 
     print("\n=== FINAL REAL-TIME SUMMARY ===", flush=True)
