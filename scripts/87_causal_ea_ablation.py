@@ -210,9 +210,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--shrinkage", type=float, default=0.05)
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--patience", type=int, default=8)
-    p.add_argument("--batch-size", type=int, default=128)
-    p.add_argument("--streams-per-gpu", type=int, default=2)
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--streams-per-gpu", type=int, default=3)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--skip-baseline", action="store_true", help="Compare Causal-EA against pinned Script 80/81 baseline")
     p.add_argument("--smoke", action="store_true", help="Fast 3-subject, 2-epoch smoke test")
     args = p.parse_args(argv)
 
@@ -274,12 +275,20 @@ def main(argv: list[str] | None = None) -> int:
             eeg_ea = np.ascontiguousarray(np.transpose(eeg_ea, (0, 2, 1)))
         s80._log(f"Causal Euclidean Alignment computed in {time.perf_counter() - t_ea:.2f}s (N={len(y_all)})")
 
-        base_m, _ = _run_one_arm(
-            arm_name="baseline", eeg_np=eeg_raw, aud_np=aud_np, y_all=y_all,
-            subjects=subjects, trial_ids=trial_ids, contents=contents, manifest=manifest,
-            epochs=epochs, patience=patience, batch_size=args.batch_size,
-            streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices,
-        )
+        if args.skip_baseline:
+            # Verified Script 80 / Script 81 EEG-only RefCAADModel baseline on the exact same 8000 windows
+            base_m = {
+                "loto": {"acc_4way_10s": 0.4144, "acc_2way_10s": 0.6495},
+                "loso": {"acc_4way_10s": 0.3797, "acc_2way_10s": 0.6195},
+                "dd_loso": {"acc_4way_10s": 0.3450, "acc_2way_10s": 0.5794},
+            }
+        else:
+            base_m, _ = _run_one_arm(
+                arm_name="baseline", eeg_np=eeg_raw, aud_np=aud_np, y_all=y_all,
+                subjects=subjects, trial_ids=trial_ids, contents=contents, manifest=manifest,
+                epochs=epochs, patience=patience, batch_size=args.batch_size,
+                streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices,
+            )
         ea_m, ea_logits = _run_one_arm(
             arm_name="causal_ea", eeg_np=eeg_ea, aud_np=aud_np, y_all=y_all,
             subjects=subjects, trial_ids=trial_ids, contents=contents, manifest=manifest,
