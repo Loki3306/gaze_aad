@@ -39,11 +39,11 @@ if str(ROOT := str(REPO_ROOT)) not in sys.path:
 
 s84 = importlib.import_module("scripts.84_live_room_sep_server")
 s85 = importlib.import_module("scripts.85_local_stereo_room_sep")
-from src.deployment.maestro_live_runner import MaestroLiveRunner
+from src.deployment.maestro_live_runner import MaestroLiveRunner, _sanitize_json
 
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
-REPLAY_CACHE_DIR = REPO_ROOT / "data_cache" / "replay_bundles"
+REPLAY_CACHE_DIR = REPO_ROOT / "data_cache" / "replay_bundles_v2"
 
 
 def _euler_to_quat_wxyz(yaw_deg: float, pitch_deg: float, roll_deg: float) -> list[float]:
@@ -477,7 +477,7 @@ def create_app(engine: AADTelemetryEngine) -> Any:
         try:
             while True:
                 if clients:
-                    pkt = json.dumps(engine.step_telemetry())
+                    pkt = json.dumps(_sanitize_json(engine.step_telemetry()), allow_nan=False)
                     dead: list[web.WebSocketResponse] = []
                     for ws in list(clients):
                         try:

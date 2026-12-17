@@ -50,6 +50,20 @@ from src.models.ref_c_aad import RefCAADModel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with 0.0 for strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, (np.floating,)):
+        v = float(obj)
+        return v if math.isfinite(v) else 0.0
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 _MAESTRO_AZ_DEG = (-67.5, -22.5, 22.5, 67.5)
 
 
@@ -869,10 +883,12 @@ class MaestroLiveRunner:
 
             # Real VQF6D head pose
             vqf = getattr(self._pipe.imu_prep, "vqf", None) if self._pipe is not None else None
-            if vqf is not None and vqf.n_updates > 0:
+            if vqf is not None and vqf.n_updates > 0 and np.all(np.isfinite(vqf.q)):
                 quat = [round(float(q), 5) for q in vqf.q.tolist()]
                 roll_deg, pitch_deg = vqf.tilt_deg()
                 yaw_deg = float(np.degrees(vqf.relative_yaw_rad(10.0)))
+                if not (math.isfinite(yaw_deg) and math.isfinite(pitch_deg) and math.isfinite(roll_deg)):
+                    yaw_deg, pitch_deg, roll_deg = 0.0, 0.0, 0.0
             else:
                 quat = [1.0, 0.0, 0.0, 0.0]
                 yaw_deg, pitch_deg, roll_deg = 0.0, 0.0, 0.0
@@ -1022,9 +1038,9 @@ class MaestroLiveRunner:
             "sep_mode": sep_mode,
             "duration_sec": round(n_ticks * (self.frame_ms / 1000.0), 2),
             "fps": round(fps, 3),
-            "frames": frames,
+            "frames": _sanitize_json(frames),
         }
-        (out_dir / "telemetry.json").write_text(json.dumps(bundle), encoding="utf-8")
+        (out_dir / "telemetry.json").write_text(json.dumps(bundle, allow_nan=False), encoding="utf-8")
 
         with self._lock:
             self._reset_cursors_locked()
