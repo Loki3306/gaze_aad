@@ -96,13 +96,17 @@ def auto_discover_maestro_paths(
         return d.is_dir() and any((d / f"dynamic_candidate_fold{i}.pt").exists() for i in range(5))
 
     if h1b_dir is None and m_root.exists():
-        for cand in [m_root / "h1b", m_root / "ref_caad", m_root, *sorted(m_root.iterdir())]:
+        cands = [m_root / "h1b", m_root / "ref_caad", m_root]
+        cands.extend(p.parent for p in sorted(m_root.rglob("fold_00.pt")))
+        for cand in cands:
             if _has_h1b(cand):
                 h1b_dir = cand
                 break
 
     if selector_dir is None and m_root.exists():
-        for cand in [m_root / "selector", m_root / "dynamic_candidate", m_root, *sorted(m_root.iterdir())]:
+        cands = [m_root / "selector", m_root / "dynamic_candidate", m_root]
+        cands.extend(p.parent for p in sorted(m_root.rglob("dynamic_candidate_fold0.pt")))
+        for cand in cands:
             if _has_sel(cand):
                 selector_dir = cand
                 break
@@ -394,8 +398,8 @@ class MaestroLiveRunner:
         self._mod_enabled: dict[str, bool] = {"eeg": True, "gaze": True, "imu": True}
 
         # Load initial trial if assets are available
-        if trial_id is not None or (self._trial_catalog and self.hf_root is not None):
-            init_id = trial_id or self._trial_catalog[0]["trial_id"]
+        if trial_id is not None or (self.h1b_dir is not None and self.selector_dir is not None and self.hf_root is not None):
+            init_id = trial_id or (self._trial_catalog[0]["trial_id"] if self._trial_catalog else "S04/eval_016")
             self.select_trial(init_id)
 
     def _build_trial_catalog(self) -> list[dict[str, Any]]:
