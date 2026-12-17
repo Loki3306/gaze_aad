@@ -1,0 +1,246 @@
+:root {
+  --bg: #070b12;
+  --panel: #0f1623;
+  --panel2: #141d2e;
+  --bd: #22304a;
+  --fg: #e6edf3;
+  --mut: #8b9bb4;
+  --cyan: #38bdf8;
+  --amber: #f59e0b;
+  --green: #34d399;
+  --red: #f87171;
+  --purple: #a78bfa;
+}
+
+* {
+  box-sizing: border-box;
+  font-family: "Inter", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  overflow-x: hidden;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-rows: auto minmax(390px, 52vh) auto;
+  gap: 10px;
+  padding: 10px 14px;
+  min-height: 100vh;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 12px;
+  padding: 10px 14px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 1.05rem;
+  letter-spacing: 0.2px;
+}
+
+.pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #1c263b;
+  color: var(--mut);
+}
+
+.pill.ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--green);
+}
+
+.pill.err {
+  background: rgba(248, 113, 113, 0.16);
+  color: var(--red);
+}
+
+.mode-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.btn {
+  border: 1px solid var(--bd);
+  background: var(--panel2);
+  color: var(--fg);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.15s;
+}
+
+.btn:hover {
+  border-color: var(--cyan);
+}
+
+.btn.active {
+  background: #1d4ed8;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.btn.good {
+  background: #065f46;
+  border-color: var(--green);
+  color: #ecfdf5;
+}
+
+.hud-pills {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hud-chip {
+  background: #0b111c;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-chip b {
+  color: var(--cyan);
+}
+
+.main-grid {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: 10px;
+}
+
+@media (max-width: 1050px) {
+  .main-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--bd);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  position: relative;
+}
+
+.card-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.scene-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 330px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, #111c30 0%, #070b12 80%);
+}
+
+.scene-overlay {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  display: flex;
+  gap: 6px;
+  z-index: 5;
+}
+
+.scene-stats {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  background: rgba(7, 11, 18, 0.78);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  z-index: 5;
+}
+
+.ctrl-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.slider-box label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.76rem;
+  color: var(--mut);
+  margin-bottom: 2px;
+}
+
+.slider-box input[type="range"] {
+  width: 100%;
+  accent-color: var(--cyan);
+}
+
+.bar-track {
+  height: 10px;
+  background: #0b111c;
+  border: 1px solid var(--bd);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  transition: width 0.08s linear;
+}
+
+.scopes-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 900px) {
+  .scopes-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.scope-canvas {
+  width: 100%;
+  height: 155px;
+  display: block;
+  border-radius: 8px;
+  background: #080d16;
+  border: 1px solid #1b263b;
+}

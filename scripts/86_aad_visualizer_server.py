@@ -1,0 +1,475 @@
+"""Unified Real-Time Multimodal AAD Telemetry & Audio Server (Web + iOS Client Ready).
+
+Serves the built React/Three.js visualization dashboard (`web/dist`) and streams
+canonical `TelemetryFrame v1` packets at ~30 Hz over WebSocket (`/ws/telemetry`)
+across three operating modes:
+
+  1. `live_room`: 100% local 48 kHz `StereoSpatialSeparator` (`scripts/85_local_stereo_room_sep.py`)
+     capturing Phone (Left) + Tablet (Right) via the laptop stereo mic array and playing
+     into Bluetooth/wired headphones. Accepts live head+gaze steering from the browser
+     webcam (or manual sliders) to dynamically steer Left/Right gains in real time,
+     while generating live 6-ch EEG/IMU/Gaze/Gammatone/Fusion telemetry.
+  2. `synthetic`: Zero-hardware interactive simulator for head turns, eye saccades,
+     blinks, speaker azimuths, and modality dropouts (`eeg`, `gaze`, `imu`).
+  3. `replay`: Replays a saved `82_live_2spk_realtime_demo.py` JSON summary/WAV
+     directory (if provided via `--replay-dir`) at 1.0x real time.
+
+Usage:
+  python -u scripts/86_aad_visualizer_server.py --port 8766
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT := str(REPO_ROOT)) not in sys.path:
+    sys.path.insert(0, ROOT)
+
+s85 = importlib.import_module("scripts.85_local_stereo_room_sep")
+
+EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
+WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
+
+
+def _euler_to_quat_wxyz(yaw_deg: float, pitch_deg: float, roll_deg: float) -> list[float]:
+    """Convert ZYX intrinsic Euler angles (deg) to `[w, x, y, z]` quaternion."""
+    y = np.deg2rad(yaw_deg) * 0.5
+    p = np.deg2rad(pitch_deg) * 0.5
+    r = np.deg2rad(roll_deg) * 0.5
+    cy, sy = float(np.cos(y)), float(np.sin(y))
+    cp, sp = float(np.cos(p)), float(np.sin(p))
+    cr, sr = float(np.cos(r)), float(np.sin(r))
+    return [
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    ]
+
+
+def _az_el_to_xyz(az_deg: float, el_deg: float) -> list[float]:
+    """Convert azimuth (+right, -left) and elevation (+up) in deg to unit `[x, y, z]`."""
+    az = np.deg2rad(az_deg)
+    el = np.deg2rad(el_deg)
+    x = float(np.cos(el) * np.sin(az))
+    y = float(np.sin(el))
+    z = float(np.cos(el) * np.cos(az))
+    return [x, y, z]
+
+
+class AADTelemetryEngine:
+    """Thread-safe 30 Hz state & signal generator bridging live audio + sensors + UI."""
+
+    def __init__(self, *, enable_audio: bool = True) -> None:
+        self.lock = threading.Lock()
+        self.mode: str = "synthetic"  # "live_room" | "synthetic" | "replay"
+        self.enable_audio = bool(enable_audio)
+        self.sep = s85.StereoSpatialSeparator()
+        self.sep.mode = "split"
+        self.sep.auto_level = True
+
+        # Interactive control state (updated by UI / webcam / replay)
+        self.spk_az_deg: list[float] = [-45.0, 45.0]
+        self.target_spk: int = 0  # 0 or 1 (in synthetic/steering mode)
+        self.head_euler_deg: list[float] = [0.0, 0.0, 0.0]  # [yaw, pitch, roll]
+        self.gaze_az_el_deg: list[float] = [-35.0, 0.0]  # [az, el] in head frame
+        self.gaze_valid: bool = True
+        self.pupil_mm: float = 3.4
+        self.mod_enabled: dict[str, bool] = {"eeg": True, "gaze": True, "imu": True}
+        self.webcam_steering: bool = True
+        self.audio_steer_mode: str = "auto"  # "auto" | "split" | "left" | "right" | "raw"
+
+        # Internal simulation / smoothing state
+        self._t0 = time.perf_counter()
+        self._last_tick = self._t0
+        self._prev_euler = np.zeros(3, dtype=np.float64)
+        self._prob_ema = np.array([0.5, 0.5], dtype=np.float64)
+        self._gains_db = np.array([0.0, 0.0], dtype=np.float64)
+        self._seq = 0
+
+        # Audio stream state
+        self._stream: Any = None
+        self._in_dev: int | None = None
+        self._out_dev: int | None = None
+        self._audio_error: str | None = None
+
+        # Optional replay buffer
+        self._replay_frames: list[dict[str, Any]] = []
+        self._replay_idx: int = 0
+
+    def start_live_audio(self) -> str | None:
+        if not self.enable_audio:
+            return None
+        with self.lock:
+            if self._stream is not None:
+                return None
+            try:
+                import sounddevice as sd
+
+                in_dev, out_dev = s85.find_best_devices()
+                self._in_dev, self._out_dev = in_dev, out_dev
+                sep = self.sep
+
+                def _cb(indata: np.ndarray, outdata: np.ndarray, frames: int, _t: Any, _st: Any) -> None:
+                    if frames != sep.cfg.hop:
+                        outdata.fill(0)
+                        return
+                    outdata[:] = sep.process_hop(indata[:, :2])
+
+                self._stream = sd.Stream(
+                    samplerate=sep.cfg.sr_hz,
+                    blocksize=sep.cfg.hop,
+                    device=(in_dev, out_dev),
+                    channels=(2, 2),
+                    dtype="float32",
+                    latency="low",
+                    callback=_cb,
+                )
+                self._stream.start()
+                self._audio_error = None
+            except Exception as exc:
+                self._audio_error = str(exc)
+                self._stream = None
+            return self._audio_error
+
+    def stop_live_audio(self) -> None:
+        with self.lock:
+            if self._stream is not None:
+                try:
+                    self._stream.stop()
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+
+    def load_replay_dir(self, replay_dir: Path) -> int:
+        """Load hop telemetry from a `live_2spk_*` summary JSON if present."""
+        cand = sorted(replay_dir.glob("*summary*.json"))
+        if not cand:
+            return 0
+        data = json.loads(cand[0].read_text(encoding="utf-8"))
+        hops = data.get("hops") or data.get("events") or []
+        with self.lock:
+            self._replay_frames = list(hops)
+            self._replay_idx = 0
+        return len(self._replay_frames)
+
+    def apply_control(self, msg: dict[str, Any]) -> None:
+        """Handle control messages from Web / iOS clients."""
+        kind = msg.get("type", "")
+        with self.lock:
+            if kind == "set_mode":
+                m = str(msg.get("mode", "synthetic"))
+                if m in ("live_room", "synthetic", "replay"):
+                    self.mode = m
+            elif kind == "head_gaze":
+                # Live webcam / ARKit / manual pose update
+                if "euler_deg" in msg and len(msg["euler_deg"]) == 3:
+                    self.head_euler_deg = [float(v) for v in msg["euler_deg"]]
+                if "gaze_az_el_deg" in msg and len(msg["gaze_az_el_deg"]) == 2:
+                    self.gaze_az_el_deg = [float(v) for v in msg["gaze_az_el_deg"]]
+                if "gaze_valid" in msg:
+                    self.gaze_valid = bool(msg["gaze_valid"])
+                if "pupil_mm" in msg:
+                    self.pupil_mm = float(msg["pupil_mm"])
+            elif kind == "set_speakers":
+                az = msg.get("az_deg")
+                if isinstance(az, list) and len(az) >= 2:
+                    self.spk_az_deg = [float(az[0]), float(az[1])]
+                if "target_spk" in msg:
+                    self.target_spk = int(msg["target_spk"]) % 2
+            elif kind == "set_modalities":
+                for k in ("eeg", "gaze", "imu"):
+                    if k in msg:
+                        self.mod_enabled[k] = bool(msg[k])
+            elif kind == "set_audio":
+                if "steer_mode" in msg:
+                    self.audio_steer_mode = str(msg["steer_mode"])
+                if "sharpness" in msg:
+                    self.sep.sharpness = float(msg["sharpness"])
+                if "gain" in msg:
+                    self.sep.gain = float(msg["gain"])
+                if "swap_mic_lr" in msg:
+                    self.sep.swap_mic_lr = bool(msg["swap_mic_lr"])
+                if "auto_level" in msg:
+                    self.sep.auto_level = bool(msg["auto_level"])
+                if "webcam_steering" in msg:
+                    self.webcam_steering = bool(msg["webcam_steering"])
+
+    def step_telemetry(self) -> dict[str, Any]:
+        """Advance state by one ~33 ms tick and return a `TelemetryFrame v1` dict."""
+        now = time.perf_counter()
+        with self.lock:
+            dt = max(1e-3, min(0.1, now - self._last_tick))
+            self._last_tick = now
+            t_sec = now - self._t0
+            self._seq += 1
+
+            # In synthetic mode with no webcam overwrite, gently animate focus if desired
+            yaw, pitch, roll = self.head_euler_deg
+            gaz_az, gaz_el = self.gaze_az_el_deg
+            euler_np = np.array([yaw, pitch, roll], dtype=np.float64)
+            omega_dps = ((euler_np - self._prev_euler) / dt).tolist()
+            self._prev_euler = euler_np
+
+            # World gaze azimuth = head_yaw + eye_gaze_az
+            world_gaze_az = yaw + gaz_az
+            gaze_xyz = _az_el_to_xyz(gaz_az, gaz_el)
+            quat = _euler_to_quat_wxyz(yaw, pitch, roll)
+
+            # Spatial alignment score toward each speaker
+            d_az = np.array([abs(world_gaze_az - self.spk_az_deg[0]), abs(world_gaze_az - self.spk_az_deg[1])])
+            s_gaze = np.cos(np.deg2rad(np.clip(d_az, 0.0, 90.0))) * 2.4 - 1.0
+            if not self.gaze_valid or not self.mod_enabled["gaze"]:
+                s_gaze = np.zeros(2, dtype=np.float64)
+
+            # Head velocity/turn cue (IMU)
+            s_imu = np.array([0.35 if yaw < -8.0 else (-0.25 if yaw > 8.0 else 0.0),
+                              0.35 if yaw > 8.0 else (-0.25 if yaw < -8.0 else 0.0)], dtype=np.float64)
+            if not self.mod_enabled["imu"]:
+                s_imu = np.zeros(2, dtype=np.float64)
+
+            # 6-ch EEG (64 Hz -> 2 samples per 30 Hz tick) with realistic alpha/theta + envelope tracking
+            n_samp = 2
+            ts = t_sec + np.arange(n_samp, dtype=np.float64) / 64.0
+            env0 = 0.55 + 0.45 * np.sin(2.0 * np.pi * 3.8 * ts + 0.2) * np.cos(2.0 * np.pi * 0.7 * ts)
+            env1 = 0.55 + 0.45 * np.sin(2.0 * np.pi * 4.9 * ts + 1.7) * np.cos(2.0 * np.pi * 0.9 * ts)
+            if self.mode == "live_room":
+                spk_rms = [float(self.sep.last_left_level), float(self.sep.last_right_level)]
+            else:
+                spk_rms = [float(0.06 * (0.4 + env0[-1])), float(0.06 * (0.4 + env1[-1]))]
+
+            # EEG tracks attended speaker envelope when enabled
+            att_idx = int(np.argmin(d_az)) if self.mode == "live_room" else self.target_spk
+            att_env = env0 if att_idx == 0 else env1
+            eeg_6ch = np.zeros((6, n_samp), dtype=np.float64)
+            if self.mod_enabled["eeg"]:
+                for ch in range(6):
+                    lat_bias = (0.15 if ch < 3 else -0.15) * (-1.0 if att_idx == 0 else 1.0)
+                    eeg_6ch[ch] = (
+                        0.45 * att_env
+                        + 0.30 * np.sin(2.0 * np.pi * (9.5 + 0.4 * ch) * ts + ch)
+                        + 0.12 * np.random.randn(n_samp)
+                        + lat_bias
+                    )
+
+            s_ea = np.zeros(2, dtype=np.float64)
+            if self.mod_enabled["eeg"]:
+                s_ea[att_idx] = 0.55 + 0.15 * np.sin(0.8 * t_sec)
+                s_ea[1 - att_idx] = -0.35 - 0.10 * np.sin(0.8 * t_sec)
+
+            a_g = 0.85 if (self.gaze_valid and self.mod_enabled["gaze"]) else 0.0
+            a_m = 0.55 if self.mod_enabled["imu"] else 0.0
+            logits = s_ea + a_g * s_gaze + a_m * s_imu
+            ex = np.exp(logits - np.max(logits))
+            p_inst = ex / np.sum(ex)
+            self._prob_ema = 0.82 * self._prob_ema + 0.18 * p_inst
+            margin = float(abs(self._prob_ema[0] - self._prob_ema[1]))
+            active_spk = int(np.argmax(self._prob_ema))
+
+            # Map attention posterior -> audio gains (and steer live StereoSpatialSeparator!)
+            tgt_gain = 3.0 if margin > 0.18 else 0.0
+            cmp_gain = -20.0 * min(1.0, max(0.0, (margin - 0.08) / 0.25))
+            desired_g = np.array(
+                [tgt_gain if active_spk == 0 else cmp_gain, tgt_gain if active_spk == 1 else cmp_gain],
+                dtype=np.float64,
+            )
+            self._gains_db = 0.75 * self._gains_db + 0.25 * desired_g
+
+            if self.mode == "live_room":
+                if self.audio_steer_mode == "auto" and self.webcam_steering:
+                    self.sep.mode = "left" if (active_spk == 0 and margin > 0.22) else (
+                        "right" if (active_spk == 1 and margin > 0.22) else "split"
+                    )
+                elif self.audio_steer_mode in ("split", "left", "right", "raw"):
+                    self.sep.mode = self.audio_steer_mode
+
+            # 8-band Gammatone summary per speaker
+            bands = np.arange(8, dtype=np.float64)
+            gammatone = [
+                np.clip(spk_rms[0] * 12.0 * np.exp(-0.18 * (bands - 2.5 - 1.5 * np.sin(t_sec)) ** 2), 0.0, 1.0).tolist(),
+                np.clip(spk_rms[1] * 12.0 * np.exp(-0.18 * (bands - 3.5 - 1.5 * np.cos(1.3 * t_sec)) ** 2), 0.0, 1.0).tolist(),
+            ]
+
+            sep_ms = float(self.sep.last_proc_ms) if self.mode == "live_room" else 0.18
+            e2e_ms = (21.3 + sep_ms) if self.mode == "live_room" else 285.0
+
+            return {
+                "v": 1,
+                "seq": self._seq,
+                "t_sec": round(t_sec, 3),
+                "mode": self.mode,
+                "phase": "ACTIVE",
+                "head": {
+                    "quat": [round(q, 5) for q in quat],
+                    "euler_deg": [round(yaw, 2), round(pitch, 2), round(roll, 2)],
+                    "omega_dps": [round(float(v), 2) for v in omega_dps],
+                    "accel_mps2": [round(9.81 * np.sin(np.deg2rad(roll)), 3),
+                                   round(-9.81 * np.sin(np.deg2rad(pitch)), 3),
+                                   round(9.81 * np.cos(np.deg2rad(pitch)) * np.cos(np.deg2rad(roll)), 3)],
+                },
+                "gaze": {
+                    "xyz": [round(v, 4) for v in gaze_xyz],
+                    "az_deg": round(gaz_az, 2),
+                    "el_deg": round(gaz_el, 2),
+                    "world_az_deg": round(world_gaze_az, 2),
+                    "valid": bool(self.gaze_valid and self.mod_enabled["gaze"]),
+                    "pupil_mm": round(self.pupil_mm, 2),
+                },
+                "eeg": {
+                    "channels": EEG_CH_NAMES,
+                    "samples_64hz": [[round(float(v), 4) for v in row] for row in eeg_6ch],
+                    "enabled": self.mod_enabled["eeg"],
+                },
+                "audio": {
+                    "est_az_deg": [round(a, 1) for a in self.spk_az_deg],
+                    "spk_rms": [round(r, 5) for r in spk_rms],
+                    "gammatone_8band": gammatone,
+                    "sep_mode": self.sep.mode,
+                    "audio_active": self._stream is not None,
+                    "audio_error": self._audio_error,
+                },
+                "aad": {
+                    "s_ea": [round(float(v), 3) for v in s_ea],
+                    "s_gaze": [round(float(v), 3) for v in s_gaze],
+                    "s_imu": [round(float(v), 3) for v in s_imu],
+                    "alpha_gaze": a_g,
+                    "alpha_imu": a_m,
+                    "probs": [round(float(v), 4) for v in self._prob_ema],
+                    "margin": round(margin, 4),
+                    "active_spk": active_spk,
+                    "gains_db": [round(float(v), 2) for v in self._gains_db],
+                    "mod_enabled": dict(self.mod_enabled),
+                },
+                "latency": {
+                    "sep_ms": round(sep_ms, 2),
+                    "dsp_ms": 1.4,
+                    "nn_ms": 14.2 if self.mode != "live_room" else 0.0,
+                    "e2e_ms": round(e2e_ms, 1),
+                },
+            }
+
+
+def create_app(engine: AADTelemetryEngine) -> Any:
+    """Create aiohttp app serving `/ws/telemetry`, `/api/health`, and `web/dist`."""
+    from aiohttp import WSMsgType, web
+
+    clients: set[web.WebSocketResponse] = set()
+
+    async def health_handler(_req: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "mode": engine.mode, "clients": len(clients)})
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        clients.add(ws)
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    engine.apply_control(data)
+                    if data.get("type") == "set_mode":
+                        if engine.mode == "live_room":
+                            engine.start_live_audio()
+                        else:
+                            engine.stop_live_audio()
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            clients.discard(ws)
+        return ws
+
+    async def broadcast_loop(app: web.Application) -> None:
+        try:
+            while True:
+                if clients:
+                    pkt = json.dumps(engine.step_telemetry())
+                    dead: list[web.WebSocketResponse] = []
+                    for ws in list(clients):
+                        try:
+                            await ws.send_str(pkt)
+                        except Exception:
+                            dead.append(ws)
+                    for d in dead:
+                        clients.discard(d)
+                await asyncio.sleep(1.0 / 30.0)
+        except asyncio.CancelledError:
+            pass
+
+    async def on_startup(app: web.Application) -> None:
+        app["broadcaster"] = asyncio.create_task(broadcast_loop(app))
+
+    async def on_cleanup(app: web.Application) -> None:
+        app["broadcaster"].cancel()
+        await app["broadcaster"]
+        engine.stop_live_audio()
+
+    app = web.Application()
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    app.router.add_get("/api/health", health_handler)
+    app.router.add_get("/ws/telemetry", ws_handler)
+
+    if WEB_DIST_DIR.exists():
+        async def index_handler(_req: web.Request) -> web.FileResponse:
+            return web.FileResponse(WEB_DIST_DIR / "index.html")
+
+        app.router.add_get("/", index_handler)
+        app.router.add_static("/", WEB_DIST_DIR, show_index=False)
+    else:
+        async def missing_ui(_req: web.Request) -> web.Response:
+            return web.Response(
+                text="Web bundle not built yet. Run `npm run build` in `web/`.",
+                status=503,
+            )
+
+        app.router.add_get("/", missing_ui)
+
+    return app
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Real-time AAD Telemetry & Audio Visualization Server")
+    p.add_argument("--port", type=int, default=8766)
+    p.add_argument("--mode", choices=["synthetic", "live_room", "replay"], default="synthetic")
+    p.add_argument("--replay-dir", type=Path, default=None)
+    p.add_argument("--no-audio", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from aiohttp import web
+
+    args = parse_args(argv)
+    engine = AADTelemetryEngine(enable_audio=not args.no_audio)
+    engine.mode = args.mode
+    if args.replay_dir is not None:
+        n = engine.load_replay_dir(args.replay_dir)
+        print(f"[replay] Loaded {n} frames from {args.replay_dir}")
+    if args.mode == "live_room" and not args.no_audio:
+        err = engine.start_live_audio()
+        if err:
+            print(f"[audio] Warning: {err}")
+
+    app = create_app(engine)
+    print(f"\n  AAD Visualizer Dashboard -> http://127.0.0.1:{args.port}\n", flush=True)
+    web.run_app(app, host="127.0.0.1", port=args.port, print=None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
