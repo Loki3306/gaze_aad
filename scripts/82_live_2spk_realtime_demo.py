@@ -43,24 +43,30 @@ def make_live_telemetry_printer() -> Any:
         if not header_printed["done"]:
             print(
                 f"{'t_strm':>6s} | {'t_wall':>6s} | {'phase':>6s} | "
-                f"{'sep_ms':>7s} | {'sep_p99':>7s} | {'aad_ms':>6s} | {'cb_ms':>5s} | "
-                f"{'e2e_aud':>7s} | {'est_az':>13s} | {'probs':>12s} | {'margin':>6s} | {'gains_dB':>15s}",
+                f"{'sep_ms':>6s} | {'eeg+aud+gi':>12s} | {'ref+sel':>9s} | {'e2e_aud':>7s} | "
+                f"{'est_az':>13s} | {'s_ea':>13s} | {'aG':>4s} | {'probs':>11s} | {'margin':>6s} | {'gains_dB':>13s}",
                 flush=True,
             )
-            print("-" * 126, flush=True)
+            print("-" * 150, flush=True)
             header_printed["done"] = True
 
         phase = "ACTIVE" if ev["warmed_up"] else "WARMUP"
         az_s = str(ev["est_azs"]) if ev["est_azs"] is not None else "[-]"
         probs = ev.get("probs") or []
         p_s = f"[{probs[0]:.2f},{probs[1]:.2f}]" if len(probs) >= 2 else "[ - , - ]"
+        sea = ev.get("s_ea") or []
+        sea_s = f"[{sea[0]:+5.2f},{sea[1]:+5.2f}]" if len(sea) >= 2 else "[  -  ,  -  ]"
+        ag = ev.get("alpha_gaze") or []
+        ag_s = f"{max(ag):.2f}" if ag else " - "
         g = ev.get("gains_db") or {}
         g_s = f"[{g.get('sep_0', 0.0):+5.1f},{g.get('sep_1', 0.0):+5.1f}]"
+        dsp_s = f"{ev.get('eeg_dsp_ms',0.0):3.0f}+{ev.get('aud_dsp_ms',0.0):3.0f}+{ev.get('gi_dsp_ms',0.0):2.0f}"
+        nn_s = f"{ev.get('ref_ms',0.0):4.1f}+{ev.get('sel_ms',0.0):3.1f}"
         e2e_aud = float(ev["algo_buf_ms"]) + float(ev["sep_last_ms"]) + 20.0
         print(
             f"{ev['t_sec']:5.1f}s | {ev['wall_sec']:5.2f}s | {phase:>6s} | "
-            f"{ev['sep_last_ms']:6.1f}  | {ev['sep_p99_ms']:6.1f}  | {ev['aad_hop_ms']:5.1f}  | {ev['cb_ms']:4.1f}  | "
-            f"{e2e_aud:6.1f}  | {az_s:>13s} | {p_s:>12s} | {ev['margin']:6.3f} | {g_s:>15s}",
+            f"{ev['sep_last_ms']:5.1f}  | {dsp_s:>12s} | {nn_s:>9s} | {e2e_aud:6.1f}  | "
+            f"{az_s:>13s} | {sea_s:>13s} | {ag_s:>4s} | {p_s:>11s} | {ev['margin']:6.3f} | {g_s:>13s}",
             flush=True,
         )
 
