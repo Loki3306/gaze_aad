@@ -498,18 +498,18 @@ class MaestroLiveRunner:
                     self._latest_s_imu = [float(x) for x in out["s_imu"][0, :2].detach().cpu().tolist()]
 
         ctrl_overrides = {
-            "tau_sec": 0.9,
-            "min_margin": 0.06,
-            "min_norm_certainty": 0.015,
-            "moderate_margin": 0.16,
-            "high_margin": 0.32,
-            "moderate_certainty": 0.06,
-            "high_certainty": 0.18,
-            "moderate_target_gain_db": 3.0,
-            "moderate_competitor_gain_db": -9.0,
-            "high_target_gain_db": 5.5,
-            "high_competitor_gain_db": -16.0,
-            "competitor_floor_db": -16.0,
+            "tau_sec": 0.75,
+            "min_margin": 0.05,
+            "min_norm_certainty": 0.012,
+            "moderate_margin": 0.12,
+            "high_margin": 0.22,
+            "moderate_certainty": 0.04,
+            "high_certainty": 0.12,
+            "moderate_target_gain_db": 2.5,
+            "moderate_competitor_gain_db": -14.0,
+            "high_target_gain_db": 3.0,
+            "high_competitor_gain_db": -24.0,
+            "competitor_floor_db": -24.0,
         }
         melt = MELTCollector(run_id=f"maestro_live_{trial_id.replace('/', '_')}")
         cfg = DynamicAADRuntimeConfig(

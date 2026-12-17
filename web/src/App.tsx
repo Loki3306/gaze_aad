@@ -70,8 +70,90 @@ export default function App() {
   const [playTime, setPlayTime] = useState(0);
   const [audioMonitor, setAudioMonitor] = useState<AudioMonitorMode>("enhanced");
 
-  const enhAudioRef = useRef<HTMLAudioElement | null>(null);
-  const rawAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioStateRef = useRef<{
+    ctx: AudioContext | null;
+    enhBuf: AudioBuffer | null;
+    rawBuf: AudioBuffer | null;
+    enhSrc: AudioBufferSourceNode | null;
+    rawSrc: AudioBufferSourceNode | null;
+    enhGain: GainNode | null;
+    rawGain: GainNode | null;
+    startCtxTime: number;
+    offsetSec: number;
+    playing: boolean;
+  }>({
+    ctx: null,
+    enhBuf: null,
+    rawBuf: null,
+    enhSrc: null,
+    rawSrc: null,
+    enhGain: null,
+    rawGain: null,
+    startCtxTime: 0,
+    offsetSec: 0,
+    playing: false,
+  });
+
+  const stopAudioNodes = useCallback(() => {
+    const st = audioStateRef.current;
+    if (st.enhSrc) {
+      try { st.enhSrc.stop(); } catch (_) {}
+      st.enhSrc.disconnect();
+      st.enhSrc = null;
+    }
+    if (st.rawSrc) {
+      try { st.rawSrc.stop(); } catch (_) {}
+      st.rawSrc.disconnect();
+      st.rawSrc = null;
+    }
+    st.playing = false;
+  }, []);
+
+  const getReplayTime = useCallback(() => {
+    const st = audioStateRef.current;
+    if (!st.playing || !st.ctx) return st.offsetSec;
+    return st.offsetSec + (st.ctx.currentTime - st.startCtxTime);
+  }, []);
+
+  const startAudioAt = useCallback((offset: number) => {
+    const st = audioStateRef.current;
+    if (!st.enhBuf || !st.rawBuf) return;
+    if (!st.ctx || st.ctx.state === "closed") {
+      st.ctx = new AudioContext();
+    }
+    if (st.ctx.state === "suspended") {
+      void st.ctx.resume();
+    }
+    stopAudioNodes();
+    if (!st.enhGain) {
+      st.enhGain = st.ctx.createGain();
+      st.enhGain.connect(st.ctx.destination);
+    }
+    if (!st.rawGain) {
+      st.rawGain = st.ctx.createGain();
+      st.rawGain.connect(st.ctx.destination);
+    }
+    st.enhGain.gain.value = audioMonitor === "enhanced" ? 1.0 : 0.0;
+    st.rawGain.gain.value = audioMonitor === "raw_mix" ? 1.0 : 0.0;
+
+    const enhSrc = st.ctx.createBufferSource();
+    enhSrc.buffer = st.enhBuf;
+    enhSrc.connect(st.enhGain);
+
+    const rawSrc = st.ctx.createBufferSource();
+    rawSrc.buffer = st.rawBuf;
+    rawSrc.connect(st.rawGain);
+
+    const t0 = st.ctx.currentTime + 0.02;
+    const clamped = Math.max(0, Math.min(st.enhBuf.duration - 0.01, offset));
+    enhSrc.start(t0, clamped);
+    rawSrc.start(t0, clamped);
+    st.enhSrc = enhSrc;
+    st.rawSrc = rawSrc;
+    st.startCtxTime = t0;
+    st.offsetSec = clamped;
+    st.playing = true;
+  }, [audioMonitor, stopAudioNodes]);
 
   useEffect(() => {
     modeRef.current = mode;
@@ -115,10 +197,17 @@ export default function App() {
     return () => ws.close();
   }, []);
 
-  // Fetch cached/computed ReplayBundle whenever in replay mode & trialId changes
+  // Fetch cached/computed ReplayBundle + decode WAV buffers into sample-locked WebAudio
   useEffect(() => {
-    if (mode !== "replay") return;
+    if (mode !== "replay") {
+      stopAudioNodes();
+      return;
+    }
     let cancelled = false;
+    stopAudioNodes();
+    audioStateRef.current.enhBuf = null;
+    audioStateRef.current.rawBuf = null;
+    audioStateRef.current.offsetSec = 0;
     setBundleLoading(true);
     setBundleError(null);
     setReplayPlaying(false);
@@ -132,8 +221,25 @@ export default function App() {
         }
         return (await res.json()) as ReplayBundle;
       })
-      .then((b) => {
+      .then(async (b) => {
         if (cancelled) return;
+        const [rEnh, rRaw] = await Promise.all([
+          fetch(`/api/replay/audio?trial_id=${encodeURIComponent(b.trial_id)}&track=enhanced`),
+          fetch(`/api/replay/audio?trial_id=${encodeURIComponent(b.trial_id)}&track=raw`),
+        ]);
+        const [abEnh, abRaw] = await Promise.all([rEnh.arrayBuffer(), rRaw.arrayBuffer()]);
+        if (cancelled) return;
+        const st = audioStateRef.current;
+        if (!st.ctx || st.ctx.state === "closed") {
+          st.ctx = new AudioContext();
+        }
+        const [decEnh, decRaw] = await Promise.all([
+          st.ctx.decodeAudioData(abEnh),
+          st.ctx.decodeAudioData(abRaw),
+        ]);
+        if (cancelled) return;
+        st.enhBuf = decEnh;
+        st.rawBuf = decRaw;
         setBundle(b);
         if (b.frames.length > 0) {
           frameRef.current = b.frames[0];
@@ -150,18 +256,16 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [mode, trialId]);
+  }, [mode, trialId, stopAudioNodes]);
 
-  // Keep A/B audio elements' mute state synced
+  // Click-free instant A/B gain switching
   useEffect(() => {
-    const enh = enhAudioRef.current;
-    const raw = rawAudioRef.current;
-    if (!enh || !raw) return;
-    enh.muted = audioMonitor !== "enhanced";
-    raw.muted = audioMonitor !== "raw_mix";
-  }, [audioMonitor, bundle]);
+    const st = audioStateRef.current;
+    if (st.enhGain) st.enhGain.gain.value = audioMonitor === "enhanced" ? 1.0 : 0.0;
+    if (st.rawGain) st.rawGain.gain.value = audioMonitor === "raw_mix" ? 1.0 : 0.0;
+  }, [audioMonitor]);
 
-  // Hardware-clock 60 FPS animation loop driven by audio currentTime in replay mode
+  // Hardware-clock 60 FPS animation loop driven by AudioContext clock
   useEffect(() => {
     if (mode !== "replay" || !bundle || bundle.frames.length === 0) return;
     let rafId = 0;
@@ -169,12 +273,7 @@ export default function App() {
 
     const tick = () => {
       rafId = requestAnimationFrame(tick);
-      const enh = enhAudioRef.current;
-      const raw = rawAudioRef.current;
-      const t = enh ? enh.currentTime : 0;
-      if (raw && Math.abs(raw.currentTime - t) > 0.04) {
-        raw.currentTime = t;
-      }
+      const t = Math.min(bundle.duration_sec, Math.max(0, getReplayTime()));
       const idx = Math.min(bundle.frames.length - 1, Math.max(0, Math.floor(t * bundle.fps)));
       const frame = bundle.frames[idx];
       frameRef.current = frame;
@@ -184,64 +283,57 @@ export default function App() {
         lastUi = now;
         setSnap(frame);
         setPlayTime(t);
-        if (enh && enh.ended) {
+        if (audioStateRef.current.playing && t >= bundle.duration_sec - 0.02) {
+          stopAudioNodes();
+          audioStateRef.current.offsetSec = bundle.duration_sec;
           setReplayPlaying(false);
         }
       }
     };
     tick();
     return () => cancelAnimationFrame(rafId);
-  }, [mode, bundle]);
+  }, [mode, bundle, getReplayTime, stopAudioNodes]);
 
   const toggleReplayPlay = useCallback(() => {
-    const enh = enhAudioRef.current;
-    const raw = rawAudioRef.current;
-    if (!enh || !raw || !bundle) return;
-    if (enh.paused) {
-      if (enh.currentTime >= (bundle.duration_sec - 0.05)) {
-        enh.currentTime = 0;
-      }
-      raw.currentTime = enh.currentTime;
-      void enh.play();
-      void raw.play();
+    if (!bundle) return;
+    const st = audioStateRef.current;
+    if (!st.playing) {
+      const startFrom = st.offsetSec >= bundle.duration_sec - 0.05 ? 0 : st.offsetSec;
+      startAudioAt(startFrom);
       setReplayPlaying(true);
     } else {
-      enh.pause();
-      raw.pause();
+      st.offsetSec = getReplayTime();
+      stopAudioNodes();
       setReplayPlaying(false);
     }
-  }, [bundle]);
+  }, [bundle, getReplayTime, startAudioAt, stopAudioNodes]);
 
   const restartReplay = useCallback(() => {
-    const enh = enhAudioRef.current;
-    const raw = rawAudioRef.current;
-    if (!enh || !raw) return;
-    enh.currentTime = 0;
-    raw.currentTime = 0;
+    if (!bundle) return;
+    audioStateRef.current.offsetSec = 0;
     setPlayTime(0);
-    if (bundle && bundle.frames.length > 0) {
+    if (bundle.frames.length > 0) {
       frameRef.current = bundle.frames[0];
       setSnap(bundle.frames[0]);
     }
-    void enh.play();
-    void raw.play();
+    startAudioAt(0);
     setReplayPlaying(true);
-  }, [bundle]);
+  }, [bundle, startAudioAt]);
 
   const seekReplay = useCallback(
     (tSec: number) => {
-      const enh = enhAudioRef.current;
-      const raw = rawAudioRef.current;
-      if (enh) enh.currentTime = tSec;
-      if (raw) raw.currentTime = tSec;
+      audioStateRef.current.offsetSec = tSec;
       setPlayTime(tSec);
       if (bundle && bundle.frames.length > 0) {
         const idx = Math.min(bundle.frames.length - 1, Math.max(0, Math.floor(tSec * bundle.fps)));
         frameRef.current = bundle.frames[idx];
         setSnap(bundle.frames[idx]);
       }
+      if (audioStateRef.current.playing) {
+        startAudioAt(tSec);
+      }
     },
-    [bundle]
+    [bundle, startAudioAt]
   );
 
   const handleWebcamPose = useCallback(
@@ -443,21 +535,6 @@ export default function App() {
                 <div className="mono" style={{ fontSize: "0.70rem", color: "var(--warn)" }}>
                   Error: {bundleError}
                 </div>
-              )}
-
-              {bundle && (
-                <>
-                  <audio
-                    ref={enhAudioRef}
-                    preload="auto"
-                    src={`/api/replay/audio?trial_id=${encodeURIComponent(bundle.trial_id)}&track=enhanced`}
-                  />
-                  <audio
-                    ref={rawAudioRef}
-                    preload="auto"
-                    src={`/api/replay/audio?trial_id=${encodeURIComponent(bundle.trial_id)}&track=raw`}
-                  />
-                </>
               )}
             </div>
           )}
