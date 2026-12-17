@@ -192,6 +192,7 @@ def run_realtime_neural_aad_e2e(
     s2st_engine: Any = None,
     pace_realtime: bool = False,
     on_hop_callback: Any = None,
+    window_sec: float = 10.0,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -250,7 +251,8 @@ def run_realtime_neural_aad_e2e(
         controller_cfg_overrides=ctrl_overrides,
     )
     runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
-    pipe = RawDynamicAADPipeline(ref_model=ref_model, runtime=runtime, device=device)
+    win_smp = max(64, int(round(float(window_sec) * 64.0)))
+    pipe = RawDynamicAADPipeline(ref_model=ref_model, runtime=runtime, window_samples_64hz=win_smp, device=device)
     pipe.reset(session_id="neural_aad_0")
     pipe.warmup()
 

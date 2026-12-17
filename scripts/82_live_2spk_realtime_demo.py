@@ -79,6 +79,8 @@ def run_live_demo(
     pace_realtime: bool = True,
     save_wav: bool = True,
     data_label: str = "LIVE_2SPK_REALTIME",
+    window_sec: float = 10.0,
+    quiet_hops: bool = False,
 ) -> dict[str, Any]:
     """Execute one 2-speaker live streaming trial with real-time hop telemetry."""
     t_wall_start = time.perf_counter()
@@ -98,7 +100,8 @@ def run_live_demo(
         save_wav=save_wav,
         data_label=data_label,
         pace_realtime=pace_realtime,
-        on_hop_callback=make_live_telemetry_printer(),
+        on_hop_callback=None if quiet_hops else make_live_telemetry_printer(),
+        window_sec=window_sec,
     )
     summary["total_wall_sec"] = float(time.perf_counter() - t_wall_start)
     summary["e2e_audio_p50_ms"] = float(summary["separator_algorithmic_latency_ms"]) + float(summary["separator_step_ms_p50"]) + 20.0
@@ -120,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mode", choices=["lr_45", "real_az"], default="lr_45")
     p.add_argument("--drop-gaze", action="store_true")
     p.add_argument("--duration-sec", type=float, default=30.0)
+    p.add_argument("--window-sec", type=float, default=10.0)
+    p.add_argument("--window-sweep", type=str, default="", help="Comma-separated window lengths in seconds, e.g. 1,2,5,7,10")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-pace", action="store_true", help="Run as fast as possible without 1.0x wall-clock sleep.")
     p.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "live_2spk_demo")
@@ -144,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             pace_realtime=not args.no_pace,
             save_wav=False,
             data_label="SYNTHETIC_LIVE_2SPK_DEMO",
+            window_sec=args.window_sec,
         )
     else:
         if not (args.hf_root and args.h1b_dir and args.selector_dir and args.oof_npz):
@@ -175,6 +181,40 @@ def main(argv: list[str] | None = None) -> int:
             CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25),
         )
         print(f"=== LIVE 2-SPEAKER REAL-TIME RUN: {tr['subject_str']}/{tr['trial_str']} | mode={args.mode} az={azs} | device={args.device} ===", flush=True)
+        if args.window_sweep.strip():
+            win_list = [float(x.strip()) for x in args.window_sweep.split(",") if x.strip()]
+            sweep_rows: list[dict[str, Any]] = []
+            print(f"\n{'win_s':>5s} | {'hops':>4s} | {'hop_acc':>7s} | {'first_boost':>11s} | {'seg_1s':>8s} | {'post_boost':>10s} | {'global':>8s} | {'aad_note'}", flush=True)
+            print("-" * 88, flush=True)
+            for ws in win_list:
+                sep.reset()
+                s_out = args.out_dir / f"win_{ws:g}s"
+                s_res = run_live_demo(
+                    ref_model=ref_m,
+                    selector=sel_m,
+                    separator=sep,
+                    trial_data=td,
+                    azimuths_deg=azs,
+                    out_dir=s_out,
+                    device=args.device,
+                    pace_realtime=False,
+                    save_wav=True,
+                    data_label=f"LIVE_2SPK_{args.mode.upper()}_W{ws:g}S",
+                    window_sec=ws,
+                    quiet_hops=True,
+                )
+                fb = f"{s_res['first_boost_t_ms']/1000.0:5.2f}s" if s_res["first_boost_t_ms"] is not None else "   none"
+                note = "RF=63 eats 62/64 smp (EEG=0)" if ws <= 1.05 else "ok"
+                print(
+                    f"{ws:5.2f} | {s_res['n_active_hops']:4d} | {s_res['hop_acc_vs_target']:7.3f} | {fb:>11s} | "
+                    f"{s_res['seg_si_sdr_gain_active_db']:+6.2f}dB | {s_res['si_sdr_gain_post_boost_db']:+8.2f}dB | "
+                    f"{s_res['si_sdr_gain_active_db']:+6.2f}dB | {note}",
+                    flush=True,
+                )
+                sweep_rows.append({"window_sec": ws, **{k: s_res[k] for k in ("n_active_hops", "hop_acc_vs_target", "first_boost_t_ms", "seg_si_sdr_gain_active_db", "si_sdr_gain_post_boost_db", "si_sdr_gain_active_db")}})
+            (args.out_dir / "window_sweep_summary.json").write_text(json.dumps(sweep_rows, indent=2), encoding="utf-8")
+            return 0
+
         summary = run_live_demo(
             ref_model=ref_m,
             selector=sel_m,
@@ -186,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             pace_realtime=not args.no_pace,
             save_wav=True,
             data_label=f"LIVE_2SPK_{args.mode.upper()}",
+            window_sec=args.window_sec,
         )
 
     print("\n=== FINAL REAL-TIME SUMMARY ===", flush=True)
