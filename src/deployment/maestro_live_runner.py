@@ -1030,16 +1030,14 @@ class MaestroLiveRunner:
         enh_chunks: list[np.ndarray] = []
         frames: list[dict[str, Any]] = []
 
-        for _ in range(n_ticks):
-            self.step_tick()
-            while True:
-                try:
-                    _, raw_c, enh_c = self.audio_queue.get_nowait()
-                    raw_chunks.append(raw_c)
-                    enh_chunks.append(enh_c)
-                except queue.Empty:
-                    break
-            frames.append(self.get_telemetry_frame())
+        prev_cb = self.on_audio_chunk
+        self.on_audio_chunk = lambda _seq, r, e: (raw_chunks.append(r.copy()), enh_chunks.append(e.copy()))
+        try:
+            for _ in range(n_ticks):
+                self.step_tick()
+                frames.append(self.get_telemetry_frame())
+        finally:
+            self.on_audio_chunk = prev_cb
 
         raw_all = np.concatenate(raw_chunks) if raw_chunks else np.zeros(16000, dtype=np.float64)
         enh_all = np.concatenate(enh_chunks) if enh_chunks else np.zeros(16000, dtype=np.float64)
