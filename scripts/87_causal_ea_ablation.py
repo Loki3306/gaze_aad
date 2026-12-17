@@ -88,8 +88,10 @@ def _run_one_arm(
 
         def _loto_job(f_idx: int, dev_str: str, stream_obj: Any) -> None:
             f_obj = folds[f_idx]
-            tr_idx = np.asarray(f_obj["train_52_gidx"], dtype=np.int64)
-            va_idx = np.asarray(f_obj["val_12_gidx"], dtype=np.int64)
+            tr_key = "train_gidx" if "train_gidx" in f_obj else "train_52_gidx"
+            va_key = "inner_val_gidx" if "inner_val_gidx" in f_obj else "val_12_gidx"
+            tr_idx = np.asarray(f_obj[tr_key], dtype=np.int64)
+            va_idx = np.asarray(f_obj[va_key], dtype=np.int64)
             te_idx = np.asarray(f_obj["outer_test_gidx"], dtype=np.int64)
             eeg_d, aud_d, y_d = vram_banks[dev_str]
             te_lg, _ = s80._train_pure_coupling_vram(
@@ -200,6 +202,8 @@ def _run_one_arm(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Controlled 1-factor Causal Euclidean Alignment ablation")
     p.add_argument("--b2-npz", type=Path, required=True)
+    p.add_argument("--oof-npz", type=Path, default=None)
+    p.add_argument("--meta-npz", type=Path, default=None)
     p.add_argument("--manifest", type=Path, default=None)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "causal_ea_ablation")
     p.add_argument("--ema-alpha", type=float, default=0.08)
@@ -218,11 +222,31 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with np.load(str(args.b2_npz), allow_pickle=True) as z:
             eeg_raw = np.asarray(z["eeg"], dtype=np.float32)
-            aud_np = np.asarray(z["aud"], dtype=np.float32)
-            y_all = np.asarray(z["y"], dtype=np.int64)
-            subjects = np.asarray(z["subjects"], dtype=np.int64)
-            trial_ids = np.asarray(z["trial_ids"], dtype=np.int64)
-            contents = np.asarray(z["contents"] if "contents" in z.files else trial_ids)
+            aud_key = "audio" if "audio" in z.files else "aud"
+            aud_np = np.asarray(z[aud_key], dtype=np.float32)
+            y_all = np.asarray(z["y_all" if "y_all" in z.files else "y"], dtype=np.int64) if ("y" in z.files or "y_all" in z.files) else None
+            subjects = np.asarray(z["subjects"], dtype=np.int64) if "subjects" in z.files else None
+            trial_ids = np.asarray(z["trial_ids"], dtype=np.int64) if "trial_ids" in z.files else None
+            contents = np.asarray(z["content_id" if "content_id" in z.files else "contents"], dtype=np.int64) if ("contents" in z.files or "content_id" in z.files) else None
+
+        if args.oof_npz is not None and args.oof_npz.exists():
+            with np.load(str(args.oof_npz), allow_pickle=True) as zo:
+                if y_all is None:
+                    y_all = np.asarray(zo["y_all"], dtype=np.int64)
+                if subjects is None:
+                    subjects = np.asarray(zo["subjects"], dtype=np.int64)
+                if trial_ids is None:
+                    trial_ids = np.asarray(zo["trial_ids"], dtype=np.int64)
+
+        if args.meta_npz is not None and args.meta_npz.exists():
+            with np.load(str(args.meta_npz), allow_pickle=False) as zm:
+                if contents is None and "content_id" in zm.files:
+                    contents = np.asarray(zm["content_id"], dtype=np.int64)
+
+        if y_all is None or subjects is None or trial_ids is None:
+            raise KeyError("Missing y_all/subjects/trial_ids; pass --oof-npz stage3_6_oof_predictions.npz")
+        if contents is None:
+            contents = trial_ids.copy()
 
         manifest = json.loads(args.manifest.read_text(encoding="utf-8")) if args.manifest and args.manifest.exists() else None
         epochs, patience = int(args.epochs), int(args.patience)
