@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -36,6 +37,24 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT := str(REPO_ROOT)) not in sys.path:
     sys.path.insert(0, ROOT)
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Populate `os.environ` from a local `.env` file without overriding existing vars."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            os.environ.setdefault(k, v)
+
+
+_load_dotenv(REPO_ROOT / ".env")
 
 s84 = importlib.import_module("scripts.84_live_room_sep_server")
 s85 = importlib.import_module("scripts.85_local_stereo_room_sep")
