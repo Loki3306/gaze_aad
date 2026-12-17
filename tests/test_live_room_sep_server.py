@@ -23,13 +23,15 @@ class TestLiveRoomSepServer(unittest.TestCase):
     def test_pack_unpack_roundtrip(self) -> None:
         s0 = np.linspace(-0.8, 0.8, 640, dtype=np.float64)
         s1 = np.linspace(0.5, -0.5, 640, dtype=np.float64)
-        pkt = s84.pack_separated_frame(seq=7, sep_ms=142.5, rtf=0.57, sep0=s0, sep1=s1)
-        seq, sep_ms, rtf, u0, u1 = s84.unpack_separated_frame(pkt)
+        raw = np.linspace(-0.3, 0.3, 640, dtype=np.float64)
+        pkt = s84.pack_separated_frame(seq=7, sep_ms=142.5, rtf=0.57, sep0=s0, sep1=s1, raw=raw)
+        seq, sep_ms, rtf, u0, u1, ur = s84.unpack_separated_frame(pkt)
         self.assertEqual(seq, 7)
         self.assertAlmostEqual(sep_ms, 142.5, places=3)
         self.assertAlmostEqual(rtf, 0.57, places=3)
         np.testing.assert_allclose(u0, s0, atol=1e-4)
         np.testing.assert_allclose(u1, s1, atol=1e-4)
+        np.testing.assert_allclose(ur, raw, atol=1e-4)
 
     def test_websocket_streaming_with_dummy_sep(self) -> None:
         try:
@@ -49,10 +51,11 @@ class TestLiveRoomSepServer(unittest.TestCase):
                     pcm = (np.sin(np.linspace(0, 20.0, 640)) * 10000.0).astype("<i2").tobytes()
                     await ws.send_bytes(pcm)
                     msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
-                    seq, _sep_ms, _rtf, u0, u1 = s84.unpack_separated_frame(msg.data)
+                    seq, _sep_ms, _rtf, u0, u1, ur = s84.unpack_separated_frame(msg.data)
                     self.assertEqual(seq, 1)
                     self.assertEqual(u0.shape, (640,))
                     self.assertEqual(u1.shape, (640,))
+                    self.assertEqual(ur.shape, (640,))
 
         asyncio.run(_run())
 

@@ -48,7 +48,7 @@ MODEL_PRESETS: dict[str, tuple[str, int]] = {
     "wsj02mix": ("speechbrain/sepformer-wsj02mix", 8000),
 }
 
-# Binary frame header: <Iff (uint32 seq, float32 sep_ms, float32 rtf) + int16[N] sep0 + int16[N] sep1
+# Binary frame header: <Iff (uint32 seq, float32 sep_ms, float32 rtf) + int16[N] sep0 + int16[N] sep1 + int16[N] raw
 FRAME_HDR_STRUCT = struct.Struct("<Iff")
 
 
@@ -58,23 +58,27 @@ def pack_separated_frame(
     rtf: float,
     sep0: np.ndarray,
     sep1: np.ndarray,
+    raw: np.ndarray | None = None,
 ) -> bytes:
-    """Pack two float64/float32 [-1, 1] streams into a compact binary WebSocket packet."""
+    """Pack float64/float32 [-1, 1] streams (sep0, sep1, optional raw) into a binary WebSocket packet."""
     s0 = np.clip(np.asarray(sep0, dtype=np.float64), -1.0, 1.0)
     s1 = np.clip(np.asarray(sep1, dtype=np.float64), -1.0, 1.0)
+    r = np.zeros_like(s0) if raw is None else np.clip(np.asarray(raw, dtype=np.float64), -1.0, 1.0)
     i0 = (s0 * 32767.0).astype("<i2", copy=False)
     i1 = (s1 * 32767.0).astype("<i2", copy=False)
-    return FRAME_HDR_STRUCT.pack(int(seq), float(sep_ms), float(rtf)) + i0.tobytes() + i1.tobytes()
+    ir = (r * 32767.0).astype("<i2", copy=False)
+    return FRAME_HDR_STRUCT.pack(int(seq), float(sep_ms), float(rtf)) + i0.tobytes() + i1.tobytes() + ir.tobytes()
 
 
-def unpack_separated_frame(payload: bytes) -> tuple[int, float, float, np.ndarray, np.ndarray]:
+def unpack_separated_frame(payload: bytes) -> tuple[int, float, float, np.ndarray, np.ndarray, np.ndarray]:
     """Unpack a binary frame produced by `pack_separated_frame` (used for tests/clients)."""
     seq, sep_ms, rtf = FRAME_HDR_STRUCT.unpack_from(payload, 0)
     pcm = np.frombuffer(payload, dtype="<i2", offset=FRAME_HDR_STRUCT.size)
-    half = pcm.shape[0] // 2
-    s0 = pcm[:half].astype(np.float32) / 32767.0
-    s1 = pcm[half : 2 * half].astype(np.float32) / 32767.0
-    return seq, sep_ms, rtf, s0, s1
+    third = pcm.shape[0] // 3
+    s0 = pcm[:third].astype(np.float32) / 32767.0
+    s1 = pcm[third : 2 * third].astype(np.float32) / 32767.0
+    raw = pcm[2 * third : 3 * third].astype(np.float32) / 32767.0
+    return seq, sep_ms, rtf, s0, s1, raw
 
 
 @dataclass
@@ -106,6 +110,7 @@ class SeparatorSession:
             rtf=rtf,
             sep0=out["sep_0"],
             sep1=out["sep_1"],
+            raw=x_f64,
         )
 
 
@@ -219,9 +224,9 @@ INDEX_HTML = """<!doctype html>
 
   <div class="card">
     <div style="font-weight:600;margin-bottom:4px;">Earbud Output Mode</div>
-    <div class="mut">Switch live while both speakers are playing:</div>
+    <div class="mut">Use <b>Raw Mic (Bypass)</b> first to verify clean mic audio, then switch to Split/Voice:</div>
     <div class="row">
-      <button class="mode-btn" data-mode="mix">Raw Mix</button>
+      <button class="mode-btn" data-mode="raw">Raw Mic (Bypass)</button>
       <button class="mode-btn active" data-mode="split">Split L / R</button>
       <button class="mode-btn" data-mode="s1">Voice 1 Only</button>
       <button class="mode-btn" data-mode="s2">Voice 2 Only</button>
@@ -241,7 +246,7 @@ INDEX_HTML = """<!doctype html>
 <script>
 (() => {
   const TARGET_SR = 16000;
-  const SEND_CHUNK = 640; // 40 ms @ 16 kHz
+  const SEND_CHUNK = 4000; // 250 ms @ 16 kHz (matches SepFormer step_sec=0.25)
 
   const roleSel = document.getElementById("roleSel");
   const micSel = document.getElementById("micSel");
@@ -295,23 +300,24 @@ INDEX_HTML = """<!doctype html>
   let procNode = null;
   let nextPlayTime = 0;
   let txBuf = new Float32Array(0);
+  let rsPhase = 0;
 
-  function downsampleTo16k(input, inSr) {
+  // Continuous fractional linear resampler (zero dropped samples across callbacks)
+  function resampleContinuous(input, inSr) {
     if (inSr === TARGET_SR) return input;
-    const ratio = inSr / TARGET_SR;
-    const outLen = Math.floor(input.length / ratio);
-    const out = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const start = Math.floor(i * ratio);
-      const end = Math.min(Math.floor((i + 1) * ratio), input.length);
-      let sum = 0;
-      for (let j = start; j < end; j++) sum += input[j];
-      out[i] = sum / Math.max(1, end - start);
+    const step = inSr / TARGET_SR;
+    const out = [];
+    while (rsPhase < input.length - 1) {
+      const i0 = Math.floor(rsPhase);
+      const frac = rsPhase - i0;
+      out.push(input[i0] * (1 - frac) + input[i0 + 1] * frac);
+      rsPhase += step;
     }
-    return out;
+    rsPhase -= input.length;
+    return new Float32Array(out);
   }
 
-  function scheduleStereo(s0, s1) {
+  function scheduleStereo(s0, s1, raw) {
     if (!ctx || s0.length === 0) return;
     const buf = ctx.createBuffer(2, s0.length, TARGET_SR);
     const L = buf.getChannelData(0);
@@ -319,8 +325,9 @@ INDEX_HTML = """<!doctype html>
     for (let i = 0; i < s0.length; i++) {
       let a = s0[i] * outGain;
       let b = s1[i] * outGain;
+      let r0 = raw[i] * outGain;
       let l = 0, r = 0;
-      if (outMode === "mix") { l = r = 0.5 * (a + b); }
+      if (outMode === "raw") { l = r = r0; }
       else if (outMode === "s1") { l = r = a; }
       else if (outMode === "s2") { l = r = b; }
       else { l = a; r = b; }
@@ -328,8 +335,9 @@ INDEX_HTML = """<!doctype html>
       R[i] = Math.max(-0.98, Math.min(0.98, r));
     }
     const now = ctx.currentTime;
-    if (nextPlayTime < now + 0.02 || nextPlayTime > now + 0.60) {
-      nextPlayTime = now + 0.08;
+    // 350 ms jitter buffer so 250 ms hop + ~150 ms GPU compute never underruns
+    if (nextPlayTime < now + 0.015 || nextPlayTime > now + 1.50) {
+      nextPlayTime = now + 0.35;
     }
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -341,9 +349,14 @@ INDEX_HTML = """<!doctype html>
 
   async function start() {
     const role = roleSel.value;
-    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SR });
+    } catch (_) {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+    }
     await ctx.resume();
-    nextPlayTime = ctx.currentTime + 0.08;
+    rsPhase = 0;
+    nextPlayTime = ctx.currentTime + 0.35;
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(`${proto}//${location.host}/ws?role=${role}`);
@@ -368,7 +381,7 @@ INDEX_HTML = """<!doctype html>
         zeroGain.gain.value = 0.0;
         procNode.onaudioprocess = (ev) => {
           if (!ws || ws.readyState !== WebSocket.OPEN) return;
-          const mono = downsampleTo16k(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
+          const mono = resampleContinuous(ev.inputBuffer.getChannelData(0), ctx.sampleRate);
           const merged = new Float32Array(txBuf.length + mono.length);
           merged.set(txBuf, 0);
           merged.set(mono, txBuf.length);
@@ -397,15 +410,17 @@ INDEX_HTML = """<!doctype html>
       const rtf = dv.getFloat32(8, true);
       sepMsEl.textContent = sepMs.toFixed(0) + "ms";
       rtfEl.textContent = rtf.toFixed(2) + "x";
-      const n = (ev.data.byteLength - 12) / 4;
+      const n = (ev.data.byteLength - 12) / 6;
       const i16 = new Int16Array(ev.data, 12);
       const s0 = new Float32Array(n);
       const s1 = new Float32Array(n);
+      const raw = new Float32Array(n);
       for (let i = 0; i < n; i++) {
         s0[i] = i16[i] / 32767.0;
         s1[i] = i16[n + i] / 32767.0;
+        raw[i] = i16[2 * n + i] / 32767.0;
       }
-      scheduleStereo(s0, s1);
+      scheduleStereo(s0, s1, raw);
     };
 
     ws.onclose = () => stop();
