@@ -25,6 +25,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 import urllib.request
@@ -163,6 +164,15 @@ def start_cloudflared_tunnel(port: int, timeout_s: float = 25.0) -> tuple[subpro
     if not found_url:
         proc.terminate()
         raise RuntimeError("Timed out waiting for trycloudflare.com URL from cloudflared.")
+
+    # Keep draining cloudflared output so the pipe buffer never blocks the tunnel
+    def _drain() -> None:
+        assert proc.stdout is not None
+        for _ in proc.stdout:
+            pass
+
+    threading.Thread(target=_drain, daemon=True).start()
+    time.sleep(3.0)  # allow trycloudflare.com DNS propagation
     return proc, found_url
 
 
