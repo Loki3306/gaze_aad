@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import re
@@ -186,6 +187,32 @@ def load_raw_maestro_trial_from_hf(
     imu_pq = hf_root / "data" / "imu" / f"subject={subj_str}" / f"trial={trial_str}.parquet"
     timing_json = hf_root / "media" / "timing" / f"subject={subj_str}" / f"trial={trial_str}.json"
     flac_dir = hf_root / "media" / "audio" / trial_str
+
+    missing = [p for p in (eeg_pq, gaze_pq, imu_pq, timing_json) if not p.exists()]
+    if missing or not flac_dir.exists() or not any(flac_dir.glob("*.flac")):
+        hf_token = os.environ.get("HF_TOKEN") or None
+        try:
+            from huggingface_hub import snapshot_download
+
+            hf_root.mkdir(parents=True, exist_ok=True)
+            snapshot_download(
+                repo_id="aspire-osu/maestro-eeg-dataset",
+                repo_type="dataset",
+                local_dir=str(hf_root),
+                token=hf_token,
+                max_workers=8,
+                allow_patterns=[
+                    f"data/eeg/subject={subj_str}/trial={trial_str}.parquet",
+                    f"data/gaze/subject={subj_str}/trial={trial_str}.parquet",
+                    f"data/imu/subject={subj_str}/trial={trial_str}.parquet",
+                    f"media/timing/subject={subj_str}/trial={trial_str}.json",
+                    f"media/audio/{trial_str}/*",
+                ],
+            )
+        except Exception as exc:
+            raise FileNotFoundError(
+                f"Missing MAESTRO trial files in {hf_root} (auto-download failed: {exc})"
+            ) from exc
 
     for p in (eeg_pq, gaze_pq, imu_pq, timing_json):
         if not p.exists():
