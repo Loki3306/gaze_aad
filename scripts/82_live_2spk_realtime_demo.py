@@ -114,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--h1b-dir", type=Path, default=None)
     p.add_argument("--selector-dir", type=Path, default=None)
     p.add_argument("--oof-npz", type=Path, default=None)
+    p.add_argument("--split-manifest", type=Path, default=None)
     p.add_argument("--sep-dir", type=Path, default=ROOT / "outputs" / "sepformer_cache")
     p.add_argument("--trial-id", type=str, default="S02/eval_007")
     p.add_argument("--mode", choices=["lr_45", "real_az"], default="lr_45")
@@ -147,7 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not (args.hf_root and args.h1b_dir and args.selector_dir and args.oof_npz):
             raise SystemExit("Provide --hf-root, --h1b-dir, --selector-dir, --oof-npz (or use --synthetic-smoke).")
-        trials = s68._select_outer_trials(args.oof_npz, max_trials=100)
+        manifest = args.split_manifest or (args.oof_npz.parent / "split_manifest_52_12_16_20.json")
+        trials = s68.select_stratified_outer_trials(oof_npz=args.oof_npz, split_manifest=manifest, n_trials=100)
         subj_str, trial_str = args.trial_id.split("/", 1)
         tr = next((t for t in trials if t["subject_str"] == subj_str and t["trial_str"] == trial_str), trials[0])
         ref_m, sel_m = s68._load_fold_models(fold=tr["fold"], h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
