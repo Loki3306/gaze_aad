@@ -57,6 +57,7 @@ def _run_one_arm(
     streams_per_gpu: int,
     seed: int,
     devices: list[str],
+    out_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Run LOTO, LOSO, and DD-LOSO for one arm (`baseline` or `causal_ea`)."""
     t0 = time.perf_counter()
@@ -110,7 +111,16 @@ def _run_one_arm(
             loto_logits[te_idx] = te_lg
 
         s80._run_jobs_lockfree(len(folds), worker_slots, _loto_job)
-        s80._log(f"[{arm_name}] LOTO complete ({time.perf_counter() - t0:.1f}s)")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        m_loto = s80.compute_4way_and_2way_metrics(loto_logits, y_all, subjects, trial_ids)
+        s80._log(
+            f"[{arm_name}] LOTO complete ({time.perf_counter() - t0:.1f}s) | "
+            f"4w_10s={m_loto['acc_4way_10s']:.4f} 4w_30s={m_loto['acc_4way_30s']:.4f} | "
+            f"2w_10s={m_loto['acc_2way_10s']:.4f} 2w_30s={m_loto['acc_2way_30s']:.4f}"
+        )
+        if out_dir is not None:
+            (out_dir / f"{arm_name}_loto_checkpoint.json").write_text(json.dumps(m_loto, indent=2), encoding="utf-8")
 
     # 2. Strict LOSO
     uniq_subjs = sorted(int(s) for s in np.unique(subjects))
@@ -142,7 +152,16 @@ def _run_one_arm(
         loso_logits[te_idx] = te_lg
 
     s80._run_jobs_lockfree(n_subj, worker_slots, _loso_job)
-    s80._log(f"[{arm_name}] LOSO complete ({time.perf_counter() - t0:.1f}s)")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    m_loso = s80.compute_4way_and_2way_metrics(loso_logits, y_all, subjects, trial_ids)
+    s80._log(
+        f"[{arm_name}] LOSO complete ({time.perf_counter() - t0:.1f}s) | "
+        f"4w_10s={m_loso['acc_4way_10s']:.4f} 4w_30s={m_loso['acc_4way_30s']:.4f} | "
+        f"2w_10s={m_loso['acc_2way_10s']:.4f} 2w_30s={m_loso['acc_2way_30s']:.4f}"
+    )
+    if out_dir is not None:
+        (out_dir / f"{arm_name}_loso_checkpoint.json").write_text(json.dumps(m_loso, indent=2), encoding="utf-8")
 
     # 3. Strict Doubly-Disjoint (Unseen Subject x Unseen Content)
     uniq_cont = sorted(set(contents.tolist()))
@@ -182,7 +201,19 @@ def _run_one_arm(
             dd_mask[te_idx] = True
 
         s80._run_jobs_lockfree(n_subj, worker_slots, _dd_job)
-        s80._log(f"[{arm_name}] DD-LOSO complete ({time.perf_counter() - t0:.1f}s)")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if np.any(dd_mask):
+            m_dd = s80.compute_4way_and_2way_metrics(
+                dd_logits[dd_mask], y_all[dd_mask], subjects[dd_mask], trial_ids[dd_mask]
+            )
+            s80._log(
+                f"[{arm_name}] DD-LOSO complete ({time.perf_counter() - t0:.1f}s) | "
+                f"4w_10s={m_dd['acc_4way_10s']:.4f} 4w_30s={m_dd['acc_4way_30s']:.4f} | "
+                f"2w_10s={m_dd['acc_2way_10s']:.4f} 2w_30s={m_dd['acc_2way_30s']:.4f}"
+            )
+            if out_dir is not None:
+                (out_dir / f"{arm_name}_dd_loso_checkpoint.json").write_text(json.dumps(m_dd, indent=2), encoding="utf-8")
 
     metrics: dict[str, Any] = {}
     if has_loto:
@@ -210,8 +241,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--shrinkage", type=float, default=0.05)
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--patience", type=int, default=8)
-    p.add_argument("--batch-size", type=int, default=256)
-    p.add_argument("--streams-per-gpu", type=int, default=3)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--streams-per-gpu", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--skip-baseline", action="store_true", help="Compare Causal-EA against pinned Script 80/81 baseline")
     p.add_argument("--smoke", action="store_true", help="Fast 3-subject, 2-epoch smoke test")
@@ -287,13 +318,13 @@ def main(argv: list[str] | None = None) -> int:
                 arm_name="baseline", eeg_np=eeg_raw, aud_np=aud_np, y_all=y_all,
                 subjects=subjects, trial_ids=trial_ids, contents=contents, manifest=manifest,
                 epochs=epochs, patience=patience, batch_size=args.batch_size,
-                streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices,
+                streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices, out_dir=args.out_dir,
             )
         ea_m, ea_logits = _run_one_arm(
             arm_name="causal_ea", eeg_np=eeg_ea, aud_np=aud_np, y_all=y_all,
             subjects=subjects, trial_ids=trial_ids, contents=contents, manifest=manifest,
             epochs=epochs, patience=patience, batch_size=args.batch_size,
-            streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices,
+            streams_per_gpu=args.streams_per_gpu, seed=args.seed, devices=devices, out_dir=args.out_dir,
         )
 
         summary = {
