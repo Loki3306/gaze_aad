@@ -850,11 +850,17 @@ class MaestroLiveRunner:
             self._seq += 1
             t_sec = round(self._tk * (self.frame_ms / 1000.0), 3)
 
-            # Real 64 Hz EEG samples
+            # Real 64 Hz EEG samples (z-scored against trailing 10 s ring so uV/V signals display cleanly)
             if self._pipe is not None and self._pipe.eeg_ring.total_written > 0:
                 tot = self._pipe.eeg_ring.total_written
                 n_new = max(1, min(8, tot - self._last_eeg_read))
-                eeg_w = self._pipe.eeg_ring.read_window_ending_at(tot, n_new)  # (n_new, 6)
+                eeg_w = self._pipe.eeg_ring.read_window_ending_at(tot, n_new).astype(np.float64)  # (n_new, 6)
+                ref_len = min(tot, 640)
+                if ref_len >= 16:
+                    ref_w = self._pipe.eeg_ring.read_window_ending_at(tot, ref_len).astype(np.float64)
+                    mu = np.mean(ref_w, axis=0, keepdims=True)
+                    sd = np.std(ref_w, axis=0, keepdims=True)
+                    eeg_w = np.clip((eeg_w - mu) / np.maximum(sd, 1e-9), -4.0, 4.0)
                 self._last_eeg_read = tot
                 eeg_samples = [[round(float(v), 4) for v in eeg_w[:, ch]] for ch in range(6)]
             else:
@@ -882,14 +888,16 @@ class MaestroLiveRunner:
             else:
                 gx, gy, gz, g_valid, gaz_az, gaz_el = 0.0, 0.0, 1.0, False, 0.0, 0.0
 
-            # Real Gammatone 8-band envelopes
+            # Real Gammatone 8-band envelopes (normalized against trailing 5 s peak for visible bars)
             gammatone = []
             for k in range(2):
                 if self._pipe is not None and self._pipe.aud_rings[k].total_written > 0:
-                    aw = self._pipe.aud_rings[k].read_window_ending_at(
-                        self._pipe.aud_rings[k].total_written, 1
-                    )[0]
-                    gammatone.append([round(float(np.clip(v, 0.0, 1.0)), 4) for v in aw])
+                    tot_a = self._pipe.aud_rings[k].total_written
+                    aw = self._pipe.aud_rings[k].read_window_ending_at(tot_a, 1)[0].astype(np.float64)
+                    ref_a = self._pipe.aud_rings[k].read_window_ending_at(tot_a, min(tot_a, 320)).astype(np.float64)
+                    scale_a = float(np.percentile(ref_a, 95)) if ref_a.size else 0.1
+                    aw_norm = np.clip(aw / max(scale_a, 1e-4), 0.0, 1.0)
+                    gammatone.append([round(float(v), 4) for v in aw_norm])
                 else:
                     gammatone.append([0.0] * 8)
 

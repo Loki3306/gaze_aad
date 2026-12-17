@@ -145,21 +145,21 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         eegBuf,
         ["FC5", "T7", "CP5", "FC6", "T8", "CP6"],
         ["#5b8fb9", "#5b8fb9", "#5b8fb9", "#b88b58", "#b88b58", "#b88b58"],
-        1.8
+        2.5
       );
       drawTraces(
         imuCanvasRef.current,
         imuBuf,
         ["ω_YAW", "ω_PITCH", "ω_ROLL", "YAW_DEG"],
         ["#8d84b8", "#5b8fb9", "#4d9478", "#b88b58"],
-        90.0
+        25.0
       );
       drawTraces(
         gazeCanvasRef.current,
         gazeBuf,
         ["EYE_AZ", "EYE_EL", "WORLD_AZ"],
         ["#4d9478", "#5b8fb9", "#b88b58"],
-        75.0
+        40.0
       );
       drawGammatone(audCanvasRef.current, f);
     };

@@ -94,12 +94,13 @@ export default function App() {
       const audioBuf = ctx.createBuffer(1, n, 16000);
       const ch = audioBuf.getChannelData(0);
       for (let i = 0; i < n; i++) {
-        ch[i] = srcInt16[i] / 32768;
+        ch[i] = Math.tanh((srcInt16[i] / 32768) * 2.2);
       }
 
       const now = ctx.currentTime;
-      if (nextPlayTime < now + 0.02 || nextPlayTime > now + 0.6) {
-        nextPlayTime = now + 0.15;
+      // 550 ms playout buffer so SepFormer (150ms) + AAD hop (160ms) + tunnel jitter never underrun
+      if (nextPlayTime < now + 0.02 || nextPlayTime > now + 1.8) {
+        nextPlayTime = now + 0.55;
       }
 
       const srcNode = ctx.createBufferSource();
