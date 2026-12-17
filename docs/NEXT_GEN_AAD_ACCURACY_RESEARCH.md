@@ -26,9 +26,15 @@ This document records the research findings and controlled experimental roadmap 
      - **2-way 30 s:** `75.38%` (Baseline) $\rightarrow$ **`67.81%`** (`-7.57%` degradation)
    - *Mechanistic Root Cause:* Unlike 64-channel dense scalp caps (where spatial whitening removes local volume conduction), on our sparse 6-channel bilateral montage (`FC5, T7, CP5` vs `FC6, T8, CP6`), full $6 \times 6$ whitening forces inter-hemispheric and fronto-temporal covariances to $I_6$, destroying the auditory dipole projection and hemispheric lateralization cues needed by `RefCAADModel`'s spatial stem. **Conclusion: Reject full-matrix EA for sparse 6-ch EEG.**
 
-2. **Experiment B — Speech Foundation Features (`WavLM` / `HuBERT` + Spectral-Flux Onsets):**
-   - *Basis:* ICASSP 2024 Auditory EEG Challenge winning teams & 2024–2026 `WavLM`/`wav2vec 2.0` match-mismatch studies.
-   - *Method:* Augment 8-band Gammatone envelopes with causal/chunked intermediate-layer `WavLM` projections (16–32 dims) + half-wave rectified spectral-flux onsets.
+2. **Experiment B — Warm-Anchored Bilateral + Segmented Multi-Lag Cortical `RefCAAD` with `L3` Multi-Lag CLIP (`src/models/multilag_onset_aad.py`, `scripts/88_multilag_onset_aad.py`):**
+   - *Forensic Post-Mortem of Scratch TCN v1 (`25.70%`) & v2 (`26.81%`, `364.6s/fold`) — DO NOT REPEAT:*
+     1. **Data alignment verified clean:** `b2_packed_8000.npz` (`audio` min `-2.17`, max `+8.40`, std `0.993`, `4–8 Hz` modulation-equalized & quantile-matched) is 100% row- and speaker-slot-aligned with `stage3_6_oof_predictions.npz['y_all']` (frozen `h1b_s100/fold_00.pt` scores `45.31%` on Fold 0 `outer_test`; note `b2_packed_8000.npz['att_idxs']` is a dummy all-zero array and must be ignored).
+     2. **Missing `SubjectBatchSampler` + `L3` objective:** `H1b` (`40.34%` 1-seed `s100`, `41.44%` 3-seed `s42+s100+s2026`) requires single-subject mini-batches (`batch_size=32`) with `32x32` trial-disjoint within-subject CLIP InfoNCE (`w_clip=1.0`, `31` cortical negatives/window), trial-disjoint `null_hinges` (`w_null=0.5`), FP32 VICReg `anti_collapse` (`w_vic=0.1`), `SpatialHead` auxiliary regularization (`w_aux=0.3`, training only), and `real - perm_null` inner-val selection. Training from scratch on 4-slot random-batch `CrossEntropy` alone (`3` negatives/window) overfits `-18 dB` SNR 6-ch EEG on `train_52` and collapses to `~26%` on unseen stories.
+     3. **Multi-cycle `0–375 ms` boxcar comb-filtering:** Initializing uniform weights across `0..375 ms` with a shared `w_ch` comb-filters out `>92%` of `4–8 Hz` oscillatory speech-envelope tracking right at epoch 0, and mixing un-quantile-matched `16`-band finite differences before unit-norm Pearson `corr` breaks normalization while inflating runtime 8x.
+   - *v3 Architecture & Audit §3.2 Fix:*
+     - Preserves exact `RefCAADModel` (`H1b`) `DilatedEncoder` (`GroupNorm`, `6->8->16`, symmetric boundary crop `640->578`) + per-band Pearson `corr` on the `8` quantile-matched bands.
+     - Adds a zero-initialized (`gamma_bi=0`) shared-weight 3-ch Bilateral Hemispheric Residual branch `[h_L - h_R, h_L + h_R]` (`FC5/T7/CP5` vs `FC6/T8/CP6`).
+     - Adds warm-anchored `SegmentedMultiLagCouplingHead` (`n_segments=5`, `lags=(0, 4, 8, 12)` = `0, +62.5, +125, +187.5 ms` quarter-wave quadrature basis, `lag_res_w` initialized at `0.0`) and upgrades `L3` `contrastive` + `null_hinges` to supervise all segments and cortical lags directly (`05_LOSS_AND_TRAINING_AUDIT.md` §3.2).
 
 3. **Experiment C — Causal Cross-Attention / Mamba (`SWIM`-style) + Early Saccade-Gated Fusion:**
    - *Basis:* `SWIM` (CNN + Mamba) & `VLAAI`/`Conformer` EEG-Audio decoders.
