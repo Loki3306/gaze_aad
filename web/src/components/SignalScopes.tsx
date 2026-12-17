@@ -42,7 +42,7 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
       ctx.clearRect(0, 0, w, h);
 
       // Vertical graticule
-      ctx.strokeStyle = "#141820";
+      ctx.strokeStyle = "#e8edf4";
       ctx.lineWidth = 1;
       for (let gx = 0; gx < w; gx += 64) {
         ctx.beginPath();
@@ -55,7 +55,7 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
       const rowH = h / rows;
       for (let r = 0; r < rows; r++) {
         const cy = (r + 0.5) * rowH;
-        ctx.strokeStyle = "#181d26";
+        ctx.strokeStyle = "#e2e8f0";
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(0, cy);
@@ -63,7 +63,7 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         ctx.stroke();
 
         ctx.strokeStyle = colors[r % colors.length];
-        ctx.lineWidth = 1.25;
+        ctx.lineWidth = 1.35;
         ctx.beginPath();
         const arr = series[r];
         for (let i = 0; i < arr.length; i++) {
@@ -74,7 +74,7 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         }
         ctx.stroke();
 
-        ctx.fillStyle = "#8a94a6";
+        ctx.fillStyle = "#475569";
         ctx.font = "10px Consolas, monospace";
         ctx.fillText(labels[r], 6, r * rowH + 12);
       }
@@ -88,7 +88,7 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      ctx.strokeStyle = "#141820";
+      ctx.strokeStyle = "#e8edf4";
       ctx.lineWidth = 1;
       for (let y = 30; y < h - 20; y += 30) {
         ctx.beginPath();
@@ -104,18 +104,18 @@ export const SignalScopes: React.FC<SignalScopesProps> = ({ frameRef }) => {
         const x = 20 + b * barW;
         const h0 = Math.min(1, g0[b] ?? 0) * (h - 36);
         const h1 = Math.min(1, g1[b] ?? 0) * (h - 36);
-        ctx.fillStyle = "#5b8fb9";
+        ctx.fillStyle = "#2b6cb0";
         ctx.fillRect(x + 4, h - 20 - h0, barW * 0.36, h0);
-        ctx.fillStyle = "#b88b58";
+        ctx.fillStyle = "#b7791f";
         ctx.fillRect(x + barW * 0.44, h - 20 - h1, barW * 0.36, h1);
-        ctx.fillStyle = "#7b8494";
+        ctx.fillStyle = "#64748b";
         ctx.font = "10px Consolas, monospace";
         ctx.fillText(`ERB${b + 1}`, x + barW * 0.16, h - 6);
       }
-      ctx.fillStyle = "#5b8fb9";
+      ctx.fillStyle = "#2b6cb0";
       ctx.font = "10px Consolas, monospace";
       ctx.fillText("CH-A (LEFT)", 10, 13);
-      ctx.fillStyle = "#b88b58";
+      ctx.fillStyle = "#b7791f";
       ctx.fillText("CH-B (RIGHT)", 96, 13);
     };
 

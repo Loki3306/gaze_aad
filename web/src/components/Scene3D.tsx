@@ -15,26 +15,26 @@ function buildAnatomicalMannequin() {
   const root = new THREE.Group();
 
   const clayMat = new THREE.MeshStandardMaterial({
-    color: 0xb8c0cc,
-    roughness: 0.68,
-    metalness: 0.06,
+    color: 0xf4f6f9,
+    roughness: 0.55,
+    metalness: 0.04,
   });
   const torsoMat = new THREE.MeshStandardMaterial({
-    color: 0x262c36,
-    roughness: 0.72,
-    metalness: 0.12,
+    color: 0x64748b,
+    roughness: 0.68,
+    metalness: 0.08,
   });
   const sensorMatL = new THREE.MeshStandardMaterial({
-    color: 0x5b8fb9,
-    emissive: 0x5b8fb9,
-    emissiveIntensity: 0.25,
-    roughness: 0.4,
+    color: 0x2b6cb0,
+    emissive: 0x2b6cb0,
+    emissiveIntensity: 0.18,
+    roughness: 0.35,
   });
   const sensorMatR = new THREE.MeshStandardMaterial({
-    color: 0xb88b58,
-    emissive: 0xb88b58,
-    emissiveIntensity: 0.25,
-    roughness: 0.4,
+    color: 0xb7791f,
+    emissive: 0xb7791f,
+    emissiveIntensity: 0.18,
+    roughness: 0.35,
   });
 
   // 1. Stationary Shoulders & Neck Base (reference frame for yaw)
@@ -220,20 +220,20 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
-    // Studio 3-point neutral lighting
-    scene.add(new THREE.AmbientLight(0xdbe2ec, 0.55));
-    const key = new THREE.DirectionalLight(0xfff8f0, 1.1);
-    key.position.set(2.2, 3.5, 1.8);
+    // Studio 3-point neutral lighting (bright clinical lab)
+    scene.add(new THREE.AmbientLight(0xffffff, 0.82));
+    const key = new THREE.DirectionalLight(0xfffaf2, 1.05);
+    key.position.set(2.2, 3.8, 2.0);
     scene.add(key);
-    const fill = new THREE.DirectionalLight(0x9fb8d8, 0.5);
-    fill.position.set(-2.5, 1.2, 1.5);
+    const fill = new THREE.DirectionalLight(0xdbeafe, 0.55);
+    fill.position.set(-2.5, 1.4, 1.5);
     scene.add(fill);
-    const back = new THREE.DirectionalLight(0x7c96b8, 0.45);
+    const back = new THREE.DirectionalLight(0xcbd5e1, 0.45);
     back.position.set(0, 2.0, -3.0);
     scene.add(back);
 
     // Floor reference plane & polar azimuth ring (2.1 m radius, ticks every 15°)
-    const grid = new THREE.GridHelper(6, 12, 0x202733, 0x13171f);
+    const grid = new THREE.GridHelper(6, 12, 0xc4cdd9, 0xdce3ec);
     grid.position.y = -0.68;
     scene.add(grid);
 
@@ -245,7 +245,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
     scene.add(
       new THREE.Line(
         new THREE.BufferGeometry().setFromPoints(ringPts),
-        new THREE.LineBasicMaterial({ color: 0x354052 })
+        new THREE.LineBasicMaterial({ color: 0x94a3b8 })
       )
     );
     for (let deg = -90; deg <= 90; deg += 15) {
@@ -256,7 +256,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({ frameRef }) => {
           new THREE.Vector3(rIn * Math.sin(r), -0.67, rIn * Math.cos(r)),
           new THREE.Vector3(2.1 * Math.sin(r), -0.67, 2.1 * Math.cos(r)),
         ]),
-        new THREE.LineBasicMaterial({ color: deg % 45 === 0 ? 0x56647a : 0x2a3342 })
+        new THREE.LineBasicMaterial({ color: deg % 45 === 0 ? 0x475569 : 0x94a3b8 })
       );
       scene.add(tick);
     }

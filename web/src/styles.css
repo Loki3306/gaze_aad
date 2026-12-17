@@ -1,16 +1,16 @@
 :root {
-  --bg: #0b0d10;
-  --panel: #111419;
-  --panel-alt: #161a21;
-  --well: #090b0e;
-  --bd: #212731;
-  --bd-strong: #2f3846;
-  --fg: #e2e6ed;
-  --mut: #7b8494;
-  --ch-a: #5b8fb9;
-  --ch-b: #b88b58;
-  --sage: #4d9478;
-  --warn: #b85d5d;
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --panel-alt: #f8fafc;
+  --well: #f1f5f9;
+  --bd: #dce2ec;
+  --bd-strong: #c2ccd9;
+  --fg: #111827;
+  --mut: #64748b;
+  --ch-a: #2b6cb0;
+  --ch-b: #b7791f;
+  --sage: #2f855a;
+  --warn: #c53030;
   --mono: "JetBrains Mono", "Consolas", "SFMono-Regular", monospace;
 }
 
@@ -57,7 +57,7 @@ body {
   margin: 0;
   font-size: 0.92rem;
   font-weight: 600;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   color: var(--fg);
 }
 
@@ -71,7 +71,7 @@ body {
   padding: 2px 8px;
   border: 1px solid var(--bd);
   border-radius: 4px;
-  background: var(--well);
+  background: var(--panel-alt);
 }
 
 .status-dot::before {
@@ -112,9 +112,9 @@ body {
 }
 
 .seg-btn.active {
-  background: var(--panel-alt);
+  background: var(--panel);
   color: var(--fg);
-  box-shadow: inset 0 0 0 1px var(--bd-strong);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), inset 0 0 0 1px var(--bd-strong);
 }
 
 .btn {
@@ -131,18 +131,18 @@ body {
 
 .btn:hover {
   border-color: var(--bd-strong);
-  background: #1b2029;
+  background: #edf2f7;
 }
 
 .btn.active {
   border-color: var(--ch-a);
-  background: rgba(91, 143, 185, 0.14);
-  color: var(--fg);
+  background: rgba(43, 108, 176, 0.10);
+  color: var(--ch-a);
 }
 
 .btn.sage {
   border-color: var(--sage);
-  background: rgba(77, 148, 120, 0.14);
+  background: rgba(47, 133, 90, 0.10);
   color: var(--fg);
 }
 
@@ -153,7 +153,7 @@ body {
 }
 
 .hud-chip {
-  background: var(--well);
+  background: var(--panel-alt);
   border: 1px solid var(--bd);
   border-radius: 4px;
   padding: 3px 8px;
@@ -215,7 +215,7 @@ body {
   min-height: 360px;
   border-radius: 4px;
   overflow: hidden;
-  background: #090b0e;
+  background: #edf1f6;
   border: 1px solid var(--bd);
 }
 
@@ -230,7 +230,7 @@ body {
   position: absolute;
   bottom: 8px;
   left: 8px;
-  background: rgba(9, 11, 14, 0.86);
+  background: rgba(255, 255, 255, 0.90);
   border: 1px solid var(--bd);
   border-radius: 4px;
   padding: 4px 8px;
@@ -291,6 +291,6 @@ body {
   height: 155px;
   display: block;
   border-radius: 4px;
-  background: var(--well);
+  background: #fafbfd;
   border: 1px solid var(--bd);
 }
