@@ -99,9 +99,9 @@ def run_live_demo(
             "high_margin": 0.22,
             "moderate_certainty": 0.04,
             "high_certainty": 0.12,
-            "moderate_target_gain_db": 4.0,
+            "moderate_target_gain_db": 2.5,
             "moderate_competitor_gain_db": -14.0,
-            "high_target_gain_db": 6.0,
+            "high_target_gain_db": 3.0,
             "high_competitor_gain_db": -24.0,
             "competitor_floor_db": -24.0,
         }
@@ -143,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--oof-npz", type=Path, default=None)
     p.add_argument("--split-manifest", type=Path, default=None)
     p.add_argument("--sep-dir", type=Path, default=ROOT / "outputs" / "sepformer_cache")
+    p.add_argument("--sep-model", type=str, default="speechbrain/sepformer-libri2mix", help="HuggingFace SpeechBrain SepFormer model ID (e.g. speechbrain/sepformer-whamr16k).")
+    p.add_argument("--sep-context-sec", type=float, default=None, help="Separator context window in seconds (default: 1.0 for 16kHz, 1.6 for 8kHz).")
     p.add_argument("--trial-id", type=str, default="S02/eval_007")
     p.add_argument("--mode", choices=["lr_45", "real_az"], default="lr_45")
     p.add_argument("--drop-gaze", action="store_true")
@@ -203,10 +205,14 @@ def main(argv: list[str] | None = None) -> int:
             comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
             azs = [all_az[i] for i in sorted([tgt, comp])]
 
-        sep_fn = make_speechbrain_sepformer_fn(savedir=str(args.sep_dir), device=args.device)
+        is_16k = "16k" in args.sep_model.lower()
+        model_sr = 16000 if is_16k else 8000
+        ctx_sec = float(args.sep_context_sec) if args.sep_context_sec is not None else (1.0 if is_16k else 1.6)
+        model_cache_dir = args.sep_dir / args.sep_model.replace("/", "__")
+        sep_fn = make_speechbrain_sepformer_fn(model_id=args.sep_model, savedir=str(model_cache_dir), device=args.device)
         sep = CausalOverlapNeuralSeparator(
             sep_fn,
-            CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25),
+            CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=model_sr, context_sec=ctx_sec, step_sec=0.25),
         )
         print(f"=== LIVE 2-SPEAKER REAL-TIME RUN: {tr['subject_str']}/{tr['trial_str']} | mode={args.mode} az={azs} | device={args.device} ===", flush=True)
         if args.window_sweep.strip():
