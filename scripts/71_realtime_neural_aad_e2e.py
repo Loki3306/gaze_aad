@@ -194,6 +194,7 @@ def run_realtime_neural_aad_e2e(
     on_hop_callback: Any = None,
     window_sec: float = 10.0,
     fast_lock_min_sec: float | None = None,
+    controller_cfg_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -237,6 +238,8 @@ def run_realtime_neural_aad_e2e(
         "high_competitor_gain_db": -16.0,
         "competitor_floor_db": -16.0,
     }
+    if controller_cfg_overrides:
+        ctrl_overrides.update(controller_cfg_overrides)
     melt = MELTCollector(run_id="step1b_neural_aad")
     # Note: Mixture-consistent projection already ensures sum_k sep_k == mix_f, so mix_reference_k=1.0
     # preserves exact 1:1 loudness during 0-10s warmup (no -6 dB volume drop) and true +5.5 dB boost!
