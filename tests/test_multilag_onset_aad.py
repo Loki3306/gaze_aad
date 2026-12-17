@@ -24,7 +24,7 @@ class TestMultiLagOnsetAAD(unittest.TestCase):
         torch.manual_seed(0)
         aud = torch.randn(2, 4, 8, 640)
         onset1 = compute_causal_onset_audio(aud)
-        self.assertEqual(onset1.shape, (2, 4, 18, 640))
+        self.assertEqual(onset1.shape, (2, 4, 16, 640))
 
         # Mutate future audio t >= 300 -> onset features at t < 300 MUST be identical
         aud_mut = aud.clone()

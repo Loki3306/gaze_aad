@@ -1,14 +1,12 @@
-"""Strictly causal Onset-Augmented Multi-Lag Cortical TRF Decoder (`MultiLagOnsetAADNet`).
+"""Strictly causal Onset-Augmented Multi-Lag Cortical TRF Decoder (`MultiLagOnsetAADNet` v2).
 
-Improvements over `RefCAADModel`:
-  1. Causal Acoustic Onsets (`8 -> 18` channels): concatenates 8-band Gammatone envelopes
-     with 8-band half-wave rectified 1-step onsets, broadband 1-step spectral flux, and
-     broadband 6-step (~94 ms syllable-edge) spectral flux. Strictly causal (`t` uses `<= t`).
-  2. Explicit Cortical Lag Bank (`0 .. 437.5 ms` @ 64 Hz): correlates `EEG(t)` against
-     past `Audio(t - tau)` across 15 physiological TRF latencies (`tau = 0, 2, ..., 28`),
-     producing a `(B, K, n_seg, n_lags)` TRF response surface instead of lag-0 only.
-  3. Exact Zero-EEG Neutrality: all EEG conv/norm layers are bias-free, so `EEG == 0`
-     produces identically `0.0` logits for every candidate.
+Fixes v1's 3 bugs while preserving strict causality and exact `EEG == 0 -> 0` neutrality:
+  1. Per-timestep Channel GroupNorm (`GroupNorm(4, D)` across channels at each `t` independently):
+     prevents activation collapse/explosion in fp16 with zero future-timestep leakage.
+  2. Shared `(1 -> D)` temporal encoder across all `16` audio bands (`8` Gammatone + `8` causal
+     band-onsets) with learned softmax `band_logits`, matching `RefCAADModel`'s inductive bias.
+  3. Learned channel projection `w_ch: D -> 1` (instead of unweighted `mean(dim=-1)`) so
+     positively and negatively correlated neural-audio components never cancel to zero.
 """
 
 from __future__ import annotations
@@ -22,35 +20,22 @@ import torch.nn.functional as F
 
 
 def compute_causal_onset_audio(aud_bkmt: torch.Tensor) -> torch.Tensor:
-    """Expand `(B, K, 8, T)` Gammatone envelopes -> `(B, K, 18, T)` strictly causal multi-view audio.
+    """Expand `(B, K, 8, T)` Gammatone envelopes -> `(B, K, 16, T)` strictly causal bands.
 
-    Channels:
-      - `0..7`:   raw 8-band Gammatone envelopes `A(t)`
-      - `8..15`:  per-band half-wave rectified causal onset `max(0, A(t) - A(t-1))` (scaled)
-      - `16`:     broadband 1-step (~15.6 ms) spectral flux
-      - `17`:     broadband 6-step (~93.8 ms) syllable-edge spectral flux
+    Channels `0..7`: raw 8-band Gammatone envelopes `A(t)`.
+    Channels `8..15`: half-wave rectified 1-step causal onsets `max(0, A(t) - A(t-1))` (scaled).
     """
     if aud_bkmt.ndim != 4 or aud_bkmt.shape[2] != 8:
         raise ValueError(f"Expected (B, K, 8, T), got {aud_bkmt.shape}")
-    # 1-step causal difference (t=0 padded with 0 so zero future lookahead)
     d1 = F.relu(aud_bkmt[:, :, :, 1:] - aud_bkmt[:, :, :, :-1])
-    d1 = F.pad(d1, (1, 0))
-    # Scale onsets to match envelope magnitude (~4x boost for sharp N100/P200 edges)
-    d1_scaled = d1 * 4.0
-
-    # 6-step (~94 ms) causal syllable-edge onset
-    d6 = F.relu(aud_bkmt[:, :, :, 6:] - aud_bkmt[:, :, :, :-6])
-    d6 = F.pad(d6, (6, 0)) * 2.5
-
-    sf1 = d1_scaled.mean(dim=2, keepdim=True)  # (B, K, 1, T)
-    sf6 = d6.mean(dim=2, keepdim=True)         # (B, K, 1, T)
-    return torch.cat([aud_bkmt, d1_scaled, sf1, sf6], dim=2)
+    d1 = F.pad(d1, (1, 0)) * 4.0
+    return torch.cat([aud_bkmt, d1], dim=2)
 
 
 class _BiasFreeCausalConv1d(nn.Module):
-    """Strictly causal 1D convolution without bias (preserves `0 -> 0` exact neutrality)."""
+    """Strictly causal 1D convolution without bias."""
 
-    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 5, dilation: int = 1) -> None:
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int = 3, dilation: int = 1) -> None:
         super().__init__()
         self.pad = (kernel_size - 1) * dilation
         self.conv = nn.Conv1d(in_ch, out_ch, kernel_size, dilation=dilation, bias=False)
@@ -59,62 +44,73 @@ class _BiasFreeCausalConv1d(nn.Module):
         return self.conv(F.pad(x, (self.pad, 0)))
 
 
-class _CausalTCNBlock(nn.Module):
-    """Residual bias-free causal TCN block with GroupNorm(1) -> LayerNorm-free temporal causality."""
+class _StepChannelNorm(nn.Module):
+    """Bias-free, strictly causal per-timestep channel RMS norm (preserves `0 -> 0`)."""
 
-    def __init__(self, ch: int, kernel_size: int = 5, dilation: int = 1, dropout: float = 0.1) -> None:
+    def __init__(self, ch: int, eps: float = 1e-5) -> None:
         super().__init__()
-        self.conv1 = _BiasFreeCausalConv1d(ch, ch, kernel_size=kernel_size, dilation=dilation)
-        self.conv2 = _BiasFreeCausalConv1d(ch, ch, kernel_size=kernel_size, dilation=dilation)
-        self.drop = nn.Dropout(dropout)
-        self.res_scale = nn.Parameter(torch.tensor(0.5))
+        self.weight = nn.Parameter(torch.ones(1, ch, 1))
+        self.eps = float(eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.gelu(self.conv1(x))
-        h = self.drop(h)
-        h = self.conv2(h)
-        return x + self.res_scale * h
+        # x: (B, C, T) -> normalize across C at each t independently (zero temporal leakage)
+        rms = torch.sqrt((x * x).mean(dim=1, keepdim=True) + self.eps)
+        return (x / rms) * self.weight
+
+
+class _CausalResEncoder(nn.Module):
+    """Dilated causal TCN with per-step channel norm and exact `0 -> 0` preservation."""
+
+    def __init__(self, in_ch: int, d_model: int = 16, dilations: Sequence[int] = (1, 2, 4, 8, 16), dropout: float = 0.1) -> None:
+        super().__init__()
+        self.stem = nn.Conv1d(in_ch, d_model, kernel_size=1, bias=False)
+        self.convs = nn.ModuleList([_BiasFreeCausalConv1d(d_model, d_model, kernel_size=3, dilation=d) for d in dilations])
+        self.norms = nn.ModuleList([_StepChannelNorm(d_model) for _ in dilations])
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.stem(x)
+        for conv, norm in zip(self.convs, self.norms):
+            res = h
+            h = F.elu(norm(conv(h)))
+            h = self.drop(h)
+            if h.shape == res.shape:
+                h = h + res
+        return h
 
 
 class MultiLagOnsetAADNet(nn.Module):
-    """Causal 6-ch EEG + 18-ch Onset-Audio decoder with explicit 0–437.5 ms cortical lag bank."""
+    """Causal 6-ch EEG + 16-band Onset-Audio decoder with 0–375 ms cortical lag bank."""
 
     def __init__(
         self,
         *,
         n_eeg_ch: int = 6,
-        n_aud_in: int = 18,
-        d_model: int = 24,
+        n_aud_bands: int = 16,
+        d_model: int = 16,
         n_segments: int = 5,
-        lags_samples: Sequence[int] = (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28),
+        lags_samples: Sequence[int] = (0, 3, 6, 9, 12, 15, 18, 21, 24),
         crop_warmup: int = 32,
         norm_tol: float = 1e-6,
     ) -> None:
         super().__init__()
         self.n_eeg_ch = int(n_eeg_ch)
-        self.n_aud_in = int(n_aud_in)
+        self.n_aud_bands = int(n_aud_bands)
         self.d_model = int(d_model)
         self.n_segments = int(n_segments)
         self.lags = tuple(int(l) for l in lags_samples)
         self.crop_warmup = int(crop_warmup)
         self.norm_tol = float(norm_tol)
 
-        self.eeg_stem = _BiasFreeCausalConv1d(n_eeg_ch, d_model, kernel_size=5, dilation=1)
-        self.eeg_tcn = nn.Sequential(
-            _CausalTCNBlock(d_model, kernel_size=5, dilation=1, dropout=0.1),
-            _CausalTCNBlock(d_model, kernel_size=5, dilation=2, dropout=0.1),
-            _CausalTCNBlock(d_model, kernel_size=5, dilation=4, dropout=0.1),
-        )
+        self.eeg_enc = _CausalResEncoder(n_eeg_ch, d_model=d_model)
         self.eeg_proj = nn.Conv1d(d_model, d_model, kernel_size=1, bias=False)
 
-        self.aud_stem = _BiasFreeCausalConv1d(n_aud_in, d_model, kernel_size=5, dilation=1)
-        self.aud_tcn = nn.Sequential(
-            _CausalTCNBlock(d_model, kernel_size=5, dilation=1, dropout=0.1),
-            _CausalTCNBlock(d_model, kernel_size=5, dilation=2, dropout=0.1),
-        )
-        self.aud_proj = nn.Conv1d(d_model, d_model, kernel_size=1, bias=False)
+        # Shared 1-band audio encoder across all 16 bands (8 Gammatone + 8 causal onsets)
+        self.aud_enc = _CausalResEncoder(1, d_model=d_model)
+        self.band_logits = nn.Parameter(torch.zeros(n_aud_bands, dtype=torch.float32))
 
-        # Learnable lag-segment TRF weighting & temperature
+        # Learned channel + segment + lag projection (prevents +/- channel cancellation!)
+        self.w_ch = nn.Linear(d_model, 1, bias=False)
         self.lag_seg_w = nn.Parameter(torch.ones(n_segments, len(self.lags), dtype=torch.float32) / len(self.lags))
         self.log_tau = nn.Parameter(torch.tensor(math.log(1.0 / 0.07), dtype=torch.float32))
 
@@ -125,49 +121,48 @@ class MultiLagOnsetAADNet(nn.Module):
         bsz, _, _ = eeg_btc.shape
         _, k_cand, _, t_len = aud_bkmt_raw.shape
 
-        # 1. Encode EEG: (B, 6, T) -> (B, D, T_crop)
-        e_in = eeg_btc.transpose(1, 2)  # (B, 6, T)
-        e_feat = self.eeg_proj(self.eeg_tcn(F.gelu(self.eeg_stem(e_in))))
+        # 1. Encode EEG: (B, 6, T) -> (B, D, T)
+        e_feat = self.eeg_proj(self.eeg_enc(eeg_btc.transpose(1, 2)))
 
-        # 2. Expand & encode causal onset audio: (B*K, 18, T) -> (B, K, D, T)
-        aud_18 = compute_causal_onset_audio(aud_bkmt_raw)
-        a_flat = aud_18.reshape(bsz * k_cand, self.n_aud_in, t_len)
-        a_feat = self.aud_proj(self.aud_tcn(F.gelu(self.aud_stem(a_flat)))).view(bsz, k_cand, self.d_model, t_len)
+        # 2. Expand to 16 bands and encode with shared 1-band encoder, then band-softmax mix
+        aud_16 = compute_causal_onset_audio(aud_bkmt_raw)  # (B, K, 16, T)
+        a_flat = aud_16.reshape(bsz * k_cand * self.n_aud_bands, 1, t_len)
+        a_enc = self.aud_enc(a_flat).view(bsz, k_cand, self.n_aud_bands, self.d_model, t_len)
+        bw = F.softmax(self.band_logits, dim=0).view(1, 1, self.n_aud_bands, 1, 1)
+        a_feat = (a_enc * bw).sum(dim=2)  # (B, K, D, T)
 
         max_lag = max(self.lags)
         start = max(self.crop_warmup, max_lag)
-        e_c = e_feat[:, :, start:]  # (B, D, T_c)
+        e_c = e_feat[:, :, start:]
         t_c = e_c.shape[-1]
         seg_len = t_c // self.n_segments
         t_use = seg_len * self.n_segments
-        e_c = e_c[:, :, -t_use:]  # (B, D, n_seg * seg_len)
+        e_c = e_c[:, :, -t_use:]
         e_segs = e_c.view(bsz, self.d_model, self.n_segments, seg_len).permute(0, 2, 1, 3)  # (B, S, D, L)
         e_segs = e_segs - e_segs.mean(dim=-1, keepdim=True)
-        e_norm = torch.sqrt((e_segs * e_segs).sum(dim=-1) + 1e-12)  # (B, S, D)
+        e_norm = torch.sqrt((e_segs * e_segs).sum(dim=-1) + 1e-12)
 
-        # 3. Correlate EEG(t) against causally delayed Audio(t - lag) for each physiological lag
-        lag_corrs: list[torch.Tensor] = []
+        # 3. Correlate EEG(t) against causally delayed Audio(t - lag) + learned w_ch projection
+        lag_scores: list[torch.Tensor] = []
         a_tail_start = t_len - t_use
         for lag in self.lags:
-            a_l = a_feat[:, :, :, a_tail_start - lag : t_len - lag]  # (B, K, D, t_use)
+            a_l = a_feat[:, :, :, a_tail_start - lag : t_len - lag]
             a_segs = a_l.view(bsz, k_cand, self.d_model, self.n_segments, seg_len).permute(0, 1, 3, 2, 4)
             a_segs = a_segs - a_segs.mean(dim=-1, keepdim=True)
-            a_norm = torch.sqrt((a_segs * a_segs).sum(dim=-1) + 1e-12)  # (B, K, S, D)
+            a_norm = torch.sqrt((a_segs * a_segs).sum(dim=-1) + 1e-12)
 
             num = (e_segs[:, None, :, :, :] * a_segs).sum(dim=-1)  # (B, K, S, D)
             den = e_norm[:, None, :, :] * a_norm
             c = torch.where((e_norm[:, None, :, :] > self.norm_tol) & (a_norm > self.norm_tol), num / (den + 1e-8), 0.0)
-            # Mean Pearson r across D channels -> (B, K, S)
-            lag_corrs.append(c.mean(dim=-1))
+            # Project D -> 1 via learned w_ch (no sign cancellation!) -> (B, K, S)
+            lag_scores.append(self.w_ch(c).squeeze(-1))
 
-        # corr_bks_l: (B, K, S, L_lags)
-        corr_bksl = torch.stack(lag_corrs, dim=-1)
+        corr_bksl = torch.stack(lag_scores, dim=-1)  # (B, K, S, L_lags)
         scale = torch.exp(torch.clamp(self.log_tau, max=math.log(50.0)))
-        # (B, K, S)
         seg_raw = (corr_bksl * self.lag_seg_w[None, None, :, :]).sum(dim=-1) * scale
-        seg_logits = seg_raw - seg_raw.mean(dim=1, keepdim=True)  # (B, K, S)
-        logits = seg_logits.mean(dim=-1)  # (B, K)
-        return logits, seg_logits.permute(0, 2, 1)  # (B, K), (B, S, K)
+        seg_logits = seg_raw - seg_raw.mean(dim=1, keepdim=True)
+        logits = seg_logits.mean(dim=-1)
+        return logits, seg_logits.permute(0, 2, 1)
 
     def forward(self, eeg_btc: torch.Tensor, aud_bkmt_raw: torch.Tensor) -> torch.Tensor:
         logits, _ = self.forward_with_segments(eeg_btc, aud_bkmt_raw)
