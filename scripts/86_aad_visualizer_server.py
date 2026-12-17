@@ -62,7 +62,7 @@ from src.deployment.maestro_live_runner import MaestroLiveRunner, _sanitize_json
 
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
-REPLAY_CACHE_DIR = REPO_ROOT / "data_cache" / "replay_bundles_v3"
+REPLAY_CACHE_DIR = REPO_ROOT / "data_cache" / "replay_bundles_v4"
 
 
 def _euler_to_quat_wxyz(yaw_deg: float, pitch_deg: float, roll_deg: float) -> list[float]:

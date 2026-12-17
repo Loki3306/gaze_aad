@@ -730,6 +730,7 @@ class MaestroLiveRunner:
             self._doa.push_audio(mic_f)
             self._mic_ring = np.concatenate([self._mic_ring[:, frame_aud:], mic_f.astype(np.float64)], axis=1)
             raw_mix = 0.5 * (mic_f[0] + mic_f[1]).astype(np.float64)
+            raw_mix_clean = 0.5 * (chunk2[0] + chunk2[1]).astype(np.float64)
 
             t_sep0 = time.perf_counter()
             if self.sep_mode == "sepformer" and self._boundary is not None:
@@ -752,13 +753,13 @@ class MaestroLiveRunner:
             self._audio_seq += 1
             aseq = self._audio_seq
             if self.on_audio_chunk is not None:
-                self.on_audio_chunk(aseq, raw_mix, enhanced)
+                self.on_audio_chunk(aseq, raw_mix_clean, enhanced)
             if self.audio_queue.full():
                 try:
                     self.audio_queue.get_nowait()
                 except queue.Empty:
                     pass
-            self.audio_queue.put_nowait((aseq, raw_mix.copy(), enhanced.copy()))
+            self.audio_queue.put_nowait((aseq, raw_mix_clean.copy(), enhanced.copy()))
 
             # 2. Push EEG / Audio / Gaze / IMU into RawDynamicAADPipeline
             self._eeg_fifo.append(eeg_500[e0:e1])
@@ -998,9 +999,10 @@ class MaestroLiveRunner:
         arr = np.asarray(x, dtype=np.float64).reshape(-1)
         rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
         if rms > 1e-6:
-            arr = arr * (0.16 / rms)
-        if float(np.max(np.abs(arr))) > 0.95:
-            arr = np.tanh(arr * 1.1)
+            arr = arr * (0.09 / rms)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if peak > 0.88:
+            arr = arr * (0.88 / peak)
         pcm = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
         with wave.open(str(path), "wb") as wf:
             wf.setnchannels(1)
