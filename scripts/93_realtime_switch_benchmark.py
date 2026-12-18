@@ -417,7 +417,7 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         oof_npz=args.oof_npz,
         split_manifest=args.manifest,
         n_trials=2 * int(args.n_trials) + 8,
-        seed=42,
+        seed=int(args.seed),
     )
 
     from huggingface_hub import snapshot_download
@@ -477,7 +477,7 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
     sep_cfg = CausalNeuralSeparatorConfig(
-        n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
+        n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=float(args.sep_step_sec)
     )
     sep_fns = {
         d: make_speechbrain_sepformer_fn(
@@ -665,6 +665,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated arms to run (default: baseline,v2,bocpd, plus gru if --gru-ckpt-dir is set)",
     )
     p.add_argument("--n-trials", type=int, default=10)
+    p.add_argument("--sep-step-sec", type=float, default=0.5)
+    p.add_argument("--seed", type=int, default=123)
     p.add_argument("--t-switch-sec", type=float, default=15.0)
     p.add_argument("--crossfade-ms", type=float, default=50.0)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "realtime_switch_benchmark")

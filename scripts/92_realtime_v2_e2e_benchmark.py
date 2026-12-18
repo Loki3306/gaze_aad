@@ -265,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bocpd", action="store_true", help="Also benchmark Arm 1 (CausalBOCPDAttentionFilter)")
     p.add_argument("--gru-ckpt-dir", type=Path, default=None, help="Optional CausalSwitchGRUHead checkpoint dir (Arm 2)")
     p.add_argument("--n-trials", type=int, default=10)
+    p.add_argument("--sep-step-sec", type=float, default=0.5)
+    p.add_argument("--seed", type=int, default=123)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "realtime_v2_e2e")
     args = p.parse_args(argv)
 
@@ -275,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cand_trials = s68.select_stratified_outer_trials(
-            oof_npz=args.oof_npz, split_manifest=args.manifest, n_trials=int(args.n_trials) + 4, seed=42
+            oof_npz=args.oof_npz, split_manifest=args.manifest, n_trials=int(args.n_trials) + 4, seed=int(args.seed)
         )
         from huggingface_hub import snapshot_download
 
@@ -329,7 +331,7 @@ def main(argv: list[str] | None = None) -> int:
 
         devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
         sep_cfg = CausalNeuralSeparatorConfig(
-            n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
+            n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=float(args.sep_step_sec)
         )
         sep_fns = {
             d: make_speechbrain_sepformer_fn(

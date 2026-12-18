@@ -174,6 +174,8 @@ class RawDynamicAADPipeline:
         self._prev_long_winner: int | None = None
         self._switch_consec = 0
         self._switch_cand: int | None = None
+        self._bocpd_gaze_consec = 0
+        self._bocpd_gaze_cand: int | None = None
         self._eeg_dsp_ms_accum = 0.0
         self._aud_dsp_ms_accum = 0.0
         self._gaze_imu_dsp_ms_accum = 0.0
@@ -192,6 +194,8 @@ class RawDynamicAADPipeline:
         self._prev_long_winner = None
         self._switch_consec = 0
         self._switch_cand = None
+        self._bocpd_gaze_consec = 0
+        self._bocpd_gaze_cand = None
         self._eeg_dsp_ms_accum = 0.0
         self._aud_dsp_ms_accum = 0.0
         self._gaze_imu_dsp_ms_accum = 0.0
@@ -418,6 +422,54 @@ class RawDynamicAADPipeline:
             if is_bocpd
             else float(onset)
         )
+        if (
+            is_bocpd
+            and cur_win > 128
+            and self._prev_long_winner is not None
+            and (end_64 - self._last_switch_reset_64) >= 160
+            and has_doa
+            and len(detections) >= 2
+        ):
+            k_use = min(len(detections), self.n_audio_streams)
+            if 0 <= self._prev_long_winner < k_use and g_val_np.shape[0] >= 32:
+                gv_05 = g_val_np[-32:] > 0.5
+                if float(np.mean(gv_05)) >= 0.25 and eff_onset >= 0.35:
+                    c_dirs_05 = np.stack(
+                        [np.asarray(detections[k].direction, dtype=np.float64) for k in range(k_use)],
+                        axis=0,
+                    )
+                    cos_05 = np.mean(g_dir_np[-32:][gv_05] @ c_dirs_05.T, axis=0)
+                    g_win = int(np.argmax(cos_05))
+                    g_mar = float(cos_05[g_win] - cos_05[self._prev_long_winner])
+                    if g_win != self._prev_long_winner and g_mar >= 0.15:
+                        self._bocpd_gaze_consec = self._bocpd_gaze_consec + 1 if self._bocpd_gaze_cand == g_win else 1
+                        self._bocpd_gaze_cand = g_win
+                    else:
+                        self._bocpd_gaze_consec = 0
+                        self._bocpd_gaze_cand = None
+                else:
+                    self._bocpd_gaze_consec = 0
+                    self._bocpd_gaze_cand = None
+
+                if self._bocpd_gaze_consec >= 2:
+                    flush_len = 64
+                    switch_triggered = True
+                    self._win_anchor_64 = end_64 - flush_len
+                    self._last_switch_reset_64 = end_64
+                    self._bocpd_gaze_consec = 0
+                    self._bocpd_gaze_cand = None
+                    cur_win = flush_len
+                    g_dir_np = g_dir_np[-flush_len:]
+                    g_val_np = g_val_np[-flush_len:]
+                    slow_w = slow_w[-flush_len:]
+                    fast_w = fast_w[-flush_len:]
+                    ig_rad = ig_rad[-flush_len:]
+                    ia_mps2 = ia_mps2[-flush_len:]
+                    iv_np = iv_np[-flush_len:]
+                    s_ea = torch.zeros_like(s_ea)
+                    if s_ea_mh is not None:
+                        s_ea_mh = torch.zeros_like(s_ea_mh)
+                    self.runtime.temporal_filter.reset()
         omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_b else np.zeros(3, dtype=np.float64)
         if not np.all(np.isfinite(omega_mean)):
             omega_mean = np.zeros(3, dtype=np.float64)

@@ -161,6 +161,7 @@ def make_speechbrain_sepformer_fn(
     *,
     savedir: str = "/kaggle/working/sb_sepformer",
     device: str = "cuda:0",
+    use_fp16: bool = True,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """Load SpeechBrain SepFormer once and return an in-memory `(T,) -> (K, T)` callable."""
     import torch
@@ -171,11 +172,12 @@ def make_speechbrain_sepformer_fn(
         savedir=savedir,
         run_opts={"device": device},
     )
+    amp_ok = bool(use_fp16 and str(device).startswith("cuda") and torch.cuda.is_available())
 
     def _sep(x_1d: np.ndarray) -> np.ndarray:
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_ok):
             wav_t = torch.from_numpy(np.asarray(x_1d, dtype=np.float32)).unsqueeze(0).to(device)
             est = model.separate_batch(wav_t)  # (1, T, K)
-            return est[0].detach().cpu().numpy().T.astype(np.float64)
+            return est[0].float().detach().cpu().numpy().T.astype(np.float64)
 
     return _sep
