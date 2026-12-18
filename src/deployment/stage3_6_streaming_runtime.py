@@ -2818,7 +2818,7 @@ class DynamicAADRuntimeConfig:
     k_max: int = 6
     hop_sec: float = 1.0
     context_sec: float = 10.0
-    filter_mode: str = "hmm"             # 'ema' | 'hmm'
+    filter_mode: str = "hmm"             # 'ema' | 'hmm' | 'bocpd'
     controller_mode: str = "A_conf"      # 'A_conf' | 'B_heintz' | 'C_hybrid'
     sample_rate_hz: int = 16000
     mix_reference_k: float = 4.0
@@ -2831,6 +2831,10 @@ class DynamicAADRuntimeConfig:
     switch_hazard: float = 0.02
     onset_hazard_boost: float = 0.3
     onset_hold_sec: float = 3.0
+    bocpd_r_max: int = 20
+    bocpd_base_hazard: float = 0.015
+    bocpd_onset_hazard_max: float = 0.35
+    bocpd_onset_hold_sec: float = 2.0
     enable_vqf: bool = True
     run_id: str = "dynamic_aad_streaming"
     controller_cfg_overrides: dict[str, Any] | None = None
@@ -2865,6 +2869,7 @@ class DynamicAADStreamingRuntime:
         from src.deployment.audio_controller import AudioControllerConfig, make_audio_controller
         from src.deployment.audio_renderer import RendererConfig, StreamMixerRenderer
         from src.deployment.audio_source_manager import AudioSourceManager, AudioSourceManagerConfig
+        from src.deployment.bocpd_switch_filter import CausalBOCPDAttentionFilter
         from src.deployment.temporal_attention_filter import CausalTemporalAttentionFilter
 
         self.cfg = cfg or DynamicAADRuntimeConfig()
@@ -2886,15 +2891,25 @@ class DynamicAADStreamingRuntime:
         self.imu_preprocessor = StatefulCausalIMUPreprocessor(
             enable_vqf=self.cfg.enable_vqf,
         )
-        self.temporal_filter = CausalTemporalAttentionFilter(
-            k_max=self.cfg.k_max,
-            mode=self.cfg.filter_mode,
-            dt_sec=self.cfg.hop_sec,
-            ema_tau_sec=self.cfg.ema_tau_sec,
-            switch_hazard=self.cfg.switch_hazard,
-            onset_hazard_boost=self.cfg.onset_hazard_boost,
-            onset_hold_sec=self.cfg.onset_hold_sec,
-        )
+        if self.cfg.filter_mode == "bocpd":
+            self.temporal_filter: Any = CausalBOCPDAttentionFilter(
+                k_max=self.cfg.k_max,
+                r_max=self.cfg.bocpd_r_max,
+                dt_sec=self.cfg.hop_sec,
+                base_hazard=self.cfg.bocpd_base_hazard,
+                onset_hazard_max=self.cfg.bocpd_onset_hazard_max,
+                onset_hold_sec=self.cfg.bocpd_onset_hold_sec,
+            )
+        else:
+            self.temporal_filter = CausalTemporalAttentionFilter(
+                k_max=self.cfg.k_max,
+                mode=self.cfg.filter_mode,
+                dt_sec=self.cfg.hop_sec,
+                ema_tau_sec=self.cfg.ema_tau_sec,
+                switch_hazard=self.cfg.switch_hazard,
+                onset_hazard_boost=self.cfg.onset_hazard_boost,
+                onset_hold_sec=self.cfg.onset_hold_sec,
+            )
         temp_val = 1.0
         if hasattr(self.selector, "get_temperature"):
             temp_val = float(self.selector.get_temperature())
@@ -3263,8 +3278,10 @@ class DynamicAADStreamingRuntime:
             )
             stage_ms["selector_infer_ms"] = (time.perf_counter() - t0) * 1000.0
 
-            # 4. CausalTemporalAttentionFilter (ema | hmm)
+            # 4. Temporal attention filter (ema | hmm | bocpd)
             t0 = time.perf_counter()
+            from src.deployment.bocpd_switch_filter import CausalBOCPDAttentionFilter
+
             temp_T = float(self.selector.get_temperature()) if hasattr(self.selector, "get_temperature") else 1.0
             scores_full = np.where(cand_mask_np, logits_full / max(temp_T, 1e-6), -np.inf)
             eff_onset = float(onset)
@@ -3273,12 +3290,105 @@ class DynamicAADStreamingRuntime:
                 eff_onset = max(eff_onset, min(1.0, 1.5 * sw_prob_val))
                 if eff_onset_prior is None:
                     eff_onset_prior = probs_full
-            post_full = self.temporal_filter.step(
-                scores_full,
-                active=cand_mask_np,
-                onset=eff_onset,
-                onset_prior=eff_onset_prior,
-            )
+
+            if isinstance(self.temporal_filter, CausalBOCPDAttentionFilter):
+                scores_mh = np.repeat(scores_full[:, None], 3, axis=1)
+                can_slice_mh = (rel_feats is None and gaze_dir_head is not None and gaze_valid is not None)
+                for h_idx, h_len in ((0, 128), (1, 320)):
+                    ea_h = ea_t
+                    if ea_mh_t is not None and ea_mh_t.shape[-1] > h_idx:
+                        ea_h = ea_mh_t[:, :, h_idx]
+                        if ea_h.shape[1] < self.cfg.k_max:
+                            ea_h = torch.nn.functional.pad(ea_h, (0, self.cfg.k_max - ea_h.shape[1]))
+                    if can_slice_mh and g_d.shape[1] > h_len:
+                        rf_h = compute_candidate_relative_features(
+                            g_d[:, -h_len:],
+                            g_v[:, -h_len:],
+                            c_dirs,
+                            d_conf,
+                            imu_gyro_head=(ig_h[:, -h_len:] if ig_h is not None else None),
+                            imu_acc_head=(ia_h[:, -h_len:] if ia_h is not None else None),
+                            imu_valid=(iv_h[:, -h_len:] if iv_h is not None else None),
+                            cand_mask=cand_mask_t,
+                            include_gaze_free_yaw=use_gf_yaw,
+                        )
+                        rs_h = None
+                        if need_rel_tcn:
+                            req_ch = int(self.selector.rel_tcn.stem.weight.shape[1])
+                            rs_h = compute_candidate_relative_sequence(
+                                g_d[:, -h_len:],
+                                g_v[:, -h_len:],
+                                c_dirs,
+                                d_conf,
+                                imu_gyro_head=(ig_h[:, -h_len:] if ig_h is not None else None),
+                                imu_acc_head=(ia_h[:, -h_len:] if ia_h is not None else None),
+                                imu_valid=(iv_h[:, -h_len:] if iv_h is not None else None),
+                                include_gaze_speed=(req_ch >= 9),
+                                stride=4,
+                                cand_mask=cand_mask_t,
+                            )
+                            if rs_h.shape[2] < req_ch:
+                                rs_h = torch.nn.functional.pad(rs_h, (0, 0, 0, req_ch - rs_h.shape[2]))
+                        irs_h = None
+                        if need_imu_tcn and ig_h is not None and ia_h is not None and iv_h is not None:
+                            req_ich = int(self.selector.imu_rel_tcn.stem.weight.shape[1])
+                            rel_yaw_h = None
+                            if req_ich >= 8 and imu_slow is not None and imu_slow.shape[-1] > 5:
+                                s_h = imu_slow.to(self.device)
+                                if s_h.ndim == 2:
+                                    s_h = s_h.unsqueeze(0)
+                                rel_yaw_h = s_h[:, -h_len:, 5]
+                            irs_h = compute_imu_candidate_relative_sequence(
+                                ig_h[:, -h_len:],
+                                ia_h[:, -h_len:],
+                                iv_h[:, -h_len:],
+                                c_dirs,
+                                d_conf,
+                                imu_rel_yaw=rel_yaw_h,
+                                stride=4,
+                                cand_mask=cand_mask_t,
+                            )
+                            if irs_h.shape[2] < req_ich:
+                                irs_h = torch.nn.functional.pad(irs_h, (0, 0, 0, req_ich - irs_h.shape[2]))
+                        h_kwargs: dict[str, Any] = {
+                            "rel_feats": rf_h,
+                            "ea_logits": ea_h,
+                            "eeg": eeg[:, -h_len:].to(self.device) if eeg is not None else None,
+                            "audio": [a[:, -h_len:].to(self.device) for a in audio] if audio is not None else None,
+                            "imu_slow": imu_slow[:, -h_len:].to(self.device) if imu_slow is not None else None,
+                            "imu_fast": imu_fast[:, -h_len:].to(self.device) if imu_fast is not None else None,
+                            "has_imu": has_imu.to(self.device) if has_imu is not None else None,
+                            "cand_mask": cand_mask_t,
+                            "rel_seq": rs_h,
+                            "imu_rel_seq": irs_h,
+                        }
+                        if need_switch_head:
+                            h_kwargs["ea_logits_mh"] = ea_mh_t
+                            h_kwargs["rel_feats_fast"] = rf_fast_t if rf_fast_t is not None else rf_h
+                        with torch.no_grad():
+                            h_out = self.selector(**h_kwargs)
+                        lg_h = h_out["logits"][0].detach().cpu().numpy().astype(np.float64)
+                        scores_mh[:, h_idx] = np.where(cand_mask_np, lg_h / max(temp_T, 1e-6), -np.inf)
+                if eff_onset_prior is None and eff_onset > 0.0 and cand_mask_np.any():
+                    s2 = scores_mh[cand_mask_np, 0]
+                    e2 = np.exp(s2 - np.max(s2))
+                    p2 = np.zeros(self.cfg.k_max, dtype=np.float64)
+                    p2[cand_mask_np] = e2 / float(np.sum(e2))
+                    eff_onset_prior = p2
+                post_full = self.temporal_filter.step(
+                    scores_full,
+                    active=cand_mask_np,
+                    onset=eff_onset,
+                    onset_prior=eff_onset_prior,
+                    scores_mh=scores_mh,
+                )
+            else:
+                post_full = self.temporal_filter.step(
+                    scores_full,
+                    active=cand_mask_np,
+                    onset=eff_onset,
+                    onset_prior=eff_onset_prior,
+                )
             stage_ms["temporal_filter_ms"] = (time.perf_counter() - t0) * 1000.0
 
             # 5. AudioController (A_conf | B_heintz | C_hybrid) + atomic snapshot swap
@@ -3407,6 +3517,7 @@ class DynamicAADStreamingRuntime:
                 "cand_mask": cand_mask_np,
                 "probs": probs_full,
                 "posterior": post_full,
+                "changepoint_prob": float(getattr(self.temporal_filter, "changepoint_prob", 0.0)),
                 "alpha_gaze": alpha_g_full,
                 "alpha_imu": alpha_i_full,
                 "controller": ctrl_state,

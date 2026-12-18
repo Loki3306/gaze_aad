@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
+from src.deployment.bocpd_switch_filter import CausalBOCPDAttentionFilter
 from src.deployment.causal_dsp import (
     FROZEN_H1B_CHANNELS,
     StatefulCausalEEGPreprocessor,
@@ -28,6 +29,41 @@ from src.models.ref_c_aad import RefCAADModel
 
 _FAST_IDX = {c: i for i, c in enumerate(FAST_CHANNELS)}
 _SLOW_IDX = {c: i for i, c in enumerate(SLOW_CHANNELS)}
+
+
+def _compute_gaze_imu_onset(
+    g_dir_np: np.ndarray,
+    g_val_np: np.ndarray,
+    ig_rad: np.ndarray,
+    iv_np: np.ndarray,
+    has_imu_b: bool,
+) -> float:
+    """Compute causal Gaze/IMU turn/saccade onset strength in [0, 1] from current window."""
+    gaze_onset = 0.0
+    n_t = int(g_dir_np.shape[0])
+    if n_t >= 96:
+        rec_slice = slice(n_t - 48, n_t)
+        prev_slice = slice(max(0, n_t - 144), n_t - 48)
+        v_rec = g_val_np[rec_slice] > 0.5
+        v_prev = g_val_np[prev_slice] > 0.5
+        if int(np.sum(v_rec)) >= 8 and int(np.sum(v_prev)) >= 8:
+            d_rec = np.mean(g_dir_np[rec_slice][v_rec], axis=0)
+            d_prev = np.mean(g_dir_np[prev_slice][v_prev], axis=0)
+            nr, npv = float(np.linalg.norm(d_rec)), float(np.linalg.norm(d_prev))
+            if nr > 1e-6 and npv > 1e-6:
+                cos_th = float(np.clip(np.dot(d_rec / nr, d_prev / npv), -1.0, 1.0))
+                theta = float(np.arccos(cos_th))
+                gaze_onset = float(np.clip((theta - 0.15) / 0.55, 0.0, 1.0))
+
+    imu_onset = 0.0
+    if has_imu_b and ig_rad.shape[0] >= 48:
+        iv_rec = iv_np[-48:] > 0.5
+        if int(np.sum(iv_rec)) >= 8:
+            norms = np.linalg.norm(ig_rad[-48:][iv_rec], axis=1)
+            omega_p90 = float(np.percentile(norms, 90))
+            imu_onset = float(np.clip((omega_p90 - 0.25) / 0.85, 0.0, 1.0))
+
+    return float(np.clip(max(gaze_onset, imu_onset), 0.0, 1.0))
 
 
 class CausalZOHGazeTracker:
@@ -374,8 +410,14 @@ class RawDynamicAADPipeline:
                     s_ea_mh = s_ea_mh * w_ea
         ref_caad_ms = (time.perf_counter() - t0) * 1000.0
 
-        # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + HMM + Controller)
+        # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + Filter + Controller)
         t0 = time.perf_counter()
+        is_bocpd = isinstance(self.runtime.temporal_filter, CausalBOCPDAttentionFilter)
+        eff_onset = (
+            max(float(onset), _compute_gaze_imu_onset(g_dir_np, g_val_np, ig_rad, iv_np, has_imu_b))
+            if is_bocpd
+            else float(onset)
+        )
         omega_mean = np.mean(ig_rad, axis=0).astype(np.float64) if has_imu_b else np.zeros(3, dtype=np.float64)
         if not np.all(np.isfinite(omega_mean)):
             omega_mean = np.zeros(3, dtype=np.float64)
@@ -395,12 +437,21 @@ class RawDynamicAADPipeline:
             imu_valid=torch.from_numpy(iv_np),
             include_gaze_free_yaw=self.include_gaze_free_yaw,
             omega_head=omega_mean,
-            onset=float(onset),
+            onset=eff_onset,
             has_doa=bool(has_doa),
             gaze_fresh_frac=float(np.mean(g_val_np)),
             imu_valid_frac=float(np.mean(iv_np)),
             deadline_budget_ms=float(deadline_budget_ms),
         )
+        if is_bocpd:
+            cp_prob = float(self.runtime.temporal_filter.changepoint_prob)
+            if self._prev_long_winner is None:
+                # Session start: allow initial run-length to grow past r <= 2 before arming reset
+                self._last_switch_reset_64 = end_64
+            elif cp_prob >= 0.55 and cur_win > 128 and (end_64 - self._last_switch_reset_64) >= 192:
+                switch_triggered = True
+                self._win_anchor_64 = end_64 - 128
+                self._last_switch_reset_64 = end_64
         dyn_sel_ms = (time.perf_counter() - t0) * 1000.0
 
         eeg_dsp_ms = self._eeg_dsp_ms_accum + eeg_fin_ms
@@ -427,6 +478,7 @@ class RawDynamicAADPipeline:
             "hop_id": int(rt_res["hop_id"]),
             "active_k": int(rt_res["active_k"]),
             "switch_reset": bool(switch_triggered),
+            "changepoint_prob": round(float(rt_res.get("changepoint_prob", 0.0)), 4),
             "chosen_speaker": ctrl.get("active_source_id"),
             "probs": probs_list,
             "margin": float(ctrl.get("margin", 0.0)),
