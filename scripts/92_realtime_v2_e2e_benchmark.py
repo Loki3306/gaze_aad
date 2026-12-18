@@ -124,6 +124,29 @@ def load_v2_fold_models(
     return _GammatoneOnsetEnsemble(go_models), _CrossModalEnsemble(cm_models)
 
 
+def make_row(tr: dict[str, Any], res: dict[str, Any], aad_ms_log: list[float]) -> dict[str, Any]:
+    """Extract normalized real-time metrics row from `s71.run_realtime_neural_aad_e2e` summary."""
+    sep_p50 = float(res["separator_step_ms_p50"])
+    sep_p99 = float(res["separator_step_ms_p99"])
+    e2e_aud = float(res["separator_algorithmic_latency_ms"]) + sep_p50 + 20.0
+    return {
+        "trial": f"{tr['subject_str']}/{tr['trial_str']}",
+        "fold": int(tr["fold"]),
+        "hop_acc_vs_target": float(res["hop_acc_vs_target"]),
+        "first_boost_t_ms": res["first_boost_t_ms"],
+        "seg_1s_gain_db": float(res["seg_si_sdr_gain_active_db"]),
+        "si_sdr_gain_post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
+        "si_sdr_gain_global_20s_db": float(res["si_sdr_gain_active_db"]),
+        "oracle_sep_gain_db": float(res["oracle_sep_gain_active_db"]),
+        "sep_step_p50_ms": sep_p50,
+        "sep_step_p99_ms": sep_p99,
+        "separator_realtime_ok": bool(res.get("separator_realtime_ok", False)),
+        "aad_step_p50_ms": float(np.percentile(aad_ms_log, 50)) if aad_ms_log else 0.0,
+        "aad_step_p99_ms": float(np.percentile(aad_ms_log, 99)) if aad_ms_log else 0.0,
+        "e2e_audio_p50_ms": e2e_aud,
+    }
+
+
 def _summarize_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
     def _mean(k: str) -> float:
         vals = [float(r[k]) for r in rows if r.get(k) is not None and np.isfinite(float(r[k]))]
@@ -236,23 +259,6 @@ def main(argv: list[str] | None = None) -> int:
         v2_rows: list[dict[str, Any] | None] = [None] * n_tr
         sep_slots = [(d, None) for d in devices]
 
-        def _make_row(tr: dict[str, Any], res: dict[str, Any], aad_ms_log: list[float]) -> dict[str, Any]:
-            sep_p50 = float(res["separator_step_ms_p50"])
-            e2e_aud = float(res["separator_algorithmic_latency_ms"]) + sep_p50 + 20.0
-            return {
-                "trial": f"{tr['subject_str']}/{tr['trial_str']}",
-                "fold": int(tr["fold"]),
-                "hop_acc_vs_target": float(res["hop_acc_vs_target"]),
-                "first_boost_t_ms": res["first_boost_t_ms"],
-                "seg_1s_gain_db": float(res["seg_si_sdr_gain_active_db"]),
-                "si_sdr_gain_post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
-                "si_sdr_gain_global_20s_db": float(res["si_sdr_gain_global_20s_db"]),
-                "sep_step_p50_ms": sep_p50,
-                "aad_step_p50_ms": float(np.percentile(aad_ms_log, 50)) if aad_ms_log else 0.0,
-                "aad_step_p99_ms": float(np.percentile(aad_ms_log, 99)) if aad_ms_log else 0.0,
-                "e2e_audio_p50_ms": e2e_aud,
-            }
-
         def _base_and_record_job(i: int, dev_str: str, _: Any) -> None:
             tr, td = picked[i]
             fold = int(tr["fold"])
@@ -278,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
                 data_label="BASELINE_H1B",
             )
             recorded_steps[i] = tuple(rec.steps)
-            row = _make_row(tr, res, aad_ms_log)
+            row = make_row(tr, res, aad_ms_log)
             base_rows[i] = row
             s80._log(
                 f"Baseline+Sep {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
@@ -322,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if use_cuda and stream_obj is not None:
                 stream_obj.synchronize()
-            row = _make_row(tr, res, aad_ms_log)
+            row = make_row(tr, res, aad_ms_log)
             v2_rows[i] = row
             s80._log(
                 f"New v2       {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "

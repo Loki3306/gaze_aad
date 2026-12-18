@@ -59,6 +59,7 @@ class TestRealtimeV2Wrappers(unittest.TestCase):
                 window_sec=10.0,
                 fast_lock_min_sec=1.5,
             )
+            aad_log: list[float] = []
             res2 = s71.run_realtime_neural_aad_e2e(
                 ref_model=ref_ens,
                 selector=sel_ens,
@@ -71,10 +72,14 @@ class TestRealtimeV2Wrappers(unittest.TestCase):
                 save_wav=False,
                 window_sec=10.0,
                 fast_lock_min_sec=1.5,
+                on_hop_callback=lambda ev: aad_log.append(float(ev.get("aad_hop_ms", 0.0))),
             )
             self.assertGreater(len(rec.steps), 0)
             self.assertAlmostEqual(float(res1["hop_acc_vs_target"]), float(res2["hop_acc_vs_target"]), places=5)
-            self.assertIn("separator_step_ms_p50", res2)
+            row = s92.make_row({"subject_str": "S01", "trial_str": "eval_001", "fold": 0}, res2, aad_log)
+            summary = s92._summarize_arm([row])
+            self.assertIn("global_20s_gain_mean_db", summary)
+            self.assertIn("aad_p50_mean_ms", summary)
 
 
 if __name__ == "__main__":
