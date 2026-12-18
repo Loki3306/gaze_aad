@@ -87,7 +87,7 @@ def _compute_all_horizon_features(
     ).astype(np.float32)
     iv = (ims[:, :, s81._S_IDX["sample_valid"]] > 0.5).astype(np.float32)
     iv[~has_imu] = 0.0
-    rel_yaw = np.deg2rad(ims[:, :, s81._S_IDX["yaw_deg"]] - ims[:, 0:1, s81._S_IDX["yaw_deg"]]).astype(np.float32)
+    rel_yaw = (ims[:, :, s81._S_IDX["rel_yaw_rad"]] - ims[:, 0:1, s81._S_IDX["rel_yaw_rad"]]).astype(np.float32)
 
     rel_np = compute_candidate_relative_features(
         torch.from_numpy(g_unit),
