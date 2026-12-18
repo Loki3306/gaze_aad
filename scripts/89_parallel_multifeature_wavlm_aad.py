@@ -146,6 +146,8 @@ def build_or_load_wavlm_bank(
 
     def _gpu_extract_worker(slot_i: int) -> None:
         enc = encoders[slot_i]
+        if enc.device.type == "cuda":
+            torch.cuda.set_device(enc.device)
         while True:
             try:
                 ti, ki, rel_p = q_jobs.get_nowait()
@@ -429,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     if torch.cuda.is_available():
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
