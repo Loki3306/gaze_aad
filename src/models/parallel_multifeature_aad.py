@@ -200,6 +200,7 @@ class ParallelMultiFeatureAADNet(nn.Module):
         spk_of_slot: torch.Tensor | None = None,
         adv_lam: float = 1.0,
         include_train_heads: bool = False,
+        detach_for_gate: bool = False,
     ) -> dict[str, Any]:
         aud_ons_bkmt = compute_causal_normalized_onsets(aud_gam_bkmt)
         inputs_map = {
@@ -221,10 +222,15 @@ class ParallelMultiFeatureAADNet(nn.Module):
             branch_logits[name] = s_m
             branch_brain[name] = b_enc
             branch_aud[name] = a_bktd
-            stats_list.append(DynamicFeatureGate.branch_stats(s_m, b_enc, a_bktd))
+            if detach_for_gate:
+                stats_list.append(DynamicFeatureGate.branch_stats(s_m.detach(), b_enc.detach(), a_bktd.detach()))
+            else:
+                stats_list.append(DynamicFeatureGate.branch_stats(s_m, b_enc, a_bktd))
 
         alpha = self.gate(stats_list)  # (B, 3)
-        stacked_s = torch.stack([branch_logits[n] for n in self.BRANCH_NAMES], dim=1)  # (B, 3, K)
+        stacked_s = torch.stack(
+            [branch_logits[n].detach() if detach_for_gate else branch_logits[n] for n in self.BRANCH_NAMES], dim=1
+        )  # (B, 3, K)
         couple_dyn = (alpha.unsqueeze(-1) * stacked_s).sum(dim=1)  # (B, K)
 
         out: dict[str, Any] = {

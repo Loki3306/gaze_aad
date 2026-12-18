@@ -36,6 +36,10 @@ This document records the research findings and controlled experimental roadmap 
      - Adds a zero-initialized (`gamma_bi=0`) shared-weight 3-ch Bilateral Hemispheric Residual branch `[h_L - h_R, h_L + h_R]` (`FC5/T7/CP5` vs `FC6/T8/CP6`).
      - Adds warm-anchored `SegmentedMultiLagCouplingHead` (`n_segments=5`, `lags=(0, 4, 8, 12)` = `0, +62.5, +125, +187.5 ms` quarter-wave quadrature basis, `lag_res_w` initialized at `0.0`) and upgrades `L3` `contrastive` + `null_hinges` to supervise all segments and cortical lags directly (`05_LOSS_AND_TRAINING_AUDIT.md` §3.2).
 
-3. **Experiment C — Causal Cross-Attention / Mamba (`SWIM`-style) + Early Saccade-Gated Fusion:**
-   - *Basis:* `SWIM` (CNN + Mamba) & `VLAAI`/`Conformer` EEG-Audio decoders.
-   - *Method:* Replace 5-segment scalar Pearson correlation in `RefCAADModel` with causal `0–450 ms` lag cross-attention/SSM blocks, trained on multi-horizon (`2s + 5s + 10s`) InfoNCE with early Gaze/IMU saccade-gating.
+3. **Experiment C — Parallel Multi-Feature Dynamic-Contribution AAD (`Gammatone + CausalOnset + CausalWavLM`, `src/models/parallel_multifeature_aad.py`, `scripts/89_parallel_multifeature_wavlm_aad.py`):**
+   - *v1 Observed Result (Kaggle T4 x2, 5-fold LOTO, `seed=100`, raw 0–25 Hz WavLM + shared optimizer):*
+     - `Branch gammatone`: `4w_10s=0.3161` (`alpha=0.222`) — early-stopped at `ep=4..7` due to shared optimizer & `wavlm` overfitting.
+     - `Branch onset_flux`: **`4w_10s=0.3598`**, `4w_30s=0.4294`, `2w_10s=0.5969`, `2w_30s=0.6644` (`alpha=0.394`).
+     - `Branch wavlm (raw 0–25 Hz)`: `4w_10s=0.2586`, `2w_10s=0.5118` (`alpha=0.384`) — `<1 Hz` DC drift dominated `2s` Pearson norms while overfitting `train_52` gate confidence.
+     - `DYNAMIC FUSED`: `4w_10s=0.3621`, `4w_30s=0.4556`, `2w_10s=0.6062`.
+   - *v2 Fix:* Causal `4–8 Hz` Butterworth bandpass on `wavlm_causal_bank.npz`, independent per-expert `AdamW` + independent best-epoch checkpointing (zero cross-branch interference), and `detach_for_gate=True` on `DynamicFeatureGate`.

@@ -227,9 +227,8 @@ def _multifeature_l3_loss(
     bsz = yp_slot.shape[0]
     row_idx = torch.arange(bsz, device=device)
 
-    loss = F.cross_entropy(out["logits"].float(), yp_slot, label_smoothing=0.1)
-    loss = loss + 0.4 * F.cross_entropy(out["couple_logits"].float(), yp_slot, label_smoothing=0.05)
-
+    # 1. Independent per-branch L3 losses (zero gradient interference between experts)
+    loss = torch.zeros((), device=device, dtype=torch.float32)
     for name in model.BRANCH_NAMES:
         br = model.branches[name]
         s_m = out["branch_logits"][name].float()
@@ -237,10 +236,10 @@ def _multifeature_l3_loss(
         sp_m = out["branch_spk_logits"][name].float()
         adv_m = out["branch_adv_logits"][name].float()
 
-        loss = loss + 0.5 * F.cross_entropy(f_m, yp_slot, label_smoothing=0.1)
+        loss = loss + F.cross_entropy(f_m, yp_slot, label_smoothing=0.1)
         loss = loss + 0.3 * F.cross_entropy(s_m, yp_slot, label_smoothing=0.05)
-        loss = loss + 0.2 * F.cross_entropy(sp_m, y_canon)
-        loss = loss + 0.2 * F.cross_entropy(adv_m, yp_slot)
+        loss = loss + 0.3 * F.cross_entropy(sp_m, y_canon)
+        loss = loss + 0.3 * F.cross_entropy(adv_m, yp_slot)
 
         with torch.amp.autocast("cuda", enabled=False):
             b_enc = out["branch_brain"][name].float()
@@ -248,7 +247,7 @@ def _multifeature_l3_loss(
             l_clip = contrastive(br.head, b_enc, a_pos, subj_b, trial_id=trial_b)
             l_null = null_hinges(br.head, b_enc, a_pos, margin=0.5, subject=subj_b, trial_id=trial_b)
             l_vic = anti_collapse(b_enc)
-            loss = loss + 0.6 * l_clip + 0.35 * l_null + 0.08 * l_vic
+            loss = loss + 1.0 * l_clip + 0.5 * l_null + 0.1 * l_vic
     return loss
 
 
@@ -325,8 +324,13 @@ def _train_parallel_fold(
 
         wav_dim = int(wav_bank_dev.shape[-1])
         model = ParallelMultiFeatureAADNet(wavlm_dim=wav_dim).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=float(weight_decay))
-        sch = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="max", factor=0.5, patience=4, min_lr=1e-5)
+        # Separate optimizers per expert so each branch converges at full H1b LR without cross-branch grad clipping!
+        branch_opts = {
+            n: torch.optim.AdamW(model.branches[n].parameters(), lr=float(lr), weight_decay=float(weight_decay))
+            for n in model.BRANCH_NAMES
+        }
+        gate_opt = torch.optim.AdamW(model.gate.parameters(), lr=float(lr) * 2.0, weight_decay=1e-3)
+        sch = torch.optim.lr_scheduler.ReduceLROnPlateau(branch_opts["gammatone"], mode="max", factor=0.5, patience=4, min_lr=1e-5)
         scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
 
         va_t = torch.from_numpy(va_idx).to(device=device, dtype=torch.long, non_blocking=use_cuda)
@@ -336,10 +340,16 @@ def _train_parallel_fold(
             for k in range(2)
         ]
 
-        best_score = (-1e9, -1e9)
-        best_ep = 0
-        best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        bad = 0
+        # Independent best-state tracking per branch (prevents weak wavlm from early-stopping gammatone!)
+        best_br_score: dict[str, tuple[float, float]] = {n: (-1e9, -1e9) for n in model.BRANCH_NAMES}
+        best_br_ep: dict[str, int] = {n: 0 for n in model.BRANCH_NAMES}
+        best_br_state: dict[str, dict[str, torch.Tensor]] = {
+            n: {k: v.detach().clone() for k, v in model.branches[n].state_dict().items()}
+            for n in model.BRANCH_NAMES
+        }
+        best_gate_score = (-1e9, -1e9)
+        best_gate_state = {k: v.detach().clone() for k, v in model.gate.state_dict().items()}
+        bad_gam = 0
 
         for ep in range(1, int(epochs) + 1):
             model.train()
@@ -361,33 +371,72 @@ def _train_parallel_fold(
                 aw_p = torch.gather(aw, 1, slot_perm.view(bsz, 4, 1, 1).expand_as(aw))
                 yp = inv_perm[torch.arange(bsz, device=device), yb]
 
-                opt.zero_grad(set_to_none=True)
+                for bo in branch_opts.values():
+                    bo.zero_grad(set_to_none=True)
+                gate_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
-                    out = model.forward_detailed(eb.float(), ag_p.float(), aw_p.float(), spk_of_slot=slot_perm, include_train_heads=True)
-                    loss = _multifeature_l3_loss(model, out, yp, yb, subj_dev[b], trial_dev[b])
+                    out = model.forward_detailed(
+                        eb.float(), ag_p.float(), aw_p.float(),
+                        spk_of_slot=slot_perm, include_train_heads=True, detach_for_gate=True,
+                    )
+                    loss_br = _multifeature_l3_loss(model, out, yp, yb, subj_dev[b], trial_dev[b])
+                    loss_gate = F.cross_entropy(out["couple_logits"].float(), yp, label_smoothing=0.05)
+                    loss = loss_br + loss_gate
 
                 scaler.scale(loss).backward()
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(opt)
+                for n, bo in branch_opts.items():
+                    scaler.unscale_(bo)
+                    torch.nn.utils.clip_grad_norm_(model.branches[n].parameters(), 1.0)
+                    scaler.step(bo)
+                scaler.unscale_(gate_opt)
+                torch.nn.utils.clip_grad_norm_(model.gate.parameters(), 1.0)
+                scaler.step(gate_opt)
                 scaler.update()
 
-            v_contrib, _, va_ce = _eval_parallel_val(
-                model, eeg_dev, aud_gam_dev, wav_bank_dev, tid_idx_dev, start_samp_dev, y_dev, va_t, va_perms, use_cuda
-            )
-            sch.step(v_contrib)
-            sc = (round(v_contrib, 5), -va_ce)
-            if sc > best_score:
-                best_score = sc
-                best_ep = ep
-                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                bad = 0
-            else:
-                bad += 1
-                if bad >= int(patience):
-                    break
+            # Evaluate each branch + dynamic gate independently on inner_val
+            model.eval()
+            va_y = y_dev[va_t]
+            br_va_outs: dict[str, list[torch.Tensor]] = {n: [] for n in model.BRANCH_NAMES}
+            dyn_va_outs: list[torch.Tensor] = []
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                for s0 in range(0, va_t.numel(), 128):
+                    idx = va_t[s0 : s0 + 128]
+                    aw = _slice_wavlm_windows_gpu(wav_bank_dev, tid_idx_dev[idx], start_samp_dev[idx])
+                    det = model.forward_detailed(eeg_dev[idx].float(), aud_gam_dev[idx].float(), aw.float(), include_train_heads=False)
+                    dyn_va_outs.append(det["couple_logits"].float())
+                    for n in model.BRANCH_NAMES:
+                        br_va_outs[n].append(det["branch_logits"][n].float())
 
-        model.load_state_dict(best_state)
+            for n in model.BRANCH_NAMES:
+                lg_n = torch.cat(br_va_outs[n], dim=0)
+                acc_n = float((lg_n.argmax(dim=1) == va_y).float().mean().item())
+                ce_n = float(F.cross_entropy(lg_n, va_y).item())
+                sc_n = (round(acc_n, 5), -ce_n)
+                if sc_n > best_br_score[n]:
+                    best_br_score[n] = sc_n
+                    best_br_ep[n] = ep
+                    best_br_state[n] = {k: v.detach().clone() for k, v in model.branches[n].state_dict().items()}
+                    if n == "gammatone":
+                        bad_gam = 0
+                elif n == "gammatone":
+                    bad_gam += 1
+
+            lg_dyn = torch.cat(dyn_va_outs, dim=0)
+            acc_dyn = float((lg_dyn.argmax(dim=1) == va_y).float().mean().item())
+            ce_dyn = float(F.cross_entropy(lg_dyn, va_y).item())
+            sc_dyn = (round(acc_dyn, 5), -ce_dyn)
+            if sc_dyn > best_gate_score:
+                best_gate_score = sc_dyn
+                best_gate_state = {k: v.detach().clone() for k, v in model.gate.state_dict().items()}
+
+            sch.step(best_br_score["gammatone"][0])
+            if bad_gam >= int(patience):
+                break
+
+        for n in model.BRANCH_NAMES:
+            model.branches[n].load_state_dict(best_br_state[n])
+        model.gate.load_state_dict(best_gate_state)
+        best_ep = best_br_ep["gammatone"]
         model.eval()
         te_lg_list, te_alpha_list = [], []
         br_lists: dict[str, list[torch.Tensor]] = {n: [] for n in model.BRANCH_NAMES}
@@ -475,6 +524,12 @@ def main(argv: list[str] | None = None) -> int:
             model_name=args.wavlm_model,
             out_dim=64,
         )
+        # Apply causal 4-8 Hz syllabic modulation bandpass to WavLM features (removes <1 Hz DC drift!)
+        from scipy.signal import butter, sosfilt
+        sos_4_8 = butter(4, [4.0 / 32.0, 8.0 / 32.0], btype="bandpass", output="sos")
+        wav_bp = sosfilt(sos_4_8, wav_bank_np.astype(np.float32), axis=2)
+        wav_sd = wav_bp.std(axis=2, keepdims=True) + 1e-5
+        wav_bank_np = (wav_bp / wav_sd).astype(np.float16)
 
         aud_bkmt = np.ascontiguousarray(np.transpose(aud_np, (0, 1, 3, 2)))
         vram_banks: dict[str, tuple[torch.Tensor, ...]] = {}
