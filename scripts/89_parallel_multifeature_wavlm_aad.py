@@ -55,6 +55,8 @@ from src.preprocessing.wavlm_causal_extractor import (
     causal_linear_resample_50_to_64,
     extract_causal_chunked_features,
 )
+from src.synchronization.clock_alignment import get_audio_device_start_unix
+from src.synchronization.timing_parser import parse_timing_json
 
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
 s88 = importlib.import_module("scripts.88_multilag_onset_aad")
@@ -186,13 +188,18 @@ def build_or_load_wavlm_bank(
         torch.cuda.empty_cache()
 
     # 3. Map each of the 8,000 windows to exact timing-aligned 64 Hz start sample
+    audio_layout = fetch_json_file("metadata/audio_layout.json", repo_id=DEFAULT_REPO_ID, cache_dir=hf_root)
+    attendable = sorted(
+        [spk for spk in audio_layout["speakers"] if spk.get("attendable", True)],
+        key=lambda x: int(x["speaker"]),
+    )[:4]
     pair_offsets: dict[tuple[str, str], np.ndarray] = {}
     for sid, tid in uniq_pairs:
-        t_info = load_timing_json(sid, tid, repo_id=DEFAULT_REPO_ID, cache_dir=hf_root)
+        t_info = parse_timing_json(load_timing_json(sid, tid, repo_id=DEFAULT_REPO_ID, cache_dir=hf_root))
         offs = np.zeros(4, dtype=np.int64)
-        for k in range(4):
-            dev_t0 = t_info.audio_device_t0_unix.get(k + 1, t_info.audio_t0_unix)
-            offs[k] = max(0, int(round((t_info.anchor_unix - dev_t0) * 64.0)))
+        for k, spk in enumerate(attendable):
+            audio_t0, _ = get_audio_device_start_unix(spk.get("device"), t_info)
+            offs[k] = max(0, int(round((t_info.anchor_unix - audio_t0) * 64.0)))
         pair_offsets[(sid, tid)] = offs
 
     win_start_samp = np.zeros((len(subjects_all), 4), dtype=np.int64)
