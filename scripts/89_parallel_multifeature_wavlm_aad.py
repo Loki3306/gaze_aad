@@ -188,7 +188,7 @@ def build_or_load_wavlm_bank(
     # 3. Map each of the 8,000 windows to exact timing-aligned 64 Hz start sample
     pair_offsets: dict[tuple[str, str], np.ndarray] = {}
     for sid, tid in uniq_pairs:
-        t_info = load_timing_json(f"media/timing/subject={sid}/trial={tid}.json", repo_id=DEFAULT_REPO_ID, cache_dir=hf_root)
+        t_info = load_timing_json(sid, tid, repo_id=DEFAULT_REPO_ID, cache_dir=hf_root)
         offs = np.zeros(4, dtype=np.int64)
         for k in range(4):
             dev_t0 = t_info.audio_device_t0_unix.get(k + 1, t_info.audio_t0_unix)
