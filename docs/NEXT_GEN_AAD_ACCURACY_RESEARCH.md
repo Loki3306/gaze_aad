@@ -42,4 +42,15 @@ This document records the research findings and controlled experimental roadmap 
      - `Branch onset_flux`: **`4w_10s=0.3598`**, `4w_30s=0.4294`, `2w_10s=0.5969`, `2w_30s=0.6644` (`alpha=0.394`).
      - `Branch wavlm (raw 0–25 Hz)`: `4w_10s=0.2586`, `2w_10s=0.5118` (`alpha=0.384`) — `<1 Hz` DC drift dominated `2s` Pearson norms while overfitting `train_52` gate confidence.
      - `DYNAMIC FUSED`: `4w_10s=0.3621`, `4w_30s=0.4556`, `2w_10s=0.6062`.
-   - *v2 Fix:* Causal `4–8 Hz` Butterworth bandpass on `wavlm_causal_bank.npz`, independent per-expert `AdamW` + independent best-epoch checkpointing (zero cross-branch interference), and `detach_for_gate=True` on `DynamicFeatureGate`.
+   - *v2 Observed Result (Kaggle T4 x2, 5-fold LOTO, `seed=100`, causal `4–8 Hz` WavLM + isolated per-expert `AdamW` + detached `DynamicFeatureGate`):*
+     - `Branch gammatone`: **`4w_10s=0.3951`**, `4w_30s=0.5069`, `2w_10s=0.6338`, `2w_30s=0.7250` (`avg alpha=0.409`).
+     - `Branch onset_flux`: **`4w_10s=0.3811`**, `4w_30s=0.4681`, `2w_10s=0.6192`, `2w_30s=0.6956` (`avg alpha=0.275`).
+     - `Branch wavlm (4–8 Hz)`: **`4w_10s=0.3000`**, `4w_30s=0.3325`, `2w_10s=0.5383`, `2w_30s=0.5656` (`avg alpha=0.316`) — real above-chance cortical tracking, though weaker than Gammatone/Onset alone on 6-ch EEG.
+     - `DYNAMIC FUSED (1-seed)`: **`4w_10s=0.3987`**, `4w_30s=0.5025`, `2w_10s=0.6360` (beats every individual branch on 10s LOTO; `H1b` 1-seed parity `0.3865–0.4034`, `H1b` 3-seed `0.4144`).
+
+4. **Experiment D — Product-Ready Multi-Horizon (`2s + 5s + 10s`) `Gammatone + Causal Onset` + Multimodal Selector (`src/models/gammatone_onset_aad.py`, `scripts/90_multihorizon_gammatone_onset_aad.py`):**
+   - *Design:* Drops heavy `WavLM` (`95M` params) in favor of ~20k-param `GammatoneOnsetAADNet` (`0.65 * gammatone + 0.35 * causal_onset_flux`, `zero = 0.0e+00`, iOS/real-time ready) + multi-horizon `DynamicCandidateAADNet` (`EEG + Gaze + IMU`) trained jointly across `2s`, `5s`, and `10s`.
+   - *Observed 3-Seed (`42, 100, 2026`) LOTO Result (Kaggle T4 x2, 5-fold):*
+     - **2 s (`128` smp):** EEG-Only `4w=0.2975, 2w=0.5509` | Multimodal (`EEG+Gaze+IMU`) **`4w=0.3736, 2w=0.6218`**
+     - **5 s (`320` smp):** EEG-Only `4w=0.3516, 2w=0.5998` | Multimodal (`EEG+Gaze+IMU`) **`4w=0.4546, 2w=0.7006`**
+     - **10 s (`640` smp):** EEG-Only `4w=0.4125, 2w=0.6539` (beats `H1b` 2-way `0.6495`) | Multimodal (`EEG+Gaze+IMU`) **`4w=0.4948, 2w=0.7344`** (beats `H1b 3-seed + stage2_dynamic_core` `0.4703 / 0.6905` on the same Gaze/IMU cache by **`+2.45 pp` 4-way** and **`+4.39 pp` 2-way**).
