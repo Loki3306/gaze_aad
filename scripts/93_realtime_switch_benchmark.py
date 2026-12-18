@@ -52,6 +52,7 @@ from src.deployment.neural_separator import (
     CausalOverlapNeuralSeparator,
     make_speechbrain_sepformer_fn,
 )
+from src.models.causal_switch_gru import CausalSwitchGRUHead
 from src.models.cross_modal_dynamic_aad import CrossModalDynamicAADNet
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
@@ -63,6 +64,45 @@ s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
 s92 = importlib.import_module("scripts.92_realtime_v2_e2e_benchmark")
 
 _MAESTRO_AZIMUTHS = (-67.5, -22.5, 22.5, 67.5)
+_VALID_ARMS = ("baseline", "v2", "bocpd", "gru")
+_ARM_LABELS = {
+    "baseline": "Baseline (H1b + DynamicCore) ",
+    "v2": "Steady v2 (HMM + CrossModal) ",
+    "bocpd": "Arm 1 (BOCPD + CrossModal)   ",
+    "gru": "Arm 2 (CausalSwitchGRU)      ",
+}
+
+
+def _resolve_arms(arms_arg: str | None, gru_ckpt_dir: Path | None) -> list[str]:
+    if arms_arg is None or not str(arms_arg).strip():
+        arms = ["baseline", "v2", "bocpd"]
+        if gru_ckpt_dir is not None:
+            arms.append("gru")
+        return arms
+    out: list[str] = []
+    for tok in str(arms_arg).split(","):
+        name = tok.strip().lower()
+        if not name:
+            continue
+        if name not in _VALID_ARMS:
+            raise SystemExit(f"Unknown arm {name!r}; valid arms are: {', '.join(_VALID_ARMS)}")
+        if name not in out:
+            out.append(name)
+    if not out:
+        raise SystemExit("At least one arm must be selected via --arms.")
+    return out
+
+
+def _print_switch_table(title: str, arm_summaries: list[tuple[str, dict[str, Any]]]) -> None:
+    print(f"\n=== {title} ===")
+    for name, sm in arm_summaries:
+        print(
+            f"{name} | det={sm['n_switch_detected']}/{sm['n_trials']} | "
+            f"pre_acc={sm['pre_switch_hop_acc']} | post_acc={sm['post_switch_hop_acc']} | "
+            f"det_lat={sm['switch_detect_latency_ms']}ms | reboost_lat={sm['switch_reboost_latency_ms']}ms | "
+            f"pre_sdr={sm['pre_switch_si_sdr_gain_db']}dB | post_sdr={sm['post_switch_si_sdr_gain_db']}dB | "
+            f"aad_p50={sm['aad_p50_ms']}ms"
+        )
 
 
 def _finite_or_none(val: Any) -> float | None:
@@ -244,8 +284,9 @@ def _summarize_switch_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _run_synthetic_smoke(args: argparse.Namespace) -> dict[str, Any]:
-    """Fast local CPU smoke run comparing Baseline vs v2 on a synthetic switch trial."""
+    """Fast local CPU smoke run comparing selected arms on a synthetic switch trial."""
     t0 = time.perf_counter()
+    arms = _resolve_arms(args.arms, args.gru_ckpt_dir)
     smoke_dur = 10.0
     smoke_switch = float(args.t_switch_sec) if float(args.t_switch_sec) < smoke_dur else 5.0
     td = make_synthetic_switch_trial(duration_sec=smoke_dur, t_switch_sec=smoke_switch, seed=42)
@@ -260,98 +301,114 @@ def _run_synthetic_smoke(args: argparse.Namespace) -> dict[str, Any]:
         torch.save(GammatoneOnsetAADNet().state_dict(), go_dir / "gammatone_onset_s42_fold00.pt")
         torch.save(CrossModalDynamicAADNet().state_dict(), cm_dir / "crossmodal_mh_s42_fold0.pt")
 
+        gru_dir = args.gru_ckpt_dir
+        if "gru" in arms and gru_dir is None:
+            gru_dir = tmp_dir / "gru"
+            gru_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(CausalSwitchGRUHead().state_dict(), gru_dir / "gru_sw_s42_fold0.pt")
+
         base_ref = s68.s64.build_h1b_model(n_eeg_ch=6, n_segments=1, audio_n_bands=8).eval()
         base_sel = DynamicCandidateAADNet().eval()
         v2_ref, v2_sel = s92.load_v2_fold_models(fold=0, go_ckpt_dir=go_dir, cm_ckpt_dir=cm_dir, seeds=(42,))
+        gru_m = (
+            s92.load_switch_gru_fold_models(fold=0, gru_ckpt_dir=gru_dir, seeds=(42, 100, 2026))
+            if "gru" in arms and gru_dir is not None
+            else None
+        )
 
         sep_cfg = CausalNeuralSeparatorConfig(
             n_sources=2, input_sr_hz=16000, model_sr_hz=16000, context_sec=0.5, step_sec=0.25
         )
         rec = s80._RecordSepFn(lambda x: np.stack([x * 0.7, x * 0.3], axis=0))
+        recorded_steps: tuple[np.ndarray, ...] | None = None
 
-        base_hops: list[dict[str, Any]] = []
-        base_out = tmp_dir / "baseline"
-        base_res = s71.run_realtime_neural_aad_e2e(
-            ref_model=base_ref,
-            selector=base_sel,
-            separator=CausalOverlapNeuralSeparator(rec, sep_cfg),
-            trial_data=td,
-            out_dir=base_out,
-            n_sources=2,
-            azimuths_deg=td["azimuths_deg"],
-            device="cpu",
-            save_wav=True,
-            window_sec=10.0,
-            fast_lock_min_sec=1.5,
-            on_hop_callback=base_hops.append,
-            data_label="SYNTH_BASELINE_H1B",
-        )
-        base_row = _evaluate_switch_run(
-            meta=meta,
-            td=td,
-            res=base_res,
-            hop_events=base_hops,
-            run_out_dir=base_out,
-            t_switch_sec=float(args.t_switch_sec),
-        )
+        ordered_arms = (["baseline"] + [a for a in arms if a != "baseline"]) if "baseline" in arms else list(arms)
+        arm_rows_map: dict[str, list[dict[str, Any]]] = {}
 
-        v2_hops: list[dict[str, Any]] = []
-        v2_out = tmp_dir / "v2"
-        v2_res = s71.run_realtime_neural_aad_e2e(
-            ref_model=v2_ref,
-            selector=v2_sel,
-            separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(tuple(rec.steps)), sep_cfg),
-            trial_data=td,
-            out_dir=v2_out,
-            n_sources=2,
-            azimuths_deg=td["azimuths_deg"],
-            device="cpu",
-            save_wav=True,
-            window_sec=10.0,
-            fast_lock_min_sec=1.5,
-            on_hop_callback=v2_hops.append,
-            data_label="SYNTH_V2_CROSSMODAL",
-        )
-        v2_row = _evaluate_switch_run(
-            meta=meta,
-            td=td,
-            res=v2_res,
-            hop_events=v2_hops,
-            run_out_dir=v2_out,
-            t_switch_sec=float(args.t_switch_sec),
-        )
+        for idx, arm in enumerate(ordered_arms):
+            hops: list[dict[str, Any]] = []
+            run_out = tmp_dir / arm
+            if idx == 0:
+                sep_fn: Any = rec
+            else:
+                assert recorded_steps is not None
+                sep_fn = s80._ReplaySepFn(recorded_steps)
 
-    rep = {
+            if arm == "baseline":
+                ref_m, sel_m, fm, sg, lbl = base_ref, base_sel, "hmm", None, "SYNTH_BASELINE_H1B"
+            elif arm == "v2":
+                ref_m, sel_m, fm, sg, lbl = v2_ref, v2_sel, "hmm", None, "SYNTH_V2_CROSSMODAL"
+            elif arm == "bocpd":
+                ref_m, sel_m, fm, sg, lbl = v2_ref, v2_sel, "bocpd", None, "SYNTH_BOCPD_CROSSMODAL"
+            else:
+                ref_m, sel_m, fm, sg, lbl = v2_ref, v2_sel, "hmm", gru_m, "SYNTH_GRU_CROSSMODAL"
+
+            res = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref_m,
+                selector=sel_m,
+                separator=CausalOverlapNeuralSeparator(sep_fn, sep_cfg),
+                trial_data=td,
+                out_dir=run_out,
+                n_sources=2,
+                azimuths_deg=td["azimuths_deg"],
+                device="cpu",
+                save_wav=True,
+                window_sec=10.0,
+                fast_lock_min_sec=1.5,
+                on_hop_callback=hops.append,
+                data_label=lbl,
+                filter_mode=fm,
+                switch_gru=sg,
+            )
+            if idx == 0:
+                recorded_steps = tuple(rec.steps)
+            row = _evaluate_switch_run(
+                meta=meta,
+                td=td,
+                res=res,
+                hop_events=hops,
+                run_out_dir=run_out,
+                t_switch_sec=float(args.t_switch_sec),
+            )
+            arm_rows_map[arm] = [row]
+
+    rep: dict[str, Any] = {
         "mode": "synthetic_smoke",
         "t_switch_sec": float(args.t_switch_sec),
-        "baseline": _summarize_switch_arm([base_row]),
-        "v2": _summarize_switch_arm([v2_row]),
-        "baseline_rows": [base_row],
-        "v2_rows": [v2_row],
-        "elapsed_sec": round(time.perf_counter() - t0, 2),
+        "arms": arms,
     }
+    print_arms: list[tuple[str, dict[str, Any]]] = []
+    for arm in arms:
+        sm = _summarize_switch_arm(arm_rows_map[arm])
+        rep[arm] = sm
+        rep[f"{arm}_rows"] = arm_rows_map[arm]
+        print_arms.append((_ARM_LABELS[arm], sm))
+    rep["elapsed_sec"] = round(time.perf_counter() - t0, 2)
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "realtime_switch_benchmark_summary.json").write_text(
         json.dumps(rep, indent=2), encoding="utf-8"
     )
+    _print_switch_table(f"SYNTHETIC SWITCH SMOKE (t_switch={args.t_switch_sec:.1f}s)", print_arms)
     print(json.dumps(rep, indent=2))
     return rep
 
 
 def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Run multi-trial MAESTRO spliced-switch benchmark across GPUs."""
-    missing = [
-        name
-        for name, val in (
-            ("--oof-npz", args.oof_npz),
-            ("--manifest", args.manifest),
-            ("--h1b-dir", args.h1b_dir),
-            ("--selector-dir", args.selector_dir),
-            ("--go-ckpt-dir", args.go_ckpt_dir),
-            ("--cm-ckpt-dir", args.cm_ckpt_dir),
-        )
-        if val is None
+    arms = _resolve_arms(args.arms, args.gru_ckpt_dir)
+    req_args: list[tuple[str, Any]] = [
+        ("--oof-npz", args.oof_npz),
+        ("--manifest", args.manifest),
     ]
+    if "baseline" in arms:
+        req_args.extend([("--h1b-dir", args.h1b_dir), ("--selector-dir", args.selector_dir)])
+    if any(a in arms for a in ("v2", "bocpd", "gru")):
+        req_args.extend([("--go-ckpt-dir", args.go_ckpt_dir), ("--cm-ckpt-dir", args.cm_ckpt_dir)])
+    if "gru" in arms:
+        req_args.append(("--gru-ckpt-dir", args.gru_ckpt_dir))
+
+    missing = [name for name, val in req_args if val is None]
     if missing:
         raise SystemExit(f"Real MAESTRO mode requires: {', '.join(missing)}")
 
@@ -433,22 +490,40 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     n_sw = len(switch_trials)
     recorded_steps: list[tuple[np.ndarray, ...] | None] = [None] * n_sw
-    base_rows: list[dict[str, Any] | None] = [None] * n_sw
-    v2_rows: list[dict[str, Any] | None] = [None] * n_sw
+    arm_rows: dict[str, list[dict[str, Any] | None]] = {arm: [None] * n_sw for arm in arms}
     sep_slots = [(d, None) for d in devices]
 
-    def _base_and_record_job(i: int, dev_str: str, _: Any) -> None:
+    ordered_arms = (["baseline"] + [a for a in arms if a != "baseline"]) if "baseline" in arms else list(arms)
+    pass1_arm = ordered_arms[0]
+    pass2_arms = ordered_arms[1:]
+
+    def _load_arm_models(arm: str, fold: int) -> tuple[Any, Any, str, Any]:
+        if arm == "baseline":
+            ref_m, sel_m = s68._load_fold_models(
+                fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir
+            )
+            return ref_m, sel_m, "hmm", None
+        ref_m, sel_m = s92.load_v2_fold_models(
+            fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir
+        )
+        if arm == "v2":
+            return ref_m, sel_m, "hmm", None
+        if arm == "bocpd":
+            return ref_m, sel_m, "bocpd", None
+        assert args.gru_ckpt_dir is not None
+        gru_m = s92.load_switch_gru_fold_models(fold=fold, gru_ckpt_dir=args.gru_ckpt_dir)
+        return ref_m, sel_m, "hmm", gru_m
+
+    def _pass1_and_record_job(i: int, dev_str: str, _: Any) -> None:
         meta, td = switch_trials[i]
         fold = int(meta["fold"])
         t0 = time.perf_counter()
         if dev_str.startswith("cuda"):
             torch.cuda.set_device(torch.device(dev_str))
-        ref_m, sel_m = s68._load_fold_models(
-            fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir
-        )
+        ref_m, sel_m, fm, gru_m = _load_arm_models(pass1_arm, fold)
         rec = s80._RecordSepFn(sep_fns[dev_str])
         hop_events: list[dict[str, Any]] = []
-        run_out = args.out_dir / "baseline_h1b" / meta["pair_id"]
+        run_out = args.out_dir / f"{pass1_arm}_pass1" / meta["pair_id"]
         res = s71.run_realtime_neural_aad_e2e(
             ref_model=ref_m,
             selector=sel_m,
@@ -462,7 +537,9 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             window_sec=10.0,
             fast_lock_min_sec=1.5,
             on_hop_callback=hop_events.append,
-            data_label="SWITCH_BASELINE_H1B",
+            data_label=f"SWITCH_{pass1_arm.upper()}",
+            filter_mode=fm,
+            switch_gru=gru_m,
         )
         recorded_steps[i] = tuple(rec.steps)
         row = _evaluate_switch_run(
@@ -473,15 +550,15 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             run_out_dir=run_out,
             t_switch_sec=float(args.t_switch_sec),
         )
-        base_rows[i] = row
+        arm_rows[pass1_arm][i] = row
         s80._log(
-            f"Baseline+Sep {i+1:2d}/{n_sw} {meta['pair_id']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
+            f"{_ARM_LABELS[pass1_arm]} {i+1:2d}/{n_sw} {meta['pair_id']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
             f"pre_acc={row['pre_switch_hop_acc']} post_acc={row['post_switch_hop_acc']} "
             f"det={row['switch_detect_latency_ms']}ms reboost={row['switch_reboost_latency_ms']}ms"
         )
 
-    s80._log(f"Pass 1/2: Running Baseline + recording Causal SepFormer across {devices}...")
-    s80._run_jobs_lockfree(n_sw, sep_slots, _base_and_record_job)
+    s80._log(f"Pass 1: Running {pass1_arm} + recording Causal SepFormer across {devices}...")
+    s80._run_jobs_lockfree(n_sw, sep_slots, _pass1_and_record_job)
     del sep_fns
 
     replay_slots = [
@@ -489,84 +566,84 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         for d in devices
     ]
 
-    def _v2_replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
-        meta, td = switch_trials[i]
-        fold = int(meta["fold"])
-        t0 = time.perf_counter()
-        if dev_str.startswith("cuda"):
-            torch.cuda.set_device(torch.device(dev_str))
-        ref_m, sel_m = s92.load_v2_fold_models(
-            fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir
-        )
-        steps = recorded_steps[i]
-        assert steps is not None
-        hop_events: list[dict[str, Any]] = []
-        run_out = args.out_dir / "v2_crossmodal" / meta["pair_id"]
-        use_cuda = dev_str.startswith("cuda")
-        s_ctx = torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()
-        with s_ctx:
-            res = s71.run_realtime_neural_aad_e2e(
-                ref_model=ref_m,
-                selector=sel_m,
-                separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
-                trial_data=td,
-                out_dir=run_out,
-                n_sources=2,
-                azimuths_deg=td["azimuths_deg"],
-                device=dev_str,
-                save_wav=True,
-                window_sec=10.0,
-                fast_lock_min_sec=1.5,
-                on_hop_callback=hop_events.append,
-                data_label="SWITCH_V2_CROSSMODAL",
-            )
-        if use_cuda and stream_obj is not None:
-            stream_obj.synchronize()
-        row = _evaluate_switch_run(
-            meta=meta,
-            td=td,
-            res=res,
-            hop_events=hop_events,
-            run_out_dir=run_out,
-            t_switch_sec=float(args.t_switch_sec),
-        )
-        v2_rows[i] = row
-        s80._log(
-            f"New v2       {i+1:2d}/{n_sw} {meta['pair_id']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
-            f"pre_acc={row['pre_switch_hop_acc']} post_acc={row['post_switch_hop_acc']} "
-            f"det={row['switch_detect_latency_ms']}ms reboost={row['switch_reboost_latency_ms']}ms"
-        )
+    for arm in pass2_arms:
+        def _make_replay_job(arm_name: str):
+            def _replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
+                meta, td = switch_trials[i]
+                fold = int(meta["fold"])
+                t0 = time.perf_counter()
+                if dev_str.startswith("cuda"):
+                    torch.cuda.set_device(torch.device(dev_str))
+                ref_m, sel_m, fm, gru_m = _load_arm_models(arm_name, fold)
+                steps = recorded_steps[i]
+                assert steps is not None
+                hop_events: list[dict[str, Any]] = []
+                run_out = args.out_dir / f"{arm_name}_crossmodal" / meta["pair_id"]
+                use_cuda = dev_str.startswith("cuda")
+                s_ctx = torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()
+                with s_ctx:
+                    res = s71.run_realtime_neural_aad_e2e(
+                        ref_model=ref_m,
+                        selector=sel_m,
+                        separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
+                        trial_data=td,
+                        out_dir=run_out,
+                        n_sources=2,
+                        azimuths_deg=td["azimuths_deg"],
+                        device=dev_str,
+                        save_wav=True,
+                        window_sec=10.0,
+                        fast_lock_min_sec=1.5,
+                        on_hop_callback=hop_events.append,
+                        data_label=f"SWITCH_{arm_name.upper()}",
+                        filter_mode=fm,
+                        switch_gru=gru_m,
+                    )
+                if use_cuda and stream_obj is not None:
+                    stream_obj.synchronize()
+                row = _evaluate_switch_run(
+                    meta=meta,
+                    td=td,
+                    res=res,
+                    hop_events=hop_events,
+                    run_out_dir=run_out,
+                    t_switch_sec=float(args.t_switch_sec),
+                )
+                arm_rows[arm_name][i] = row
+                s80._log(
+                    f"{_ARM_LABELS[arm_name]} {i+1:2d}/{n_sw} {meta['pair_id']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
+                    f"pre_acc={row['pre_switch_hop_acc']} post_acc={row['post_switch_hop_acc']} "
+                    f"det={row['switch_detect_latency_ms']}ms reboost={row['switch_reboost_latency_ms']}ms"
+                )
 
-    s80._log(f"Pass 2/2: Replaying New v2 across {len(replay_slots)} GPU stream slots...")
-    s80._run_jobs_lockfree(n_sw, replay_slots, _v2_replay_job)
+            return _replay_job
 
-    base_clean = [r for r in base_rows if r is not None]
-    v2_clean = [r for r in v2_rows if r is not None]
-    sum_base = _summarize_switch_arm(base_clean)
-    sum_v2 = _summarize_switch_arm(v2_clean)
-    rep = {
+        s80._log(f"Pass 2: Replaying {arm} across {len(replay_slots)} GPU stream slots...")
+        s80._run_jobs_lockfree(n_sw, replay_slots, _make_replay_job(arm))
+
+    rep: dict[str, Any] = {
         "mode": "maestro_spliced",
         "t_switch_sec": float(args.t_switch_sec),
-        "baseline": sum_base,
-        "v2": sum_v2,
-        "baseline_rows": base_clean,
-        "v2_rows": v2_clean,
-        "elapsed_sec": round(time.perf_counter() - t_all, 1),
+        "arms": arms,
     }
+    print_arms: list[tuple[str, dict[str, Any]]] = []
+    for arm in arms:
+        clean = [r for r in arm_rows[arm] if r is not None]
+        sm = _summarize_switch_arm(clean)
+        rep[arm] = sm
+        rep[f"{arm}_rows"] = clean
+        print_arms.append((_ARM_LABELS[arm], sm))
+    rep["elapsed_sec"] = round(time.perf_counter() - t_all, 1)
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "realtime_switch_benchmark_summary.json").write_text(
         json.dumps(rep, indent=2), encoding="utf-8"
     )
 
-    print(f"\n=== REAL-TIME DYNAMIC ATTENTION SWITCH BENCHMARK ({n_sw} PAIRS, t_switch={args.t_switch_sec:.1f}s) ===")
-    for name, sm in (("Baseline (H1b + DynamicCore) ", sum_base), ("New v2 (Gam+Ons + CrossModal)", sum_v2)):
-        print(
-            f"{name} | det={sm['n_switch_detected']}/{sm['n_trials']} | "
-            f"pre_acc={sm['pre_switch_hop_acc']} | post_acc={sm['post_switch_hop_acc']} | "
-            f"det_lat={sm['switch_detect_latency_ms']}ms | reboost_lat={sm['switch_reboost_latency_ms']}ms | "
-            f"pre_sdr={sm['pre_switch_si_sdr_gain_db']}dB | post_sdr={sm['post_switch_si_sdr_gain_db']}dB | "
-            f"aad_p50={sm['aad_p50_ms']}ms"
-        )
+    _print_switch_table(
+        f"REAL-TIME DYNAMIC ATTENTION SWITCH BENCHMARK ({n_sw} PAIRS, t_switch={args.t_switch_sec:.1f}s)",
+        print_arms,
+    )
     return rep
 
 
@@ -580,6 +657,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--selector-dir", type=Path, default=None)
     p.add_argument("--go-ckpt-dir", type=Path, default=None)
     p.add_argument("--cm-ckpt-dir", type=Path, default=None)
+    p.add_argument("--gru-ckpt-dir", type=Path, default=None)
+    p.add_argument(
+        "--arms",
+        type=str,
+        default=None,
+        help="Comma-separated arms to run (default: baseline,v2,bocpd, plus gru if --gru-ckpt-dir is set)",
+    )
     p.add_argument("--n-trials", type=int, default=10)
     p.add_argument("--t-switch-sec", type=float, default=15.0)
     p.add_argument("--crossfade-ms", type=float, default=50.0)

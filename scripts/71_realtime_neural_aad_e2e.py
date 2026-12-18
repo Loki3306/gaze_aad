@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 s67 = importlib.import_module("scripts.67_dynamic_aad_raw_realtime_e2e")
 s70 = importlib.import_module("scripts.70_step1b_2mic_beamformer_e2e")
+from src.data.imu_sequence_builder import FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
 from src.deployment.audio_controller import compute_si_sdr_db
 from src.deployment.audio_renderer import MonoExtractionBoundary, RendererConfig, StreamMixerRenderer
 from src.deployment.audio_source_manager import SourceDetection
@@ -48,6 +49,166 @@ from src.deployment.virtual_mic_array import VirtualArrayConfig, VirtualHeadsetA
 from src.evaluation.melt_telemetry import MELTCollector
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.ref_c_aad import RefCAADModel
+
+_FAST_IDX = {c: i for i, c in enumerate(FAST_CHANNELS)}
+_SLOW_IDX = {c: i for i, c in enumerate(SLOW_CHANNELS)}
+
+
+class _SwitchGRUSelectorAdapter(torch.nn.Module):
+    """Per-hop adapter wrapping `CausalSwitchGRUHead` for `DynamicAADStreamingRuntime`."""
+
+    def __init__(
+        self,
+        *,
+        selector: torch.nn.Module,
+        switch_gru: torch.nn.Module,
+        k_max: int = 4,
+    ) -> None:
+        super().__init__()
+        self.base_selector = selector
+        self.switch_gru = switch_gru
+        self.k_max = int(k_max)
+        self.rel_tcn = None
+        self.imu_rel_tcn = None
+        self.rel_dim = int(getattr(selector, "rel_dim", 14))
+        self.use_switch_head = True
+        self._h_prev: torch.Tensor | None = None
+        self._gaze_hist: deque[tuple[np.ndarray, np.ndarray]] = deque(maxlen=4)
+        self._pending_hop_6: tuple[np.ndarray, ...] | None = None
+
+    def get_temperature(self) -> float:
+        return 1.0
+
+    def reset(self) -> None:
+        self._h_prev = None
+        self._gaze_hist.clear()
+        self._pending_hop_6 = None
+
+    def prepare_hop(
+        self,
+        *,
+        pipe: RawDynamicAADPipeline,
+        end_64: int,
+        detections: list[SourceDetection],
+        has_doa: bool,
+    ) -> None:
+        """Compute the 6 gaze/IMU/DOA per-hop features from the last 0.5s (32 @ 64Hz) buffers."""
+        k_act = min(len(detections), self.k_max)
+        g_dir_32, g_val_32 = pipe.gaze_tracker.read_window(end_64, 32)
+        imu_out = pipe.imu_prep.read_window(end_64, 32)
+        slow_32 = np.nan_to_num(
+            np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        fast_32 = np.nan_to_num(
+            np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        has_imu_b = bool(imu_out["has_imu"])
+        ig_rad = np.nan_to_num(
+            np.deg2rad(
+                fast_32[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]]
+                * float(GYRO_SCALE_DPS)
+            ).astype(np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        iv = (slow_32[:, _SLOW_IDX["sample_valid"]] > 0.5) & has_imu_b
+
+        gaze_cos_05s = np.zeros(self.k_max, dtype=np.float32)
+        imu_turn_05s = np.zeros(self.k_max, dtype=np.float32)
+        q_gaze = np.zeros(self.k_max, dtype=np.float32)
+        q_doa = np.zeros(self.k_max, dtype=np.float32)
+        q_imu = np.zeros(self.k_max, dtype=np.float32)
+
+        if k_act > 0 and has_doa:
+            c_dirs = np.stack(
+                [np.asarray(detections[k].direction, dtype=np.float32) for k in range(k_act)],
+                axis=0,
+            )
+            c_norm = np.linalg.norm(c_dirs, axis=1, keepdims=True)
+            c_dirs = np.where(c_norm > 1e-6, c_dirs / np.maximum(c_norm, 1e-6), 0.0).astype(np.float32)
+
+            gv_f = (g_val_32 > 0.5).astype(np.float32)
+            gv_sum = max(float(gv_f.sum()), 1.0)
+            cos_t = g_dir_32 @ c_dirs.T  # (32, k_act)
+            gaze_cos_05s[:k_act] = ((cos_t * gv_f[:, None]).sum(axis=0) / gv_sum).astype(np.float32)
+            q_gaze[:k_act] = float(gv_f.mean())
+            q_doa[:k_act] = 1.0
+
+            g_cross_d = np.cross(g_dir_32[:, None, :], c_dirs[None, :, :])  # (32, k_act, 3)
+            hm_t = np.einsum("td,tkd->tk", ig_rad, g_cross_d).astype(np.float32)
+            yaw_hm_t = (ig_rad[:, 1:2] * c_dirs[None, :, 0]).astype(np.float32)
+            turn_t = np.where(gv_f[:, None] > 0.5, hm_t, yaw_hm_t)
+            iv_f = iv.astype(np.float32)
+            iv_sum = max(float(iv_f.sum()), 1.0)
+            imu_turn_05s[:k_act] = ((turn_t * iv_f[:, None]).sum(axis=0) / iv_sum).astype(np.float32)
+            q_imu[:k_act] = float(iv_f.mean())
+        elif k_act > 0:
+            iv_f = iv.astype(np.float32)
+            q_imu[:k_act] = float(iv_f.mean())
+
+        self._gaze_hist.append((gaze_cos_05s.copy(), q_gaze.copy()))
+        num = sum(g * w for g, w in self._gaze_hist)
+        den = np.maximum(sum(w for _, w in self._gaze_hist), 1.0)
+        gaze_cos_2s = (num / den).astype(np.float32)
+
+        self._pending_hop_6 = (gaze_cos_05s, gaze_cos_2s, imu_turn_05s, q_gaze, q_doa, q_imu)
+
+    @torch.no_grad()
+    def forward(self, **sel_kwargs: Any) -> dict[str, torch.Tensor]:
+        cand_mask = sel_kwargs.get("cand_mask")
+        ea_logits = sel_kwargs.get("ea_logits")
+        ea_logits_mh = sel_kwargs.get("ea_logits_mh")
+
+        if cand_mask is not None:
+            bsz, k_max = cand_mask.shape
+            out_dev = cand_mask.device
+        elif ea_logits is not None:
+            bsz, k_max = ea_logits.shape
+            out_dev = ea_logits.device
+        else:
+            bsz, k_max = 1, self.k_max
+            out_dev = torch.device("cpu")
+
+        x_bkd = torch.zeros((bsz, k_max, 9), dtype=torch.float32, device=out_dev)
+        if ea_logits_mh is not None and ea_logits_mh.shape[-1] >= 3:
+            k_use = min(k_max, ea_logits_mh.shape[1])
+            x_bkd[:, :k_use, 0:3] = ea_logits_mh[:, :k_use, :3].to(device=out_dev, dtype=torch.float32)
+        elif ea_logits is not None:
+            k_use = min(k_max, ea_logits.shape[1])
+            x_bkd[:, :k_use, 0:3] = ea_logits[:, :k_use].unsqueeze(-1).expand(bsz, k_use, 3).to(
+                device=out_dev, dtype=torch.float32
+            )
+
+        if self._pending_hop_6 is not None:
+            hop6_np = np.stack(self._pending_hop_6, axis=-1)[:k_max]  # (k_max, 6)
+            x_bkd[:, : hop6_np.shape[0], 3:9] = (
+                torch.from_numpy(hop6_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, 6)
+            )
+
+        try:
+            gru_dev = next(self.switch_gru.parameters()).device
+        except StopIteration:
+            gru_dev = out_dev
+
+        mask_arg = cand_mask.to(device=gru_dev) if cand_mask is not None else None
+        out, h_next = self.switch_gru.step(x_bkd.to(device=gru_dev), self._h_prev, cand_mask=mask_arg)
+        self._h_prev = h_next
+        probs = out["probs"].to(device=out_dev)
+        zeros = torch.zeros_like(probs)
+        return {
+            "logits": out["logits"].to(device=out_dev),
+            "probs": probs,
+            "switch_prob": out["switch_prob"].to(device=out_dev),
+            "alpha_gaze": zeros,
+            "alpha_imu": zeros,
+        }
 
 
 def _match_sep_streams_to_doa(
@@ -195,6 +356,8 @@ def run_realtime_neural_aad_e2e(
     window_sec: float = 10.0,
     fast_lock_min_sec: float | None = None,
     controller_cfg_overrides: dict[str, Any] | None = None,
+    filter_mode: str = "hmm",
+    switch_gru: torch.nn.Module | None = None,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -246,7 +409,7 @@ def run_realtime_neural_aad_e2e(
     cfg = DynamicAADRuntimeConfig(
         k_max=4,
         hop_sec=hop_sec,
-        filter_mode="ema",
+        filter_mode=str(filter_mode),
         controller_mode="A_conf",
         sample_rate_hz=16000,
         mix_reference_k=1.0,
@@ -254,7 +417,13 @@ def run_realtime_neural_aad_e2e(
         ema_tau_sec=0.75,
         controller_cfg_overrides=ctrl_overrides,
     )
-    runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
+    eff_selector: torch.nn.Module = selector
+    gru_adapter: _SwitchGRUSelectorAdapter | None = None
+    if switch_gru is not None:
+        gru_adapter = _SwitchGRUSelectorAdapter(selector=selector, switch_gru=switch_gru, k_max=int(cfg.k_max))
+        gru_adapter.reset()
+        eff_selector = gru_adapter
+    runtime = DynamicAADStreamingRuntime(eff_selector, cfg=cfg, melt=melt, device="cpu")
     win_smp = max(32, int(round(float(window_sec) * 64.0)))
     pipe = RawDynamicAADPipeline(
         ref_model=ref_model,
@@ -398,6 +567,21 @@ def run_realtime_neural_aad_e2e(
                     ]
                     step_has_doa = True
                     gaze_imu_active = True
+
+            if gru_adapter is not None:
+                avail_64 = min(pipe.eeg_ring.total_written, *(r.total_written for r in pipe.aud_rings))
+                min_samples = (
+                    pipe.window_samples
+                    if pipe.fast_lock_min_samples is None
+                    else min(pipe.window_samples, pipe.fast_lock_min_samples)
+                )
+                if avail_64 >= min_samples:
+                    gru_adapter.prepare_hop(
+                        pipe=pipe,
+                        end_64=int(avail_64),
+                        detections=step_dets,
+                        has_doa=bool(step_has_doa),
+                    )
 
             t_aad0 = time.perf_counter()
             res = pipe.step_if_ready(

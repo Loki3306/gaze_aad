@@ -387,10 +387,111 @@ class TestRealtimeSwitchBenchmarkScript(unittest.TestCase):
                 "aad_p99_ms",
                 "sep_p50_ms",
             }
-            for arm in ("baseline", "v2"):
+            for arm in ("baseline", "v2", "bocpd"):
                 self.assertEqual(rep[arm]["n_trials"], 1)
                 self.assertTrue(expected_arm_keys.issubset(rep[arm].keys()))
                 self.assertEqual(len(rep[f"{arm}_rows"]), 1)
+
+    def test_synthetic_smoke_all_four_arms_with_gru_ckpt(self) -> None:
+        import torch
+        from src.models.causal_switch_gru import CausalSwitchGRUHead
+
+        script_path = REPO_ROOT / "scripts" / "93_realtime_switch_benchmark.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            gru_dir = tmp_dir / "gru_ckpts"
+            gru_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(CausalSwitchGRUHead().state_dict(), gru_dir / "gru_sw_s42_fold0.pt")
+
+            out_dir = tmp_dir / "switch_smoke_all_arms"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--synthetic-smoke",
+                    "--arms",
+                    "baseline,v2,bocpd,gru",
+                    "--gru-ckpt-dir",
+                    str(gru_dir),
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Script 93 failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            rep = json.loads((out_dir / "realtime_switch_benchmark_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["arms"], ["baseline", "v2", "bocpd", "gru"])
+            for arm in ("baseline", "v2", "bocpd", "gru"):
+                self.assertEqual(rep[arm]["n_trials"], 1)
+                self.assertEqual(len(rep[f"{arm}_rows"]), 1)
+
+    def test_s71_switch_gru_adapter_reset_and_bocpd(self) -> None:
+        import importlib
+        import torch
+        from src.deployment.neural_separator import CausalNeuralSeparatorConfig, CausalOverlapNeuralSeparator
+        from src.models.causal_switch_gru import CausalSwitchGRUHead
+        from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+        from src.models.ref_c_aad import RefCAADModel
+
+        s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+        td = make_synthetic_switch_trial(duration_sec=6.0, t_switch_sec=3.0, seed=7)
+        ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
+        sel = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True).eval()
+        gru = CausalSwitchGRUHead().eval()
+        sep_cfg = CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=16000, context_sec=0.5, step_sec=0.25)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res_bocpd = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref,
+                selector=sel,
+                separator=CausalOverlapNeuralSeparator(lambda x: np.stack([x * 0.7, x * 0.3], axis=0), sep_cfg),
+                trial_data=td,
+                out_dir=Path(tmp) / "bocpd",
+                n_sources=2,
+                azimuths_deg=td["azimuths_deg"],
+                device="cpu",
+                save_wav=False,
+                window_sec=10.0,
+                fast_lock_min_sec=1.5,
+                filter_mode="bocpd",
+            )
+            self.assertGreater(res_bocpd["n_active_hops"], 0)
+
+            res_gru = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref,
+                selector=sel,
+                separator=CausalOverlapNeuralSeparator(lambda x: np.stack([x * 0.7, x * 0.3], axis=0), sep_cfg),
+                trial_data=td,
+                out_dir=Path(tmp) / "gru",
+                n_sources=2,
+                azimuths_deg=td["azimuths_deg"],
+                device="cpu",
+                save_wav=False,
+                window_sec=10.0,
+                fast_lock_min_sec=1.5,
+                filter_mode="hmm",
+                switch_gru=gru,
+            )
+            self.assertGreater(res_gru["n_active_hops"], 0)
+
+            adapter = s71._SwitchGRUSelectorAdapter(selector=sel, switch_gru=gru, k_max=4)
+            x_out = adapter(
+                ea_logits=torch.zeros((1, 4)),
+                ea_logits_mh=torch.zeros((1, 4, 3)),
+                cand_mask=torch.tensor([[True, True, False, False]]),
+            )
+            self.assertIn("switch_prob", x_out)
+            self.assertIsNotNone(adapter._h_prev)
+            adapter.reset()
+            self.assertIsNone(adapter._h_prev)
+            self.assertEqual(len(adapter._gaze_hist), 0)
 
 
 if __name__ == "__main__":

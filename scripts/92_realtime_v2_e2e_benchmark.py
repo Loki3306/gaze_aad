@@ -44,6 +44,7 @@ from src.deployment.neural_separator import (
     CausalOverlapNeuralSeparator,
     make_speechbrain_sepformer_fn,
 )
+from src.models.causal_switch_gru import CausalSwitchGRUHead
 from src.models.cross_modal_dynamic_aad import CrossModalDynamicAADNet
 from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
 
@@ -161,6 +162,54 @@ def load_v2_fold_models(
     return _GammatoneOnsetEnsemble(go_models), _CrossModalEnsemble(cm_models)
 
 
+class _SwitchGRUEnsemble(nn.Module):
+    """3-seed `CausalSwitchGRUHead` ensemble exposing `step(...)`."""
+
+    def __init__(self, models: list[CausalSwitchGRUHead]) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+
+    @torch.no_grad()
+    def step(
+        self,
+        x_bkd: torch.Tensor,
+        h_prev: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        outs: list[dict[str, torch.Tensor]] = []
+        h_nexts: list[torch.Tensor] = []
+        for idx, m in enumerate(self.models):
+            h_i = h_prev[idx] if h_prev is not None else None
+            out_i, h_next_i = m.step(x_bkd, h_i, cand_mask=cand_mask)
+            outs.append(out_i)
+            h_nexts.append(h_next_i)
+        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
+        probs = F.softmax(logits, dim=-1)
+        if cand_mask is not None:
+            probs = probs * cand_mask.to(probs.device, probs.dtype)
+        switch_prob = torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0)
+        return {"logits": logits, "probs": probs, "switch_prob": switch_prob}, torch.stack(h_nexts, dim=0)
+
+
+def load_switch_gru_fold_models(
+    *,
+    fold: int,
+    gru_ckpt_dir: Path,
+    seeds: tuple[int, ...] = (42, 100, 2026),
+) -> nn.Module:
+    gru_models: list[CausalSwitchGRUHead] = []
+    for sv in seeds:
+        p_gru = gru_ckpt_dir / f"gru_sw_s{sv}_fold{fold}.pt"
+        if p_gru.is_file():
+            m = CausalSwitchGRUHead()
+            m.load_state_dict(torch.load(str(p_gru), map_location="cpu", weights_only=True))
+            m.eval()
+            gru_models.append(m)
+    if not gru_models:
+        raise FileNotFoundError(f"No CausalSwitchGRUHead checkpoints found for fold {fold} in {gru_ckpt_dir}")
+    return _SwitchGRUEnsemble(gru_models)
+
+
 def make_row(tr: dict[str, Any], res: dict[str, Any], aad_ms_log: list[float]) -> dict[str, Any]:
     """Extract normalized real-time metrics row from `s71.run_realtime_neural_aad_e2e` summary."""
     sep_p50 = float(res["separator_step_ms_p50"])
@@ -213,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--selector-dir", type=Path, required=True)
     p.add_argument("--go-ckpt-dir", type=Path, required=True)
     p.add_argument("--cm-ckpt-dir", type=Path, required=True)
+    p.add_argument("--bocpd", action="store_true", help="Also benchmark Arm 1 (CausalBOCPDAttentionFilter)")
+    p.add_argument("--gru-ckpt-dir", type=Path, default=None, help="Optional CausalSwitchGRUHead checkpoint dir (Arm 2)")
     p.add_argument("--n-trials", type=int, default=10)
     p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "realtime_v2_e2e")
     args = p.parse_args(argv)
@@ -293,7 +344,6 @@ def main(argv: list[str] | None = None) -> int:
         n_tr = len(picked)
         recorded_steps: list[tuple[np.ndarray, ...] | None] = [None] * n_tr
         base_rows: list[dict[str, Any] | None] = [None] * n_tr
-        v2_rows: list[dict[str, Any] | None] = [None] * n_tr
         sep_slots = [(d, None) for d in devices]
 
         def _base_and_record_job(i: int, dev_str: str, _: Any) -> None:
@@ -332,58 +382,92 @@ def main(argv: list[str] | None = None) -> int:
         s80._run_jobs_lockfree(n_tr, sep_slots, _base_and_record_job)
         del sep_fns
 
-        # 2. Pass 2: Replay exact same separated streams through New v2 across GPUs (1 slot/GPU avoids CPU contention)
+        # 2. Pass 2: Replay exact same separated streams across v2 (and optional Arm 1 bocpd / Arm 2 gru)
         replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices]
 
-        def _v2_replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
-            tr, td = picked[i]
-            fold = int(tr["fold"])
-            t0 = time.perf_counter()
-            if dev_str.startswith("cuda"):
-                torch.cuda.set_device(torch.device(dev_str))
-            ref_m, sel_m = load_v2_fold_models(fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir)
-            steps = recorded_steps[i]
-            assert steps is not None
-            aad_ms_log: list[float] = []
-            use_cuda = dev_str.startswith("cuda")
-            s_ctx = torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()
-            with s_ctx:
-                res = s71.run_realtime_neural_aad_e2e(
-                    ref_model=ref_m,
-                    selector=sel_m,
-                    separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
-                    trial_data=td,
-                    out_dir=args.out_dir / "v2_crossmodal" / f"{tr['subject_str']}_{tr['trial_str']}",
-                    n_sources=2,
-                    azimuths_deg=td["azimuths_deg"],
-                    device=dev_str,
-                    save_wav=False,
-                    window_sec=10.0,
-                    fast_lock_min_sec=1.5,
-                    on_hop_callback=lambda ev: aad_ms_log.append(float(ev.get("aad_hop_ms", 0.0))),
-                    data_label="V2_CROSSMODAL",
-                )
-            if use_cuda and stream_obj is not None:
-                stream_obj.synchronize()
-            row = make_row(tr, res, aad_ms_log)
-            v2_rows[i] = row
-            s80._log(
-                f"New v2       {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
-                f"hop_acc={row['hop_acc_vs_target']:.3f} boost={row['first_boost_t_ms']} post={row['si_sdr_gain_post_boost_db']:+.2f}dB"
-            )
+        replay_arms: list[tuple[str, str, str, bool]] = [
+            ("v2", "New v2 (Gam+Ons + CrossModal)", "hmm", False),
+        ]
+        if args.bocpd:
+            replay_arms.append(("bocpd", "Arm 1 (BOCPD + CrossModal)   ", "bocpd", False))
+        if args.gru_ckpt_dir is not None:
+            replay_arms.append(("gru", "Arm 2 (CausalSwitchGRU)      ", "hmm", True))
 
-        s80._log(f"Pass 2/2: Replaying New v2 across {len(replay_slots)} GPU stream slots...")
-        s80._run_jobs_lockfree(n_tr, replay_slots, _v2_replay_job)
+        arm_rows: dict[str, list[dict[str, Any] | None]] = {
+            arm_key: [None] * n_tr for arm_key, _, _, _ in replay_arms
+        }
+
+        for arm_key, arm_label, arm_filter_mode, use_gru in replay_arms:
+            def _make_replay_job(ak: str, al: str, fm: str, ug: bool):
+                def _replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
+                    tr, td = picked[i]
+                    fold = int(tr["fold"])
+                    t0 = time.perf_counter()
+                    if dev_str.startswith("cuda"):
+                        torch.cuda.set_device(torch.device(dev_str))
+                    ref_m, sel_m = load_v2_fold_models(
+                        fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir
+                    )
+                    gru_m = (
+                        load_switch_gru_fold_models(fold=fold, gru_ckpt_dir=args.gru_ckpt_dir)
+                        if ug and args.gru_ckpt_dir is not None
+                        else None
+                    )
+                    steps = recorded_steps[i]
+                    assert steps is not None
+                    aad_ms_log: list[float] = []
+                    use_cuda = dev_str.startswith("cuda")
+                    s_ctx = torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()
+                    with s_ctx:
+                        res = s71.run_realtime_neural_aad_e2e(
+                            ref_model=ref_m,
+                            selector=sel_m,
+                            separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
+                            trial_data=td,
+                            out_dir=args.out_dir / f"{ak}_crossmodal" / f"{tr['subject_str']}_{tr['trial_str']}",
+                            n_sources=2,
+                            azimuths_deg=td["azimuths_deg"],
+                            device=dev_str,
+                            save_wav=False,
+                            window_sec=10.0,
+                            fast_lock_min_sec=1.5,
+                            on_hop_callback=lambda ev: aad_ms_log.append(float(ev.get("aad_hop_ms", 0.0))),
+                            data_label=f"{ak.upper()}_CROSSMODAL",
+                            filter_mode=fm,
+                            switch_gru=gru_m,
+                        )
+                    if use_cuda and stream_obj is not None:
+                        stream_obj.synchronize()
+                    row = make_row(tr, res, aad_ms_log)
+                    arm_rows[ak][i] = row
+                    s80._log(
+                        f"{al} {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
+                        f"hop_acc={row['hop_acc_vs_target']:.3f} boost={row['first_boost_t_ms']} post={row['si_sdr_gain_post_boost_db']:+.2f}dB"
+                    )
+
+                return _replay_job
+
+            s80._log(f"Pass 2: Replaying {arm_key} across {len(replay_slots)} GPU stream slots...")
+            s80._run_jobs_lockfree(n_tr, replay_slots, _make_replay_job(arm_key, arm_label, arm_filter_mode, use_gru))
 
         base_clean = [r for r in base_rows if r is not None]
-        v2_clean = [r for r in v2_rows if r is not None]
         sum_base = _summarize_arm(base_clean)
-        sum_v2 = _summarize_arm(v2_clean)
-        rep = {"baseline": sum_base, "v2": sum_v2, "baseline_rows": base_clean, "v2_rows": v2_clean, "elapsed_sec": round(time.perf_counter() - t_all, 1)}
+        rep: dict[str, Any] = {
+            "baseline": sum_base,
+            "baseline_rows": base_clean,
+        }
+        print_arms: list[tuple[str, dict[str, Any]]] = [("Baseline (H1b + DynamicCore) ", sum_base)]
+        for arm_key, arm_label, _, _ in replay_arms:
+            clean = [r for r in arm_rows[arm_key] if r is not None]
+            sm = _summarize_arm(clean)
+            rep[arm_key] = sm
+            rep[f"{arm_key}_rows"] = clean
+            print_arms.append((arm_label, sm))
+        rep["elapsed_sec"] = round(time.perf_counter() - t_all, 1)
         (args.out_dir / "realtime_v2_e2e_summary.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
 
         print(f"\n=== REAL-TIME E2E 2-SPEAKER BENCHMARK ({n_tr} TRIALS, RAW EEG+GAZE+IMU+AUDIO) ===")
-        for name, sm in (("Baseline (H1b + DynamicCore) ", sum_base), ("New v2 (Gam+Ons + CrossModal)", sum_v2)):
+        for name, sm in print_arms:
             print(
                 f"{name} | boosted={sm['n_boosted']}/{sm['n_trials']} | hop_acc={sm['hop_acc_mean']:.4f} | "
                 f"first_boost={sm['first_boost_mean_ms']:.0f}ms | seg_1s={sm['seg_1s_gain_mean_db']:+.2f}dB | "
