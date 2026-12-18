@@ -271,6 +271,27 @@ def _extract_sep_gain_db(ev: dict[str, Any], speaker_key: str = "sep_1") -> floa
     return float("nan")
 
 
+def _lag_aligned_si_sdr_db(est: np.ndarray, ref: np.ndarray, max_lag: int = 12000) -> float:
+    """SI-SDR after compensating causal output delay d in [0, max_lag] samples."""
+    e = np.asarray(est, dtype=np.float64)
+    r = np.asarray(ref, dtype=np.float64)
+    n = min(len(e), len(r))
+    if n <= 2 * 512:
+        return compute_si_sdr_db(e[:n], r[:n])
+    from scipy.signal import fftconvolve
+
+    lag_lim = int(min(max_lag, n // 4))
+    if lag_lim <= 0:
+        return compute_si_sdr_db(e[:n], r[:n])
+    s_len = int(min(n - lag_lim, 128000))
+    r_sl = r[:s_len] - np.mean(r[:s_len])
+    e_sl = e[: s_len + lag_lim] - np.mean(e[: s_len + lag_lim])
+    xc = fftconvolve(e_sl, r_sl[::-1], mode="valid")
+    xc_win = np.abs(xc[: lag_lim + 1])
+    best_lag = 0 if xc_win[0] >= 0.999999 * float(np.max(xc_win)) else int(np.argmax(xc_win))
+    return compute_si_sdr_db(e[best_lag:n], r[: n - best_lag])
+
+
 def infer_pre_post_target_speakers(
     sep_streams: np.ndarray,
     tgt0_audio: np.ndarray,
@@ -290,13 +311,13 @@ def infer_pre_post_target_speakers(
     n_src = sep.shape[0]
     pre_idx = 0
     if sw_idx >= 2:
-        pre_sdrs = [compute_si_sdr_db(sep[k, :sw_idx], tgt0[:sw_idx]) for k in range(n_src)]
+        pre_sdrs = [_lag_aligned_si_sdr_db(sep[k, :sw_idx], tgt0[:sw_idx]) for k in range(n_src)]
         pre_idx = int(np.argmax(pre_sdrs))
 
     post_idx = 1 if n_src > 1 else 0
     if n_common - sw_idx >= 2:
         post_sdrs = [
-            compute_si_sdr_db(sep[k, sw_idx:n_common], tgt1[sw_idx:n_common])
+            _lag_aligned_si_sdr_db(sep[k, sw_idx:n_common], tgt1[sw_idx:n_common])
             for k in range(n_src)
         ]
         post_idx = int(np.argmax(post_sdrs))
@@ -365,16 +386,16 @@ def compute_switch_metrics(
 
     if sw_idx >= 2:
         pre_switch_si_sdr_gain_db = float(
-            compute_si_sdr_db(enh[:sw_idx], tgt0[:sw_idx])
-            - compute_si_sdr_db(raw[:sw_idx], tgt0[:sw_idx])
+            _lag_aligned_si_sdr_db(enh[:sw_idx], tgt0[:sw_idx])
+            - _lag_aligned_si_sdr_db(raw[:sw_idx], tgt0[:sw_idx])
         )
     else:
         pre_switch_si_sdr_gain_db = float("nan")
 
     if n_common - sw_idx >= 2:
         post_switch_si_sdr_gain_db = float(
-            compute_si_sdr_db(enh[sw_idx:n_common], tgt1[sw_idx:n_common])
-            - compute_si_sdr_db(raw[sw_idx:n_common], tgt1[sw_idx:n_common])
+            _lag_aligned_si_sdr_db(enh[sw_idx:n_common], tgt1[sw_idx:n_common])
+            - _lag_aligned_si_sdr_db(raw[sw_idx:n_common], tgt1[sw_idx:n_common])
         )
     else:
         post_switch_si_sdr_gain_db = float("nan")

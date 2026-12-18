@@ -228,6 +228,47 @@ class TestAttentionSwitchSim(unittest.TestCase):
         self.assertAlmostEqual(metrics["switch_detect_latency_ms"], 250.0, places=6)
         self.assertAlmostEqual(metrics["switch_reboost_latency_ms"], 500.0, places=6)
 
+    def test_lag_aligned_infer_and_sisdr_with_separator_delay(self) -> None:
+        sr = 16000
+        n = 4 * sr
+        sw_idx = 2 * sr
+        delay = 4800  # 300 ms causal separator delay
+        rng = np.random.default_rng(7)
+        tgt0 = rng.standard_normal(n)
+        tgt1 = rng.standard_normal(n)
+        # Delayed separated streams with inverted permutation: sep_0=tgt1, sep_1=tgt0
+        sep0 = np.concatenate([np.zeros(delay), tgt1[:-delay]])
+        sep1 = np.concatenate([np.zeros(delay), tgt0[:-delay]])
+        sep_streams = np.stack([sep0, sep1], axis=0)
+
+        pre_spk, post_spk = infer_pre_post_target_speakers(
+            sep_streams=sep_streams,
+            tgt0_audio=tgt0,
+            tgt1_audio=tgt1,
+            t_switch_ms=2000.0,
+            sr_hz=sr,
+        )
+        self.assertEqual((pre_spk, post_spk), ("sep_1", "sep_0"))
+
+        enh = np.concatenate([sep1[:sw_idx], sep0[sw_idx:]])
+        metrics = compute_switch_metrics(
+            hop_events=[
+                {"t_ms": 1500.0, "chosen_speaker": "sep_1", "gains_db": {"sep_0": -10.0, "sep_1": 4.0}},
+                {"t_ms": 2250.0, "chosen_speaker": "sep_0", "gains_db": {"sep_0": 4.0, "sep_1": -10.0}},
+                {"t_ms": 2500.0, "chosen_speaker": "sep_0", "gains_db": {"sep_0": 4.0, "sep_1": -10.0}},
+            ],
+            raw_audio=tgt0 + tgt1,
+            enh_audio=enh,
+            tgt0_audio=tgt0,
+            tgt1_audio=tgt1,
+            t_switch_ms=2000.0,
+            sr_hz=sr,
+            pre_target_speaker=pre_spk,
+            post_target_speaker=post_spk,
+        )
+        self.assertGreater(metrics["pre_switch_si_sdr_gain_db"], 10.0)
+        self.assertGreater(metrics["post_switch_si_sdr_gain_db"], 10.0)
+
 
 class TestRealtimeSwitchBenchmarkScript(unittest.TestCase):
     def test_synthetic_smoke_e2e_cli(self) -> None:

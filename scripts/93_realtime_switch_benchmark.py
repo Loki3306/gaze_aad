@@ -487,7 +487,6 @@ def _run_maestro_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     replay_slots = [
         (d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None)
         for d in devices
-        for _ in range(2)
     ]
 
     def _v2_replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
