@@ -69,6 +69,18 @@ class CrossModalDynamicAADNet(nn.Module):
         nn.init.zeros_(self.res_head.weight)
         nn.init.zeros_(self.res_head.bias)
 
+    @property
+    def rel_tcn(self) -> nn.Module | None:
+        return self.base.rel_tcn
+
+    @property
+    def imu_rel_tcn(self) -> nn.Module | None:
+        return self.base.imu_rel_tcn
+
+    @property
+    def rel_dim(self) -> int:
+        return int(self.base.rel_dim)
+
     def forward(
         self,
         *,
@@ -103,10 +115,12 @@ class CrossModalDynamicAADNet(nn.Module):
         s_gaze_g = out["alpha_gaze"] * out["s_gaze"]
         s_imu_g = out["alpha_imu"] * out["s_imu"]
 
-        # Permutation-invariant EA sharpness + head motion descriptors
+        # Permutation-invariant EA sharpness + head motion descriptors (active slots only)
+        n_act = maskf.sum(dim=1, keepdim=True).clamp(min=1.0)
         ea_sorted, _ = torch.sort(s_ea.masked_fill(~mask, -1e4), dim=1, descending=True)
         ea_margin = (ea_sorted[:, 0] - ea_sorted[:, 1]).clamp(min=0.0).unsqueeze(1).expand(bsz, n_cand)
-        ea_std = s_ea.std(dim=1, unbiased=False, keepdim=True).expand(bsz, n_cand)
+        ea_mean = (s_ea * maskf).sum(dim=1, keepdim=True) / n_act
+        ea_std = torch.sqrt((((s_ea - ea_mean) ** 2) * maskf).sum(dim=1, keepdim=True) / n_act + 1e-8).expand(bsz, n_cand)
         q_gaze = rel_feats[:, :, 11].clamp(0.0, 1.0)
         q_doa = rel_feats[:, :, 12].clamp(0.0, 1.0)
         q_imu = rel_feats[:, :, 13].clamp(0.0, 1.0)

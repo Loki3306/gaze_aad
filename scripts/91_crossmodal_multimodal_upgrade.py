@@ -194,7 +194,18 @@ def _train_cm_fold(
             perm = tr_t[torch.randperm(n_tr, generator=gen, device=device)]
             for s0 in range(0, n_tr, batch_size):
                 b = perm[s0 : s0 + batch_size]
+                bsz = b.numel()
                 t_h = int(rng_ep.choice(HORIZONS_64HZ, p=HORIZON_PROBS))
+                yb = y_dev[b]
+                # Train on K in {2, 3, 4} so set_attn & ea_gate generalize to 2-speaker real-time cand_mask
+                cand_mask = None
+                if rng_ep.random() < 0.5:
+                    k_keep = int(rng_ep.choice([2, 3]))
+                    scores = torch.rand((bsz, 4), generator=gen, device=device)
+                    scores[torch.arange(bsz, device=device), yb] = 2.0  # always keep true target active
+                    topk_idx = torch.topk(scores, k=k_keep, dim=1).indices
+                    cand_mask = torch.zeros((bsz, 4), dtype=torch.bool, device=device)
+                    cand_mask.scatter_(1, topk_idx, True)
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
                     out = model(
@@ -205,9 +216,10 @@ def _train_cm_fold(
                         imu_slow=imu_s_dev[b, :t_h].float(),
                         imu_fast=imu_f_dev[b, :t_h].float(),
                         has_imu=has_imu_dev[b],
+                        cand_mask=cand_mask,
                     )
                     lg = out["logits"].float()
-                    loss = F.cross_entropy(lg, y_dev[b], label_smoothing=0.03) + 0.25 * _pairwise_margin_loss(lg, y_dev[b])
+                    loss = F.cross_entropy(lg, yb, label_smoothing=0.03) + 0.25 * _pairwise_margin_loss(lg, yb)
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

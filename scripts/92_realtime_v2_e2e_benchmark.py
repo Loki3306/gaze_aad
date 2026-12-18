@@ -73,6 +73,18 @@ class _CrossModalEnsemble(nn.Module):
         super().__init__()
         self.models = nn.ModuleList(models)
 
+    @property
+    def rel_tcn(self) -> nn.Module | None:
+        return self.models[0].rel_tcn if len(self.models) > 0 else None
+
+    @property
+    def imu_rel_tcn(self) -> nn.Module | None:
+        return self.models[0].imu_rel_tcn if len(self.models) > 0 else None
+
+    @property
+    def rel_dim(self) -> int:
+        return self.models[0].rel_dim if len(self.models) > 0 else 14
+
     @torch.no_grad()
     def forward(self, **kwargs: Any) -> dict[str, torch.Tensor]:
         outs = [m(**kwargs) for m in self.models]
@@ -295,8 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         s80._run_jobs_lockfree(n_tr, sep_slots, _base_and_record_job)
         del sep_fns
 
-        # 2. Pass 2: Replay exact same separated streams through New v2 across multi-GPU streams
-        replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices for _ in range(2)]
+        # 2. Pass 2: Replay exact same separated streams through New v2 across GPUs (1 slot/GPU avoids CPU contention)
+        replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices]
 
         def _v2_replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
             tr, td = picked[i]
