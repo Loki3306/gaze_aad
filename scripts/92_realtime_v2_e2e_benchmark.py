@@ -65,6 +65,18 @@ class _GammatoneOnsetEnsemble(nn.Module):
         outs = [m.forward_candidate_coupling(eeg_btc, audio) for m in self.models]
         return torch.stack(outs, dim=0).mean(dim=0)
 
+    @torch.no_grad()
+    def forward_multihorizon_coupling(
+        self,
+        eeg_btc: torch.Tensor,
+        audio: list[torch.Tensor],
+        horizons_64hz: tuple[int, ...] = (128, 320, 640),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pairs = [m.forward_multihorizon_coupling(eeg_btc, audio, horizons_64hz=horizons_64hz) for m in self.models]
+        s_full = torch.stack([p[0] for p in pairs], dim=0).mean(dim=0)
+        s_mh = torch.stack([p[1] for p in pairs], dim=0).mean(dim=0)
+        return s_full, s_mh
+
 
 class _CrossModalEnsemble(nn.Module):
     """3-seed `CrossModalDynamicAADNet` ensemble drop-in for `DynamicAADStreamingRuntime`."""
@@ -85,6 +97,10 @@ class _CrossModalEnsemble(nn.Module):
     def rel_dim(self) -> int:
         return self.models[0].rel_dim if len(self.models) > 0 else 14
 
+    @property
+    def use_switch_head(self) -> bool:
+        return bool(len(self.models) > 0 and getattr(self.models[0], "use_switch_head", False))
+
     @torch.no_grad()
     def forward(self, **kwargs: Any) -> dict[str, torch.Tensor]:
         outs = [m(**kwargs) for m in self.models]
@@ -93,13 +109,16 @@ class _CrossModalEnsemble(nn.Module):
         probs = F.softmax(logits, dim=-1)
         if cand_mask is not None:
             probs = probs * cand_mask.to(probs.device, probs.dtype)
-        return {
+        res = {
             "logits": logits,
             "probs": probs,
             "alpha_gaze": torch.stack([o["alpha_gaze"] for o in outs], dim=0).mean(dim=0),
             "alpha_imu": torch.stack([o["alpha_imu"] for o in outs], dim=0).mean(dim=0),
             "alpha_ea": torch.stack([o["alpha_ea"] for o in outs], dim=0).mean(dim=0),
         }
+        if len(outs) > 0 and "switch_prob" in outs[0]:
+            res["switch_prob"] = torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0)
+        return res
 
 
 def load_v2_fold_models(
@@ -124,7 +143,13 @@ def load_v2_fold_models(
             sd = torch.load(str(p_cm), map_location="cpu", weights_only=True)
             rs_ch = int(sd["base.rel_tcn.stem.weight"].shape[1]) if "base.rel_tcn.stem.weight" in sd else 11
             im_ch = int(sd["base.imu_rel_tcn.stem.weight"].shape[1]) if "base.imu_rel_tcn.stem.weight" in sd else 8
-            c = CrossModalDynamicAADNet(rel_dim=14, rel_seq_ch=rs_ch, imu_rel_seq_ch=im_ch)
+            use_sw = "switch_det_mlp.0.weight" in sd
+            c = CrossModalDynamicAADNet(
+                rel_dim=14,
+                rel_seq_ch=rs_ch,
+                imu_rel_seq_ch=im_ch,
+                use_switch_head=use_sw,
+            )
             c.load_state_dict(sd, strict=True)
             c.eval()
             cm_models.append(c)

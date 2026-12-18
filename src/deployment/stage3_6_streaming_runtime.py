@@ -3045,6 +3045,7 @@ class DynamicAADStreamingRuntime:
         detections: Sequence[Any],
         rel_feats: torch.Tensor | None = None,
         ea_logits: torch.Tensor | None = None,
+        ea_logits_mh: torch.Tensor | None = None,
         eeg: torch.Tensor | None = None,
         audio: list[torch.Tensor] | None = None,
         imu_slow: torch.Tensor | None = None,
@@ -3129,8 +3130,10 @@ class DynamicAADStreamingRuntime:
             cand_mask_t = torch.from_numpy(cand_mask_np).unsqueeze(0).to(self.device)
             rs_t: torch.Tensor | None = None
             irs_t: torch.Tensor | None = None
+            rf_fast_t: torch.Tensor | None = None
             need_rel_tcn = getattr(self.selector, "rel_tcn", None) is not None
             need_imu_tcn = getattr(self.selector, "imu_rel_tcn", None) is not None
+            need_switch_head = bool(getattr(self.selector, "use_switch_head", False))
 
             if rel_feats is None or ((need_rel_tcn or need_imu_tcn) and gaze_dir_head is not None and gaze_valid is not None):
                 if gaze_dir_head is None or gaze_valid is None:
@@ -3166,6 +3169,21 @@ class DynamicAADStreamingRuntime:
                         cand_mask=cand_mask_t,
                         include_gaze_free_yaw=use_gf_yaw,
                     )
+                    if need_switch_head:
+                        if g_d.shape[1] > 128:
+                            rf_fast_t = compute_candidate_relative_features(
+                                g_d[:, -128:],
+                                g_v[:, -128:],
+                                c_dirs,
+                                d_conf,
+                                imu_gyro_head=(ig_h[:, -128:] if ig_h is not None else None),
+                                imu_acc_head=(ia_h[:, -128:] if ia_h is not None else None),
+                                imu_valid=(iv_h[:, -128:] if iv_h is not None else None),
+                                cand_mask=cand_mask_t,
+                                include_gaze_free_yaw=use_gf_yaw,
+                            )
+                        else:
+                            rf_fast_t = rf_t
                 else:
                     rf_t = rel_feats.to(self.device)
                     if rf_t.ndim == 2:
@@ -3214,34 +3232,52 @@ class DynamicAADStreamingRuntime:
             ea_t = ea_logits.to(self.device) if ea_logits is not None else None
             if ea_t is not None and ea_t.ndim == 1:
                 ea_t = ea_t.unsqueeze(0)
+            ea_mh_t = ea_logits_mh.to(self.device) if ea_logits_mh is not None else None
+            if ea_mh_t is not None and ea_mh_t.ndim == 2:
+                ea_mh_t = ea_mh_t.unsqueeze(0)
+            sel_kwargs: dict[str, Any] = {
+                "rel_feats": rf_t,
+                "ea_logits": ea_t,
+                "eeg": eeg.to(self.device) if eeg is not None else None,
+                "audio": [a.to(self.device) for a in audio] if audio is not None else None,
+                "imu_slow": imu_slow.to(self.device) if imu_slow is not None else None,
+                "imu_fast": imu_fast.to(self.device) if imu_fast is not None else None,
+                "has_imu": has_imu.to(self.device) if has_imu is not None else None,
+                "cand_mask": cand_mask_t,
+                "rel_seq": rs_t,
+                "imu_rel_seq": irs_t,
+            }
+            if need_switch_head:
+                sel_kwargs["ea_logits_mh"] = ea_mh_t
+                sel_kwargs["rel_feats_fast"] = rf_fast_t if rf_fast_t is not None else rf_t
             with torch.no_grad():
-                sel_out = self.selector(
-                    rel_feats=rf_t,
-                    ea_logits=ea_t,
-                    eeg=eeg.to(self.device) if eeg is not None else None,
-                    audio=[a.to(self.device) for a in audio] if audio is not None else None,
-                    imu_slow=imu_slow.to(self.device) if imu_slow is not None else None,
-                    imu_fast=imu_fast.to(self.device) if imu_fast is not None else None,
-                    has_imu=has_imu.to(self.device) if has_imu is not None else None,
-                    cand_mask=cand_mask_t,
-                    rel_seq=rs_t,
-                    imu_rel_seq=irs_t,
-                )
+                sel_out = self.selector(**sel_kwargs)
             probs_full = sel_out["probs"][0].detach().cpu().numpy().astype(np.float64)
             logits_full = sel_out["logits"][0].detach().cpu().numpy().astype(np.float64)
             alpha_g_full = sel_out["alpha_gaze"][0].detach().cpu().numpy().astype(np.float64)
             alpha_i_full = sel_out["alpha_imu"][0].detach().cpu().numpy().astype(np.float64)
+            sw_prob_val = (
+                float(sel_out["switch_prob"][0].detach().cpu().item())
+                if "switch_prob" in sel_out
+                else 0.0
+            )
             stage_ms["selector_infer_ms"] = (time.perf_counter() - t0) * 1000.0
 
             # 4. CausalTemporalAttentionFilter (ema | hmm)
             t0 = time.perf_counter()
             temp_T = float(self.selector.get_temperature()) if hasattr(self.selector, "get_temperature") else 1.0
             scores_full = np.where(cand_mask_np, logits_full / max(temp_T, 1e-6), -np.inf)
+            eff_onset = float(onset)
+            eff_onset_prior = onset_prior
+            if sw_prob_val >= 0.55:
+                eff_onset = max(eff_onset, min(1.0, 1.5 * sw_prob_val))
+                if eff_onset_prior is None:
+                    eff_onset_prior = probs_full
             post_full = self.temporal_filter.step(
                 scores_full,
                 active=cand_mask_np,
-                onset=float(onset),
-                onset_prior=onset_prior,
+                onset=eff_onset,
+                onset_prior=eff_onset_prior,
             )
             stage_ms["temporal_filter_ms"] = (time.perf_counter() - t0) * 1000.0
 

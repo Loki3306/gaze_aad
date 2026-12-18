@@ -125,3 +125,27 @@ class GammatoneOnsetAADNet(nn.Module):
         """Drop-in `RefCAADModel.forward_candidate_coupling` compatibility for `RawDynamicAADPipeline`."""
         stacked_bktm = torch.stack(audio, dim=1)  # (B, K, T, M)
         return self.forward(eeg_btc, stacked_bktm.permute(0, 1, 3, 2).contiguous())
+
+    def forward_multihorizon_coupling(
+        self,
+        eeg_btc: torch.Tensor,
+        audio: list[torch.Tensor],
+        horizons_64hz: tuple[int, ...] = (128, 320, 640),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One-pass `(s_full [B,K], s_mh [B,K,H])` pooling trailing `2s/5s/10s` without extra TCN passes."""
+        aud_gam_bkmt = torch.stack(audio, dim=1).permute(0, 1, 3, 2).contiguous()
+        aud_ons_bkmt = compute_causal_normalized_onsets(aud_gam_bkmt)
+        inputs_map = {"gammatone": aud_gam_bkmt, "onset_flux": aud_ons_bkmt}
+
+        full_map: dict[str, torch.Tensor] = {}
+        mh_map: dict[str, torch.Tensor] = {}
+        for name in self.BRANCH_NAMES:
+            br: _CouplingExpertBranch = self.branches[name]  # type: ignore[assignment]
+            b_enc = br.encode_eeg(eeg_btc)
+            sf, smh = br.score_candidates_multihorizon(b_enc, inputs_map[name], horizons_64hz=horizons_64hz)
+            full_map[name] = sf
+            mh_map[name] = smh
+
+        s_full = self.gammatone_weight * full_map["gammatone"] + self.onset_weight * full_map["onset_flux"]
+        s_mh = self.gammatone_weight * mh_map["gammatone"] + self.onset_weight * mh_map["onset_flux"]
+        return s_full, s_mh

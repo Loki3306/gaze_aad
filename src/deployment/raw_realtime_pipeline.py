@@ -104,7 +104,7 @@ class RawDynamicAADPipeline:
         fast_lock_min_sec: float | None = None,
         include_gaze_free_yaw: bool = False,
         n_audio_streams: int = 4,
-        enable_switch_reset: bool = True,
+        enable_switch_reset: bool = False,
         switch_margin_thresh: float = 0.85,
         switch_confirm_hops: int = 2,
     ) -> None:
@@ -356,16 +356,22 @@ class RawDynamicAADPipeline:
         # 3. Frozen RefCAADModel pure couple_logits (ramped in smoothly during fast-lock)
         t0 = time.perf_counter()
         min_eeg_smp = 128 if self.fast_lock_min_samples is not None else 74
+        s_ea_mh: torch.Tensor | None = None
         if cur_win < min_eeg_smp:
             s_ea = torch.zeros((1, self.n_audio_streams), dtype=torch.float32, device=self.device)
         else:
             eeg_t = torch.from_numpy(eeg_norm_w).unsqueeze(0).to(self.device)
             aud_list = [torch.from_numpy(aud_qm[k]).unsqueeze(0).to(self.device) for k in range(self.n_audio_streams)]
             with torch.no_grad():
-                s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
+                if hasattr(self.ref_model, "forward_multihorizon_coupling"):
+                    s_ea, s_ea_mh = self.ref_model.forward_multihorizon_coupling(eeg_t, aud_list)
+                else:
+                    s_ea = self.ref_model.forward_candidate_coupling(eeg_t, aud_list)
             if self.fast_lock_min_samples is not None and cur_win < self.window_samples:
                 w_ea = float(cur_win - 128) / float(max(1, self.window_samples - 128))
                 s_ea = s_ea * w_ea
+                if s_ea_mh is not None:
+                    s_ea_mh = s_ea_mh * w_ea
         ref_caad_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4. DynamicAADStreamingRuntime (AudioSourceManager + live rel_feats + DynamicSelector + HMM + Controller)
@@ -378,6 +384,7 @@ class RawDynamicAADPipeline:
             detections=detections,
             rel_feats=None,
             ea_logits=s_ea.cpu(),
+            ea_logits_mh=(s_ea_mh.cpu() if s_ea_mh is not None else None),
             imu_slow=torch.from_numpy(slow_w).unsqueeze(0),
             imu_fast=torch.from_numpy(fast_w).unsqueeze(0),
             has_imu=torch.tensor([has_imu_b], dtype=torch.bool),

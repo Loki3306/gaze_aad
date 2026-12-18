@@ -128,6 +128,61 @@ class _CouplingExpertBranch(nn.Module):
         couple_logits = s_raw - s_raw.mean(dim=1, keepdim=True)
         return couple_logits, audio_bktd
 
+    def score_candidates_multihorizon(
+        self,
+        brain_enc: torch.Tensor,
+        aud_feat: torch.Tensor,
+        horizons_64hz: tuple[int, ...] = (128, 320, 640),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One-pass multi-horizon coupling `(s_full [B,K], s_mh [B,K,H])` reusing a single audio encoder pass."""
+        bsz, k_cand, c_dim, n_t = aud_feat.shape
+        t_c_full = int(brain_enc.shape[1])
+
+        if self.band_logits is not None:
+            z = self.audio_encoder(aud_feat.reshape(bsz * k_cand * c_dim, n_t, 1))
+            a_stack = z.view(bsz, k_cand, c_dim, z.shape[1], z.shape[2])  # (B, K, M, T_c, D)
+            band_w = F.softmax(self.band_logits, dim=0).view(1, 1, -1)
+
+            def _pool_m(b_sl: torch.Tensor, a_sl: torch.Tensor) -> torch.Tensor:
+                b_segs = torch.tensor_split(b_sl, self.head.n_segments, dim=1)
+                a_segs = torch.tensor_split(a_sl, self.head.n_segments, dim=3)
+                corrs = [self.head.corr(bs[:, None, None, :, :], asg) for bs, asg in zip(b_segs, a_segs)]
+                band_s = self.head.seg_w(torch.cat(corrs, dim=-1)).squeeze(-1) * self.head.log_tau.exp()
+                sr = (band_s * band_w).sum(dim=2)
+                return sr - sr.mean(dim=1, keepdim=True)
+
+            s_full = _pool_m(brain_enc, a_stack)
+            mh_list: list[torch.Tensor] = []
+            for h in horizons_64hz:
+                bw_h = compute_crop_width(int(h), self.receptive_field)
+                tc_h = min(t_c_full, max(self.head.n_segments * 2, int(h) - 2 * bw_h))
+                if tc_h >= t_c_full:
+                    mh_list.append(s_full)
+                else:
+                    mh_list.append(_pool_m(brain_enc[:, -tc_h:], a_stack[:, :, :, -tc_h:, :]))
+            return s_full, torch.stack(mh_list, dim=-1)
+
+        z = self.audio_encoder(aud_feat.permute(0, 1, 3, 2).reshape(bsz * k_cand, n_t, c_dim))
+        a_bktd = z.view(bsz, k_cand, z.shape[1], z.shape[2])
+
+        def _pool_d(b_sl: torch.Tensor, a_sl: torch.Tensor) -> torch.Tensor:
+            b_segs = torch.tensor_split(b_sl, self.head.n_segments, dim=1)
+            a_segs = torch.tensor_split(a_sl, self.head.n_segments, dim=2)
+            corrs = [self.head.corr(bs[:, None, :, :], asg) for bs, asg in zip(b_segs, a_segs)]
+            sr = self.head.seg_w(torch.cat(corrs, dim=-1)).squeeze(-1) * self.head.log_tau.exp()
+            return sr - sr.mean(dim=1, keepdim=True)
+
+        s_full = _pool_d(brain_enc, a_bktd)
+        mh_list_d: list[torch.Tensor] = []
+        for h in horizons_64hz:
+            bw_h = compute_crop_width(int(h), self.receptive_field)
+            tc_h = min(t_c_full, max(self.head.n_segments * 2, int(h) - 2 * bw_h))
+            if tc_h >= t_c_full:
+                mh_list_d.append(s_full)
+            else:
+                mh_list_d.append(_pool_d(brain_enc[:, -tc_h:], a_bktd[:, :, -tc_h:, :]))
+        return s_full, torch.stack(mh_list_d, dim=-1)
+
 
 class DynamicFeatureGate(nn.Module):
     """Candidate-permutation-invariant per-window dynamic reliability gate across `M` branches."""
