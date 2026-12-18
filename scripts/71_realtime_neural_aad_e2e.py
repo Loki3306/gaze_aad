@@ -489,6 +489,7 @@ def run_realtime_neural_aad_e2e(
 
         sf.write(str(out_dir / "raw_mix_30s.wav"), np.concatenate(raw_chunks), 16000)
         sf.write(str(out_dir / "neural_aad_enhanced_30s.wav"), np.concatenate(enh_chunks), 16000)
+        sf.write(str(out_dir / "sep_streams_30s.wav"), np.concatenate(sep_chunks, axis=1).T, 16000)
         sf.write(str(out_dir / "raw_mix_active.wav"), raw_act, 16000)
         sf.write(str(out_dir / "neural_aad_enhanced_active.wav"), enh_act, 16000)
         sf.write(str(out_dir / "target_active.wav"), tgt_act, 16000)

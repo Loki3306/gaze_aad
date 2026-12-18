@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.deployment.attention_switch_sim import (
     build_spliced_switch_trial,
     compute_switch_metrics,
+    infer_pre_post_target_speakers,
     make_synthetic_switch_trial,
 )
 from src.deployment.audio_controller import compute_si_sdr_db
@@ -180,6 +181,52 @@ class TestAttentionSwitchSim(unittest.TestCase):
         self.assertGreater(metrics["post_switch_si_sdr_gain_db"], 10.0)
         self.assertAlmostEqual(metrics["pre_switch_si_sdr_gain_db"], expected_pre_gain, places=6)
         self.assertAlmostEqual(metrics["post_switch_si_sdr_gain_db"], expected_post_gain, places=6)
+
+    def test_compute_switch_metrics_handles_inverted_sep_permutation(self) -> None:
+        sr = 16000
+        n = 4 * sr
+        sw_idx = 2 * sr
+        t = np.arange(n, dtype=np.float64) / sr
+        tgt0 = np.sin(2.0 * np.pi * 210.0 * t)
+        tgt1 = np.sin(2.0 * np.pi * 340.0 * t)
+        # Separator puts tgt0 into sep_1 pre-switch and tgt1 into sep_0 post-switch.
+        sep_streams = np.stack(
+            [
+                np.concatenate([tgt1[:sw_idx], tgt1[sw_idx:]]),
+                np.concatenate([tgt0[:sw_idx], tgt0[sw_idx:]]),
+            ],
+            axis=0,
+        )
+        pre_spk, post_spk = infer_pre_post_target_speakers(
+            sep_streams=sep_streams,
+            tgt0_audio=tgt0,
+            tgt1_audio=tgt1,
+            t_switch_ms=2000.0,
+            sr_hz=sr,
+        )
+        self.assertEqual((pre_spk, post_spk), ("sep_1", "sep_0"))
+
+        hops = [
+            {"t_ms": 1500.0, "chosen_speaker": "sep_1", "gains_db": {"sep_0": -10.0, "sep_1": 4.0}},
+            {"t_ms": 1750.0, "chosen_speaker": "sep_1", "gains_db": {"sep_0": -10.0, "sep_1": 4.0}},
+            {"t_ms": 2250.0, "chosen_speaker": "sep_0", "gains_db": {"sep_0": 0.5, "sep_1": -2.0}},
+            {"t_ms": 2500.0, "chosen_speaker": "sep_0", "gains_db": {"sep_0": 3.0, "sep_1": -8.0}},
+        ]
+        metrics = compute_switch_metrics(
+            hop_events=hops,
+            raw_audio=tgt0 + tgt1,
+            enh_audio=tgt0 + tgt1,
+            tgt0_audio=tgt0,
+            tgt1_audio=tgt1,
+            t_switch_ms=2000.0,
+            sr_hz=sr,
+            pre_target_speaker=pre_spk,
+            post_target_speaker=post_spk,
+        )
+        self.assertAlmostEqual(metrics["pre_switch_hop_acc"], 1.0, places=6)
+        self.assertAlmostEqual(metrics["post_switch_hop_acc"], 1.0, places=6)
+        self.assertAlmostEqual(metrics["switch_detect_latency_ms"], 250.0, places=6)
+        self.assertAlmostEqual(metrics["switch_reboost_latency_ms"], 500.0, places=6)
 
 
 class TestRealtimeSwitchBenchmarkScript(unittest.TestCase):

@@ -258,16 +258,50 @@ def _extract_chosen_speaker(ev: dict[str, Any]) -> str | None:
     return ev.get("chosen_spk")
 
 
-def _extract_sep1_gain_db(ev: dict[str, Any]) -> float:
+def _extract_sep_gain_db(ev: dict[str, Any], speaker_key: str = "sep_1") -> float:
     gains_db = ev.get("gains_db")
-    if isinstance(gains_db, dict) and "sep_1" in gains_db:
-        return float(gains_db["sep_1"])
+    if isinstance(gains_db, dict) and speaker_key in gains_db:
+        return float(gains_db[speaker_key])
     gains_lin = ev.get("target_gains_lin")
-    if isinstance(gains_lin, dict) and "sep_1" in gains_lin:
-        return 20.0 * float(math.log10(max(float(gains_lin["sep_1"]), 1e-6)))
-    if "sep_1_gain_db" in ev:
-        return float(ev["sep_1_gain_db"])
+    if isinstance(gains_lin, dict) and speaker_key in gains_lin:
+        return 20.0 * float(math.log10(max(float(gains_lin[speaker_key]), 1e-6)))
+    flat_key = f"{speaker_key}_gain_db"
+    if flat_key in ev:
+        return float(ev[flat_key])
     return float("nan")
+
+
+def infer_pre_post_target_speakers(
+    sep_streams: np.ndarray,
+    tgt0_audio: np.ndarray,
+    tgt1_audio: np.ndarray,
+    t_switch_ms: float,
+    sr_hz: int = 16000,
+) -> tuple[str, str]:
+    """Identify which separated slot (`sep_k`) holds `tgt0` pre-switch and `tgt1` post-switch."""
+    sep = np.asarray(sep_streams, dtype=np.float64)
+    if sep.ndim != 2 or sep.shape[0] < 2:
+        return "sep_0", "sep_1"
+    tgt0 = np.asarray(tgt0_audio, dtype=np.float64)
+    tgt1 = np.asarray(tgt1_audio, dtype=np.float64)
+    n_common = min(sep.shape[1], tgt0.shape[0], tgt1.shape[0])
+    sw_idx = max(0, min(n_common, int(round((float(t_switch_ms) / 1000.0) * float(sr_hz)))))
+
+    n_src = sep.shape[0]
+    pre_idx = 0
+    if sw_idx >= 2:
+        pre_sdrs = [compute_si_sdr_db(sep[k, :sw_idx], tgt0[:sw_idx]) for k in range(n_src)]
+        pre_idx = int(np.argmax(pre_sdrs))
+
+    post_idx = 1 if n_src > 1 else 0
+    if n_common - sw_idx >= 2:
+        post_sdrs = [
+            compute_si_sdr_db(sep[k, sw_idx:n_common], tgt1[sw_idx:n_common])
+            for k in range(n_src)
+        ]
+        post_idx = int(np.argmax(post_sdrs))
+
+    return f"sep_{pre_idx}", f"sep_{post_idx}"
 
 
 def compute_switch_metrics(
@@ -278,15 +312,18 @@ def compute_switch_metrics(
     tgt1_audio: np.ndarray,
     t_switch_ms: float,
     sr_hz: int = 16000,
+    pre_target_speaker: str = "sep_0",
+    post_target_speaker: str = "sep_1",
 ) -> dict[str, float]:
     """Evaluate causal attention-switch accuracy, latency, and pre/post SI-SDR gain."""
     t_sw_ms = float(t_switch_ms)
     sorted_hops = sorted(hop_events, key=_extract_hop_t_ms)
+    slot_switched = str(pre_target_speaker) != str(post_target_speaker)
 
     pre_hits: list[bool] = []
     post_hits: list[bool] = []
-    consec_sep1 = 0
-    first_sep1_t_ms: float | None = None
+    consec_post = 0
+    first_post_t_ms: float | None = None
     switch_detect_latency_ms = float("nan")
     switch_reboost_latency_ms = float("nan")
 
@@ -294,25 +331,25 @@ def compute_switch_metrics(
         t_ms = _extract_hop_t_ms(ev)
         chosen = _extract_chosen_speaker(ev)
         if t_ms < t_sw_ms:
-            pre_hits.append(chosen == "sep_0")
+            pre_hits.append(chosen == pre_target_speaker)
             continue
 
-        post_hits.append(chosen == "sep_1")
+        post_hits.append(chosen == post_target_speaker)
 
-        if math.isnan(switch_detect_latency_ms):
-            if chosen == "sep_1":
-                if consec_sep1 == 0:
-                    first_sep1_t_ms = t_ms
-                consec_sep1 += 1
-                if consec_sep1 >= 2 and first_sep1_t_ms is not None:
-                    switch_detect_latency_ms = float(first_sep1_t_ms - t_sw_ms)
+        if slot_switched and math.isnan(switch_detect_latency_ms):
+            if chosen == post_target_speaker:
+                if consec_post == 0:
+                    first_post_t_ms = t_ms
+                consec_post += 1
+                if consec_post >= 2 and first_post_t_ms is not None:
+                    switch_detect_latency_ms = float(first_post_t_ms - t_sw_ms)
             else:
-                consec_sep1 = 0
-                first_sep1_t_ms = None
+                consec_post = 0
+                first_post_t_ms = None
 
-        if math.isnan(switch_reboost_latency_ms):
-            g1_db = _extract_sep1_gain_db(ev)
-            if not math.isnan(g1_db) and g1_db >= 1.0:
+        if slot_switched and math.isnan(switch_reboost_latency_ms):
+            g_post_db = _extract_sep_gain_db(ev, post_target_speaker)
+            if not math.isnan(g_post_db) and g_post_db >= 1.0:
                 switch_reboost_latency_ms = float(t_ms - t_sw_ms)
 
     pre_switch_hop_acc = float(np.mean(pre_hits)) if pre_hits else float("nan")

@@ -44,6 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.deployment.attention_switch_sim import (
     build_spliced_switch_trial,
     compute_switch_metrics,
+    infer_pre_post_target_speakers,
     make_synthetic_switch_trial,
 )
 from src.deployment.neural_separator import (
@@ -171,19 +172,44 @@ def _evaluate_switch_run(
     aad_ms_log = [float(ev.get("aad_hop_ms", 0.0)) for ev in eval_hops]
 
     t_sw_ms = float(td.get("switch_t_ms", float(t_switch_sec) * 1000.0))
+    tgt0 = np.asarray(td["aud_16khz"][0], dtype=np.float64)
+    tgt1 = np.asarray(td["aud_16khz"][1], dtype=np.float64)
+
+    sep_wav_path = run_out_dir / "sep_streams_30s.wav"
+    if sep_wav_path.exists():
+        sep_raw, sr_sep = sf.read(str(sep_wav_path), dtype="float64")
+        if sr_sep != 16000:
+            raise RuntimeError(f"Expected 16 kHz sep_streams_30s.wav, got {sr_sep}")
+        sep_streams = sep_raw.T if sep_raw.ndim == 2 else sep_raw[None, :]
+        pre_spk, post_spk = infer_pre_post_target_speakers(
+            sep_streams=sep_streams,
+            tgt0_audio=tgt0,
+            tgt1_audio=tgt1,
+            t_switch_ms=t_sw_ms,
+            sr_hz=16000,
+        )
+    else:
+        pre_idx = int(res.get("true_sep_idx", 0))
+        pre_spk = f"sep_{pre_idx}"
+        post_spk = f"sep_{1 - pre_idx}"
+
     sw_metrics = compute_switch_metrics(
         hop_events=eval_hops,
         raw_audio=np.asarray(raw_audio, dtype=np.float64),
         enh_audio=np.asarray(enh_audio, dtype=np.float64),
-        tgt0_audio=np.asarray(td["aud_16khz"][0], dtype=np.float64),
-        tgt1_audio=np.asarray(td["aud_16khz"][1], dtype=np.float64),
+        tgt0_audio=tgt0,
+        tgt1_audio=tgt1,
         t_switch_ms=t_sw_ms,
         sr_hz=16000,
+        pre_target_speaker=pre_spk,
+        post_target_speaker=post_spk,
     )
 
     return {
         "pair_id": meta["pair_id"],
         "fold": int(meta["fold"]),
+        "pre_target_speaker": pre_spk,
+        "post_target_speaker": post_spk,
         "pre_switch_hop_acc": _finite_or_none(sw_metrics["pre_switch_hop_acc"]),
         "post_switch_hop_acc": _finite_or_none(sw_metrics["post_switch_hop_acc"]),
         "switch_detect_latency_ms": _finite_or_none(sw_metrics["switch_detect_latency_ms"]),
