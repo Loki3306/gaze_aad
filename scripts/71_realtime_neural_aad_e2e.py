@@ -63,11 +63,13 @@ class _SwitchGRUSelectorAdapter(torch.nn.Module):
         selector: torch.nn.Module,
         switch_gru: torch.nn.Module,
         k_max: int = 4,
+        record_hops: list[np.ndarray] | None = None,
     ) -> None:
         super().__init__()
         self.base_selector = selector
         self.switch_gru = switch_gru
         self.k_max = int(k_max)
+        self.record_hops = record_hops
         self.rel_tcn = None
         self.imu_rel_tcn = None
         self.rel_dim = int(getattr(selector, "rel_dim", 14))
@@ -191,6 +193,8 @@ class _SwitchGRUSelectorAdapter(torch.nn.Module):
             x_bkd[:, : hop6_np.shape[0], 3:9] = (
                 torch.from_numpy(hop6_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, 6)
             )
+        if self.record_hops is not None:
+            self.record_hops.append(x_bkd[0].detach().cpu().numpy().copy())
 
         try:
             gru_dev = next(self.switch_gru.parameters()).device
@@ -358,6 +362,7 @@ def run_realtime_neural_aad_e2e(
     controller_cfg_overrides: dict[str, Any] | None = None,
     filter_mode: str = "hmm",
     switch_gru: torch.nn.Module | None = None,
+    record_gru_hops: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
     aud_16k = np.asarray(trial_data["aud_16khz"], dtype=np.float64)[:n_sources]
     if equal_rms:
@@ -420,7 +425,12 @@ def run_realtime_neural_aad_e2e(
     eff_selector: torch.nn.Module = selector
     gru_adapter: _SwitchGRUSelectorAdapter | None = None
     if switch_gru is not None:
-        gru_adapter = _SwitchGRUSelectorAdapter(selector=selector, switch_gru=switch_gru, k_max=int(cfg.k_max))
+        gru_adapter = _SwitchGRUSelectorAdapter(
+            selector=selector,
+            switch_gru=switch_gru,
+            k_max=int(cfg.k_max),
+            record_hops=record_gru_hops,
+        )
         gru_adapter.reset()
         eff_selector = gru_adapter
     runtime = DynamicAADStreamingRuntime(eff_selector, cfg=cfg, melt=melt, device="cpu")

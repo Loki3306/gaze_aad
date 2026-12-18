@@ -2833,7 +2833,7 @@ class DynamicAADRuntimeConfig:
     onset_hold_sec: float = 3.0
     bocpd_r_max: int = 20
     bocpd_base_hazard: float = 0.015
-    bocpd_onset_hazard_max: float = 0.35
+    bocpd_onset_hazard_max: float = 0.50
     bocpd_onset_hold_sec: float = 2.0
     enable_vqf: bool = True
     run_id: str = "dynamic_aad_streaming"
@@ -3294,7 +3294,7 @@ class DynamicAADStreamingRuntime:
             if isinstance(self.temporal_filter, CausalBOCPDAttentionFilter):
                 scores_mh = np.repeat(scores_full[:, None], 3, axis=1)
                 can_slice_mh = (rel_feats is None and gaze_dir_head is not None and gaze_valid is not None)
-                for h_idx, h_len in ((0, 128), (1, 320)):
+                for h_idx, h_len in ((0, 128),):
                     ea_h = ea_t
                     if ea_mh_t is not None and ea_mh_t.shape[-1] > h_idx:
                         ea_h = ea_mh_t[:, :, h_idx]
@@ -3369,6 +3369,7 @@ class DynamicAADStreamingRuntime:
                             h_out = self.selector(**h_kwargs)
                         lg_h = h_out["logits"][0].detach().cpu().numpy().astype(np.float64)
                         scores_mh[:, h_idx] = np.where(cand_mask_np, lg_h / max(temp_T, 1e-6), -np.inf)
+                scores_mh[:, 1] = 0.5 * (scores_mh[:, 0] + scores_mh[:, 2])
                 if eff_onset_prior is None and eff_onset > 0.0 and cand_mask_np.any():
                     s2 = scores_mh[cand_mask_np, 0]
                     e2 = np.exp(s2 - np.max(s2))

@@ -452,6 +452,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--epochs", type=int, default=40)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1.5e-3)
+    p.add_argument("--live-extract-n", type=int, default=0, help="If >0, extract live SepFormer+GCC-PHAT hop sequences for domain-matched GRU training")
+    p.add_argument("--live-hop-cache", type=Path, default=None)
+    p.add_argument("--go-ckpt-dir", type=Path, default=None)
+    p.add_argument("--hf-root", type=Path, default=Path("/kaggle/working/hf_maestro_raw_cache"))
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args(argv)
 
@@ -485,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
 
     s80._log("Computing 0.5s hop candidate features (9-dim)...")
     win_feats = _compute_window_hop_features(ea_np, seq_c, imu_s, imu_f, has_imu)
+
+    if int(args.live_extract_n) > 0 or (args.live_hop_cache is not None and args.live_hop_cache.is_file()):
+        return _run_live_gru_pipeline(args=args, manifest=manifest, folds=folds, seeds=seeds, y_all=y_all, subjects=subjects, trial_ids=trial_ids, ckpt_dir=ckpt_dir, t0=t0)
 
     devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
     slots: list[tuple[str, Any]] = []
@@ -575,6 +582,240 @@ def main(argv: list[str] | None = None) -> int:
         f"  SW2.5s | 4w={metrics['switch_2_5s_post_4way']:.4f} 2w={metrics['switch_2_5s_post_2way']:.4f} | "
         f"det_f1={metrics['switch_det_f1']:.4f} (FA={metrics['steady_false_alarm_rate']:.4f})"
     )
+    return 0
+
+
+def _extract_or_load_live_hops(
+    *,
+    cache_path: Path,
+    n_extract: int,
+    oof_npz: Path,
+    manifest_path: Path,
+    go_ckpt_dir: Path,
+    hf_root: Path,
+    out_dir: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if cache_path.is_file():
+        with np.load(str(cache_path)) as z:
+            return z["hops"].astype(np.float32), z["y"].astype(np.int64), z["subj"].astype(np.int64), z["tid"].astype(np.int64)
+
+    import tempfile
+    from huggingface_hub import snapshot_download
+    from src.deployment.neural_separator import CausalNeuralSeparatorConfig, CausalOverlapNeuralSeparator, make_speechbrain_sepformer_fn
+    from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+
+    s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
+    s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+    s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
+    s92 = importlib.import_module("scripts.92_realtime_v2_e2e_benchmark")
+
+    # Exclude all 24 trials used by scripts/92 & scripts/93 eval (seed=42)
+    eval_excl = {
+        (t["subject_str"], t["trial_str"])
+        for t in s68.select_stratified_outer_trials(oof_npz=oof_npz, split_manifest=manifest_path, n_trials=24, seed=42)
+    }
+    cand_pool = s68.select_stratified_outer_trials(oof_npz=oof_npz, split_manifest=manifest_path, n_trials=int(n_extract) + 32, seed=2027)
+    picked_meta = [t for t in cand_pool if (t["subject_str"], t["trial_str"]) not in eval_excl][: int(n_extract)]
+
+    patterns = ["metadata/audio_layout.json", "metadata/audio_manifest.json"]
+    for tr in picked_meta:
+        s_str, t_str = tr["subject_str"], tr["trial_str"]
+        patterns.extend([
+            f"data/eeg/subject={s_str}/trial={t_str}.parquet",
+            f"data/gaze/subject={s_str}/trial={t_str}.parquet",
+            f"data/imu/subject={s_str}/trial={t_str}.parquet",
+            f"media/timing/subject={s_str}/trial={t_str}.json",
+            f"media/audio/{t_str}/*.flac",
+        ])
+    hf_dir = Path(snapshot_download(repo_id="aspire-osu/maestro-eeg-dataset", repo_type="dataset", allow_patterns=patterns, local_dir=str(hf_root), max_workers=16, token=os.environ.get("HF_TOKEN") or None))
+
+    all_az = [-67.5, -22.5, 22.5, 67.5]
+    loaded: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for tr in picked_meta:
+        try:
+            base_td = s68._extract_raw_trial_from_hf(hf_root=hf_dir, subj_str=tr["subject_str"], trial_str=tr["trial_str"], target_idx=tr["target_idx"], duration_sec=30.0)
+            td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+            tgt = int(base_td.get("target_idx", 0))
+            comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
+            td["azimuths_deg"] = [all_az[i] for i in sorted([tgt, comp])]
+            loaded.append((tr, td))
+        except Exception as exc:
+            s80._log(f"[SKIP live extract] {tr['subject_str']}/{tr['trial_str']}: {exc}")
+
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+    sep_cfg = CausalNeuralSeparatorConfig(n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25)
+    sep_fns = {d: make_speechbrain_sepformer_fn(model_id="speechbrain/sepformer-libri2mix", savedir=str(out_dir / "sep_cache" / d.replace(":", "_")), device=d) for d in devices}
+    slots = [(d, None) for d in devices]
+
+    n_tr = len(loaded)
+    hops_out: list[np.ndarray | None] = [None] * n_tr
+    y_out = np.zeros(n_tr, dtype=np.int64)
+    subj_out = np.zeros(n_tr, dtype=np.int64)
+    tid_out = np.zeros(n_tr, dtype=np.int64)
+
+    class _DummyGRU(torch.nn.Module):
+        def step(self, x_bkd: torch.Tensor, h_prev: Any = None, cand_mask: Any = None) -> tuple[dict[str, torch.Tensor], None]:
+            bsz, k_m, _ = x_bkd.shape
+            z = torch.zeros((bsz, k_m), device=x_bkd.device, dtype=x_bkd.dtype)
+            return {"logits": z, "probs": torch.full_like(z, 1.0 / max(k_m, 1)), "switch_prob": torch.zeros(bsz, device=x_bkd.device)}, None
+
+    def _extract_job(i: int, dev_str: str, _: Any) -> None:
+        tr, td = loaded[i]
+        fold = int(tr["fold"])
+        if dev_str.startswith("cuda"):
+            torch.cuda.set_device(torch.device(dev_str))
+        from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
+        go_list = []
+        for sv in (42, 100, 2026):
+            p_go = go_ckpt_dir / f"gammatone_onset_s{sv}_fold{fold:02d}.pt"
+            if p_go.is_file():
+                gm = GammatoneOnsetAADNet()
+                gm.load_state_dict(torch.load(str(p_go), map_location="cpu", weights_only=True))
+                gm.eval()
+                go_list.append(gm)
+        ref_m = s92._GammatoneOnsetEnsemble(go_list)
+        sel_m = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True).eval()
+        rec_hops: list[np.ndarray] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            res = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref_m,
+                selector=sel_m,
+                separator=CausalOverlapNeuralSeparator(sep_fns[dev_str], sep_cfg),
+                trial_data=td,
+                out_dir=Path(tmp),
+                n_sources=2,
+                azimuths_deg=td["azimuths_deg"],
+                device=dev_str,
+                save_wav=False,
+                window_sec=10.0,
+                fast_lock_min_sec=1.5,
+                switch_gru=_DummyGRU(),
+                record_gru_hops=rec_hops,
+                data_label="LIVE_GRU_EXTRACT",
+            )
+        arr = np.stack(rec_hops, axis=0).astype(np.float32)
+        hops_out[i] = arr
+        y_out[i] = int(res["true_sep_idx"])
+        subj_out[i] = int(tr.get("subject_id", int(str(tr["subject_str"]).lstrip("S"))))
+        tid_out[i] = int(tr.get("trial_id", i))
+        s80._log(f"Live GRU extract {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}) | hops={arr.shape[0]} true_sep={y_out[i]}")
+
+    s80._log(f"Extracting {n_tr} live SepFormer+GCC-PHAT hop sequences across {devices}...")
+    s80._run_jobs_lockfree(n_tr, slots, _extract_job)
+    min_t = min(h.shape[0] for h in hops_out if h is not None)
+    packed = np.stack([h[:min_t] for h in hops_out if h is not None], axis=0).astype(np.float32)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(str(cache_path), hops=packed, y=y_out, subj=subj_out, tid=tid_out)
+    s80._log(f"Saved live hop cache to {cache_path}: shape={packed.shape}")
+    return packed, y_out, subj_out, tid_out
+
+
+def _run_live_gru_pipeline(
+    *,
+    args: argparse.Namespace,
+    manifest: dict[str, Any],
+    folds: list[dict[str, Any]],
+    seeds: list[int],
+    y_all: np.ndarray,
+    subjects: np.ndarray,
+    trial_ids: np.ndarray,
+    ckpt_dir: Path,
+    t0: float,
+) -> int:
+    if args.go_ckpt_dir is None:
+        raise SystemExit("--go-ckpt-dir is required for --live-extract-n / --live-hop-cache")
+    cache_p = args.live_hop_cache if args.live_hop_cache is not None else (args.out_dir / "live_gru_hops.npz")
+    hops_np, y_live, subj_live, _ = _extract_or_load_live_hops(
+        cache_path=cache_p,
+        n_extract=int(args.live_extract_n),
+        oof_npz=args.oof_npz,
+        manifest_path=args.manifest,
+        go_ckpt_dir=args.go_ckpt_dir,
+        hf_root=args.hf_root,
+        out_dir=args.out_dir,
+    )
+    t_live = int(hops_np.shape[1])
+    devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+    slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices for _ in range(2)]
+
+    jobs = [(sv, f_obj) for sv in seeds for f_obj in folds]
+    live_accs, live_sw_accs = [], []
+
+    def _live_job(j_idx: int, dev_str: str, stream_obj: Any) -> None:
+        sv, f_obj = jobs[j_idx]
+        fold_id = int(f_obj["fold"])
+        te_idx = np.asarray(f_obj["outer_test_gidx"], dtype=np.int64)
+        te_subjs = set(np.unique(subjects[te_idx]).tolist())
+        tr_mask = ~np.isin(subj_live, list(te_subjs))
+        if tr_mask.sum() < 4:
+            tr_mask = np.ones(len(y_live), dtype=bool)
+        va_mask = np.isin(subj_live, list(te_subjs))
+        if va_mask.sum() < 2:
+            va_mask = tr_mask
+
+        dev = torch.device(dev_str)
+        use_cuda = dev.type == "cuda"
+        with (torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()):
+            torch.manual_seed(int(sv) + fold_id * 17)
+            gen = torch.Generator(device=dev)
+            gen.manual_seed(int(sv) + fold_id * 17)
+            model = CausalSwitchGRUHead().to(dev)
+            opt = s80._make_fused_adamw(model.parameters(), lr=float(args.lr), weight_decay=2e-4, use_cuda=use_cuda)
+
+            x_tr = torch.from_numpy(hops_np[tr_mask]).to(device=dev, dtype=torch.float32)
+            y_tr = torch.from_numpy(y_live[tr_mask]).to(device=dev, dtype=torch.long)
+            x_va = torch.from_numpy(hops_np[va_mask]).to(device=dev, dtype=torch.float32)
+            y_va = torch.from_numpy(y_live[va_mask]).to(device=dev, dtype=torch.long)
+            cm_2 = torch.tensor([True, True, False, False], device=dev, dtype=torch.bool)
+
+            n_tr = x_tr.shape[0]
+            best_score = -1.0
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            rng_ep = np.random.default_rng(int(sv) * 997 + fold_id)
+            n_ep = 4 if args.smoke else 45
+            for _ep in range(n_ep):
+                model.train()
+                bsz = min(32, n_tr)
+                a_i = torch.randint(0, n_tr, (bsz,), generator=gen, device=dev)
+                b_i = torch.randint(0, n_tr, (bsz,), generator=gen, device=dev)
+                is_sw = rng_ep.random() < 0.55
+                if is_sw:
+                    h_sw = int(rng_ep.integers(max(10, t_live // 4), max(12, (3 * t_live) // 4)))
+                    x_in = torch.cat([x_tr[a_i, :h_sw], x_tr[b_i, h_sw:]], dim=1)
+                    y_h = torch.cat([y_tr[a_i, None].expand(bsz, h_sw), y_tr[b_i, None].expand(bsz, t_live - h_sw)], dim=1)
+                    ce_w = torch.ones((bsz, t_live), device=dev)
+                    ce_w[:, h_sw : min(t_live, h_sw + 5)] = 3.0
+                    sw_t = torch.zeros((bsz, t_live), device=dev)
+                    sw_t[:, h_sw : min(t_live, h_sw + 4)] = (y_tr[a_i] != y_tr[b_i]).float().unsqueeze(1)
+                else:
+                    x_in = x_tr[b_i]
+                    y_h = y_tr[b_i, None].expand(bsz, t_live)
+                    ce_w = torch.ones((bsz, t_live), device=dev)
+                    sw_t = torch.zeros((bsz, t_live), device=dev)
+                cm_b = cm_2.unsqueeze(0).expand(bsz, 4)
+                opt.zero_grad(set_to_none=True)
+                out = model.forward_sequence(x_in, cand_mask=cm_b)
+                ce = (F.cross_entropy(out["logits"].reshape(-1, 4), y_h.reshape(-1), reduction="none").reshape(bsz, t_live) * ce_w).sum() / ce_w.sum()
+                loss = ce + 0.5 * F.binary_cross_entropy_with_logits(out["switch_logit"], sw_t)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+
+                model.eval()
+                with torch.no_grad():
+                    vo = model.forward_sequence(x_va, cand_mask=cm_2.unsqueeze(0).expand(x_va.shape[0], 4))
+                    va_acc = float((vo["logits"].argmax(dim=-1) == y_va[:, None].expand(-1, t_live)).float().mean().item())
+                    if va_acc >= best_score:
+                        best_score = va_acc
+                        best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            live_accs.append(best_score)
+            torch.save({k: v.detach().cpu() for k, v in best_state.items()}, ckpt_dir / f"gru_sw_s{sv}_fold{fold_id}.pt")
+
+    s80._log(f"Training live-matched CausalSwitchGRUHead ({len(jobs)} jobs across {devices})...")
+    s88._run_jobs_dynamic(len(jobs), slots, _live_job)
+    summary = {"mode": "live_sepformer_hops", "n_live_trials": int(len(y_live)), "mean_val_acc": float(np.mean(live_accs)), "elapsed_sec": round(time.perf_counter() - t0, 2)}
+    (args.out_dir / "gru_switch_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"\n=== LIVE-MATCHED CAUSAL SWITCH GRU ({summary['n_live_trials']} trials, {summary['elapsed_sec']:.1f}s) | mean_val_acc={summary['mean_val_acc']:.4f} ===")
     return 0
 
 

@@ -194,7 +194,7 @@ def test_raw_pipeline_integration_with_bocpd_and_cross_modal_selector() -> None:
         assert res_h["warmed_up"] is True
         if res_h["switch_reset"]:
             reset_seen = True
-            assert res_h["changepoint_prob"] >= 0.55
+            assert res_h["changepoint_prob"] >= 0.40
             assert pipe._win_anchor_64 == pipe._last_hop_end_64 - 128
             break
 

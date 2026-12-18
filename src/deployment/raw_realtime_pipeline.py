@@ -448,7 +448,7 @@ class RawDynamicAADPipeline:
             if self._prev_long_winner is None:
                 # Session start: allow initial run-length to grow past r <= 2 before arming reset
                 self._last_switch_reset_64 = end_64
-            elif cp_prob >= 0.55 and cur_win > 128 and (end_64 - self._last_switch_reset_64) >= 192:
+            elif cp_prob >= 0.40 and cur_win > 128 and (end_64 - self._last_switch_reset_64) >= 160:
                 switch_triggered = True
                 self._win_anchor_64 = end_64 - 128
                 self._last_switch_reset_64 = end_64
