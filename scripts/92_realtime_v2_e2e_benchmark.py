@@ -1,0 +1,317 @@
+"""Real-Time End-to-End 2-Speaker Fast-Lock Benchmark: Baseline (`H1b + stage2_dynamic_core`) vs `v2`.
+
+Evaluates the full raw-sensor streaming stack (500 Hz raw EEG, 16 kHz raw audio mix ->
+Causal SepFormer, raw Tobii Gaze, raw 125 Hz IMU -> VQF6D) across N stratified `outer_test`
+trials on both T4 GPUs in parallel:
+  1. Prefetches raw MAESTRO trial files in parallel.
+  2. Runs Causal `SepFormer` ONCE per trial on GPU and caches step outputs.
+  3. Replays Baseline (`H1b + stage2_dynamic_core`) and New `v2` (`GammatoneOnset 3-seed +
+     CrossModalDynamicAADNet 3-seed`) side-by-side on the exact same separated streams.
+  4. Reports all real-time metrics: `hop_acc`, `first_boost_t_ms`, `seg_1s_gain_db`,
+     `post_boost_gain_db`, `global_20s_gain_db`, `sep_p50_ms`, `aad_p50_ms`, `e2e_audio_p50_ms`.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import importlib
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.deployment.neural_separator import (
+    CausalNeuralSeparatorConfig,
+    CausalOverlapNeuralSeparator,
+    make_speechbrain_sepformer_fn,
+)
+from src.models.cross_modal_dynamic_aad import CrossModalDynamicAADNet
+from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
+
+s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
+s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
+s82 = importlib.import_module("scripts.82_live_2spk_realtime_demo")
+
+
+class _GammatoneOnsetEnsemble(nn.Module):
+    """3-seed ensemble wrapper exposing `forward_candidate_coupling` for `RawDynamicAADPipeline`."""
+
+    def __init__(self, models: list[GammatoneOnsetAADNet]) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+
+    @torch.no_grad()
+    def forward_candidate_coupling(self, eeg_btc: torch.Tensor, audio: list[torch.Tensor]) -> torch.Tensor:
+        outs = [m.forward_candidate_coupling(eeg_btc, audio) for m in self.models]
+        return torch.stack(outs, dim=0).mean(dim=0)
+
+
+class _CrossModalEnsemble(nn.Module):
+    """3-seed `CrossModalDynamicAADNet` ensemble drop-in for `DynamicAADStreamingRuntime`."""
+
+    def __init__(self, models: list[CrossModalDynamicAADNet]) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+
+    @torch.no_grad()
+    def forward(self, **kwargs: Any) -> dict[str, torch.Tensor]:
+        outs = [m(**kwargs) for m in self.models]
+        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
+        cand_mask = kwargs.get("cand_mask")
+        probs = F.softmax(logits, dim=-1)
+        if cand_mask is not None:
+            probs = probs * cand_mask.to(probs.device, probs.dtype)
+        return {
+            "logits": logits,
+            "probs": probs,
+            "alpha_gaze": torch.stack([o["alpha_gaze"] for o in outs], dim=0).mean(dim=0),
+            "alpha_imu": torch.stack([o["alpha_imu"] for o in outs], dim=0).mean(dim=0),
+            "alpha_ea": torch.stack([o["alpha_ea"] for o in outs], dim=0).mean(dim=0),
+        }
+
+
+def load_v2_fold_models(
+    *,
+    fold: int,
+    go_ckpt_dir: Path,
+    cm_ckpt_dir: Path,
+    seeds: tuple[int, ...] = (42, 100, 2026),
+) -> tuple[nn.Module, nn.Module]:
+    go_models: list[GammatoneOnsetAADNet] = []
+    cm_models: list[CrossModalDynamicAADNet] = []
+    for sv in seeds:
+        p_go = go_ckpt_dir / f"gammatone_onset_s{sv}_fold{fold:02d}.pt"
+        if p_go.is_file():
+            m = GammatoneOnsetAADNet()
+            m.load_state_dict(torch.load(str(p_go), map_location="cpu", weights_only=True))
+            m.eval()
+            go_models.append(m)
+
+        p_cm = cm_ckpt_dir / f"crossmodal_mh_s{sv}_fold{fold}.pt"
+        if p_cm.is_file():
+            sd = torch.load(str(p_cm), map_location="cpu", weights_only=True)
+            rs_ch = int(sd["base.rel_tcn.stem.weight"].shape[1]) if "base.rel_tcn.stem.weight" in sd else 11
+            im_ch = int(sd["base.imu_rel_tcn.stem.weight"].shape[1]) if "base.imu_rel_tcn.stem.weight" in sd else 8
+            c = CrossModalDynamicAADNet(rel_dim=14, rel_seq_ch=rs_ch, imu_rel_seq_ch=im_ch)
+            c.load_state_dict(sd, strict=True)
+            c.eval()
+            cm_models.append(c)
+
+    if not go_models:
+        raise FileNotFoundError(f"No GammatoneOnset checkpoints found for fold {fold} in {go_ckpt_dir}")
+    if not cm_models:
+        raise FileNotFoundError(f"No CrossModalDynamicAADNet checkpoints found for fold {fold} in {cm_ckpt_dir}")
+    return _GammatoneOnsetEnsemble(go_models), _CrossModalEnsemble(cm_models)
+
+
+def _summarize_arm(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    def _mean(k: str) -> float:
+        vals = [float(r[k]) for r in rows if r.get(k) is not None and np.isfinite(float(r[k]))]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    return {
+        "n_trials": len(rows),
+        "n_boosted": sum(1 for r in rows if r.get("first_boost_t_ms") is not None),
+        "hop_acc_mean": _mean("hop_acc_vs_target"),
+        "first_boost_mean_ms": _mean("first_boost_t_ms"),
+        "seg_1s_gain_mean_db": _mean("seg_1s_gain_db"),
+        "post_boost_gain_mean_db": _mean("si_sdr_gain_post_boost_db"),
+        "global_20s_gain_mean_db": _mean("si_sdr_gain_global_20s_db"),
+        "sep_p50_mean_ms": _mean("sep_step_p50_ms"),
+        "aad_p50_mean_ms": _mean("aad_step_p50_ms"),
+        "aad_p99_mean_ms": _mean("aad_step_p99_ms"),
+        "e2e_audio_p50_mean_ms": _mean("e2e_audio_p50_ms"),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Real-Time E2E 2-Speaker Benchmark: Baseline vs v2")
+    p.add_argument("--hf-root", type=Path, default=Path("/kaggle/working/hf_maestro_raw_cache"))
+    p.add_argument("--oof-npz", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--h1b-dir", type=Path, required=True)
+    p.add_argument("--selector-dir", type=Path, required=True)
+    p.add_argument("--go-ckpt-dir", type=Path, required=True)
+    p.add_argument("--cm-ckpt-dir", type=Path, required=True)
+    p.add_argument("--n-trials", type=int, default=10)
+    p.add_argument("--out-dir", type=Path, default=REPO_ROOT / "outputs" / "realtime_v2_e2e")
+    args = p.parse_args(argv)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    t_all = time.perf_counter()
+    prev_th = torch.get_num_threads()
+    torch.set_num_threads(1)
+
+    try:
+        cand_trials = s68.select_stratified_outer_trials(
+            oof_npz=args.oof_npz, split_manifest=args.manifest, n_trials=int(args.n_trials) + 4, seed=42
+        )
+        from huggingface_hub import snapshot_download
+
+        patterns: list[str] = []
+        for tr in cand_trials:
+            s_str, t_str = tr["subject_str"], tr["trial_str"]
+            patterns.extend(
+                [
+                    f"data/eeg/subject={s_str}/trial={t_str}.parquet",
+                    f"data/gaze/subject={s_str}/trial={t_str}.parquet",
+                    f"data/imu/subject={s_str}/trial={t_str}.parquet",
+                    f"media/timing/subject={s_str}/trial={t_str}.json",
+                    f"media/audio/{t_str}/*.flac",
+                ]
+            )
+        hf_root = Path(
+            snapshot_download(
+                repo_id="aspire-osu/maestro-eeg-dataset",
+                repo_type="dataset",
+                allow_patterns=patterns,
+                local_dir=str(args.hf_root),
+                max_workers=16,
+                token=os.environ.get("HF_TOKEN") or None,
+            )
+        )
+
+        # Load trials & filter to valid 2-speaker mixtures
+        picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for tr in cand_trials:
+            if len(picked) >= int(args.n_trials):
+                break
+            try:
+                td, az = s82._load_raw_trial_data(
+                    hf_root=hf_root, subject_str=tr["subject_str"], trial_str=tr["trial_str"], mode="real_az"
+                )
+                td["azimuths_deg"] = az
+                picked.append((tr, td))
+            except Exception as exc:
+                s80._log(f"[SKIP] {tr['subject_str']}/{tr['trial_str']}: {exc}")
+
+        if not picked:
+            raise RuntimeError("No valid trials loaded.")
+
+        devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
+        sep_cfg = CausalNeuralSeparatorConfig(n_sources=2, sample_rate=16000, step_ms=160.0, chunk_ms=400.0)
+        sep_fns = {d: make_speechbrain_sepformer_fn(device=d) for d in devices}
+
+        # 1. Pre-separate each trial ONCE in parallel across GPUs
+        n_tr = len(picked)
+        recorded_steps: list[tuple[np.ndarray, ...] | None] = [None] * n_tr
+        sep_slots = [(d, None) for d in devices]
+
+        def _sep_job(i: int, dev_str: str, _: Any) -> None:
+            tr, td = picked[i]
+            t0 = time.perf_counter()
+            aud_16k = np.asarray(td["aud_16khz"], dtype=np.float64)[:2]
+            rms = np.sqrt(np.mean(aud_16k ** 2, axis=1, keepdims=True) + 1e-12)
+            mix_mono = np.mean(aud_16k / rms * 0.08, axis=0).astype(np.float64)
+            rec = s80._RecordSepFn(sep_fns[dev_str])
+            sep = CausalOverlapNeuralSeparator(rec, sep_cfg)
+            step_in = int(sep._step_in)
+            for s0 in range(0, len(mix_mono), step_in):
+                sep.push_chunk(mix_mono[s0 : s0 + step_in])
+            recorded_steps[i] = tuple(rec.steps)
+            s80._log(f"SepFormer {i+1}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s)")
+
+        s80._log(f"Pre-separating {n_tr} 2-speaker trials across {devices}...")
+        s80._run_jobs_lockfree(n_tr, sep_slots, _sep_job)
+
+        # 2. Replay Baseline vs v2 across GPUs
+        base_rows: list[dict[str, Any] | None] = [None] * n_tr
+        v2_rows: list[dict[str, Any] | None] = [None] * n_tr
+        replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices for _ in range(2)]
+
+        def _replay_job(j: int, dev_str: str, stream_obj: Any) -> None:
+            i = j // 2
+            is_v2 = (j % 2) == 1
+            tr, td = picked[i]
+            fold = int(tr["fold"])
+            if is_v2:
+                ref_m, sel_m = load_v2_fold_models(fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir)
+                arm_name = "v2_crossmodal"
+            else:
+                ref_m, sel_m = s68._load_fold_models(fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+                arm_name = "baseline_h1b"
+
+            steps = recorded_steps[i]
+            assert steps is not None
+            use_cuda = dev_str.startswith("cuda")
+            s_ctx = torch.cuda.stream(stream_obj) if (use_cuda and stream_obj is not None) else nullcontext()
+            with s_ctx:
+                res = s71.run_realtime_neural_aad_e2e(
+                    ref_model=ref_m,
+                    selector=sel_m,
+                    separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
+                    trial_data=td,
+                    out_dir=args.out_dir / arm_name / f"{tr['subject_str']}_{tr['trial_str']}",
+                    n_sources=2,
+                    azimuths_deg=td["azimuths_deg"],
+                    device=dev_str,
+                    save_wav=False,
+                    window_sec=10.0,
+                    fast_lock_min_sec=1.5,
+                    data_label=arm_name.upper(),
+                )
+            if use_cuda and stream_obj is not None:
+                stream_obj.synchronize()
+            row = {
+                "trial": f"{tr['subject_str']}/{tr['trial_str']}",
+                "fold": fold,
+                "hop_acc_vs_target": float(res["hop_acc_vs_target"]),
+                "first_boost_t_ms": res["first_boost_t_ms"],
+                "seg_1s_gain_db": float(res["seg_si_sdr_gain_1s_db"]),
+                "si_sdr_gain_post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
+                "si_sdr_gain_global_20s_db": float(res["si_sdr_gain_global_20s_db"]),
+                "sep_step_p50_ms": float(res["sep_step_p50_ms"]),
+                "aad_step_p50_ms": float(res["aad_step_p50_ms"]),
+                "aad_step_p99_ms": float(res["aad_step_p99_ms"]),
+                "e2e_audio_p50_ms": float(res["e2e_audio_p50_ms"]),
+            }
+            if is_v2:
+                v2_rows[i] = row
+            else:
+                base_rows[i] = row
+
+        s80._log(f"Running {2 * n_tr} real-time E2E replays (Baseline vs v2)...")
+        s80._run_jobs_lockfree(2 * n_tr, replay_slots, _replay_job)
+
+        base_clean = [r for r in base_rows if r is not None]
+        v2_clean = [r for r in v2_rows if r is not None]
+        sum_base = _summarize_arm(base_clean)
+        sum_v2 = _summarize_arm(v2_clean)
+        rep = {"baseline": sum_base, "v2": sum_v2, "baseline_rows": base_clean, "v2_rows": v2_clean, "elapsed_sec": round(time.perf_counter() - t_all, 1)}
+        (args.out_dir / "realtime_v2_e2e_summary.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+
+        print(f"\n=== REAL-TIME E2E 2-SPEAKER BENCHMARK ({n_tr} TRIALS, RAW EEG+GAZE+IMU+AUDIO) ===")
+        for name, sm in (("Baseline (H1b + DynamicCore) ", sum_base), ("New v2 (Gam+Ons + CrossModal)", sum_v2)):
+            print(
+                f"{name} | boosted={sm['n_boosted']}/{sm['n_trials']} | hop_acc={sm['hop_acc_mean']:.4f} | "
+                f"first_boost={sm['first_boost_mean_ms']:.0f}ms | seg_1s={sm['seg_1s_gain_mean_db']:+.2f}dB | "
+                f"post_boost={sm['post_boost_gain_mean_db']:+.2f}dB | global={sm['global_20s_gain_mean_db']:+.2f}dB | "
+                f"aad_p50={sm['aad_p50_mean_ms']:.1f}ms | e2e_aud={sm['e2e_audio_p50_mean_ms']:.1f}ms"
+            )
+    finally:
+        torch.set_num_threads(prev_th)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

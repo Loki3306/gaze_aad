@@ -72,17 +72,21 @@ class CrossModalDynamicAADNet(nn.Module):
     def forward(
         self,
         *,
-        ea_logits: torch.Tensor,
         rel_feats: torch.Tensor,
-        rel_seq: torch.Tensor,
-        imu_rel_seq: torch.Tensor,
-        imu_slow: torch.Tensor,
-        imu_fast: torch.Tensor,
-        has_imu: torch.Tensor,
+        ea_logits: torch.Tensor | None = None,
+        eeg: torch.Tensor | None = None,
+        audio: list[torch.Tensor] | None = None,
+        rel_seq: torch.Tensor | None = None,
+        imu_rel_seq: torch.Tensor | None = None,
+        imu_slow: torch.Tensor | None = None,
+        imu_fast: torch.Tensor | None = None,
+        has_imu: torch.Tensor | None = None,
         cand_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         out = self.base(
             ea_logits=ea_logits,
+            eeg=eeg,
+            audio=audio,
             rel_feats=rel_feats,
             rel_seq=rel_seq,
             imu_rel_seq=imu_rel_seq,
@@ -133,4 +137,7 @@ class CrossModalDynamicAADNet(nn.Module):
             logits = logits.masked_fill(~mask, -1e4)
         out["alpha_ea"] = alpha_ea
         out["logits"] = logits
+        out["probs"] = F.softmax(logits / self.base.temperature.clamp(min=0.05), dim=-1)
+        if cand_mask is not None:
+            out["probs"] = out["probs"] * maskf
         return out
