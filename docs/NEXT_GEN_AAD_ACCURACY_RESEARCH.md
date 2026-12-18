@@ -54,3 +54,10 @@ This document records the research findings and controlled experimental roadmap 
      - **2 s (`128` smp):** EEG-Only `4w=0.2975, 2w=0.5509` | Multimodal (`EEG+Gaze+IMU`) **`4w=0.3736, 2w=0.6218`**
      - **5 s (`320` smp):** EEG-Only `4w=0.3516, 2w=0.5998` | Multimodal (`EEG+Gaze+IMU`) **`4w=0.4546, 2w=0.7006`**
      - **10 s (`640` smp):** EEG-Only `4w=0.4125, 2w=0.6539` (beats `H1b` 2-way `0.6495`) | Multimodal (`EEG+Gaze+IMU`) **`4w=0.4948, 2w=0.7344`** (beats `H1b 3-seed + stage2_dynamic_core` `0.4703 / 0.6905` on the same Gaze/IMU cache by **`+2.45 pp` 4-way** and **`+4.39 pp` 2-way**).
+
+5. **Experiment E — `CrossModalDynamicAADNet v2` (`src/models/cross_modal_dynamic_aad.py`, `scripts/91_crossmodal_multimodal_upgrade.py`):**
+   - *Design:* Adds dynamic `ea_reliability_gate` (`[q_gaze, q_doa, q_imu, ea_margin, ea_std, head_motion]`), full 8-ch `imu_rel_tcn` (`compute_imu_candidate_relative_sequence` with `imu_rel_yaw`), and zero-init Candidate-Equivariant Cross-Modal Self-Attention (`K` speaker tokens, `d=24`, 2 layers) trained with `CrossEntropy + 0.25 * PairwiseMarginRanking` over `GammatoneOnsetAADNet` 3-seed OOFs (`2s / 5s / 10s`).
+   - *Observed 3-Seed (`42, 100, 2026`) LOTO Result (Kaggle T4 x2, 5-fold, `622.4s`):*
+     - **2 s (`128` smp):** **`4w=0.4224`** (`+4.88 pp`), **`2w=0.6631`** (`+4.13 pp`) | 30s: `4w=0.5200, 2w=0.7350`
+     - **5 s (`320` smp):** **`4w=0.4898`** (`+3.52 pp`), **`2w=0.7154`** (`+1.48 pp`) | 30s: `4w=0.5969, 2w=0.8006`
+     - **10 s (`640` smp):** **`4w=0.5391`** (`+4.43 pp` vs `scripts/90` `0.4948`, `+4.31 pp` vs `probs_stage3_6_full` `0.4960`), **`2w=0.7514`** (`+1.70 pp` vs `0.7344`, `+4.16 pp` vs `probs_stage3_6_full` `0.7098`) | 30s: **`4w=0.6244, 2w=0.8094`**.
