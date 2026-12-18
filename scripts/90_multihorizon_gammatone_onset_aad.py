@@ -333,7 +333,8 @@ def _train_mh_selector_fold(
         gen = torch.Generator(device=device)
         gen.manual_seed(int(seed))
 
-        sel = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=9).to(device)
+        rel_ch = int(rseq_by_h_dev[HORIZONS_64HZ[0]].shape[2])
+        sel = DynamicCandidateAADNet(rel_dim=14, use_imu_encoder=True, use_rel_tcn=True, rel_seq_ch=rel_ch).to(device)
         opt = s80._make_fused_adamw(sel.parameters(), lr=lr, weight_decay=1e-4, use_cuda=use_cuda)
         scaler = torch.amp.GradScaler("cuda", enabled=use_cuda)
 
