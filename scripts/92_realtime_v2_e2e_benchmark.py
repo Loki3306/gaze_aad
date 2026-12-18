@@ -49,8 +49,8 @@ from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
 
 s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
 s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
-s82 = importlib.import_module("scripts.82_live_2spk_realtime_demo")
 
 
 class _GammatoneOnsetEnsemble(nn.Module):
@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         from huggingface_hub import snapshot_download
 
-        patterns: list[str] = []
+        patterns: list[str] = ["metadata/audio_layout.json", "metadata/audio_manifest.json"]
         for tr in cand_trials:
             s_str, t_str = tr["subject_str"], tr["trial_str"]
             patterns.extend(
@@ -191,16 +191,24 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-        # Load trials & filter to valid 2-speaker mixtures
+        # Load trials & filter to valid 2-speaker mixtures (exact s82 real_az pipeline)
+        all_az = [-67.5, -22.5, 22.5, 67.5]
         picked: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for tr in cand_trials:
             if len(picked) >= int(args.n_trials):
                 break
             try:
-                td, az = s82._load_raw_trial_data(
-                    hf_root=hf_root, subject_str=tr["subject_str"], trial_str=tr["trial_str"], mode="real_az"
+                base_td = s68._extract_raw_trial_from_hf(
+                    hf_root=hf_root,
+                    subj_str=tr["subject_str"],
+                    trial_str=tr["trial_str"],
+                    target_idx=tr["target_idx"],
+                    duration_sec=30.0,
                 )
-                td["azimuths_deg"] = az
+                td = s78.prepare_2spk_lr_trial(base_td, drop_gaze=False)
+                tgt = int(base_td.get("target_idx", 0))
+                comp = next(i for i in range(base_td["aud_16khz"].shape[0]) if i != tgt)
+                td["azimuths_deg"] = [all_az[i] for i in sorted([tgt, comp])]
                 picked.append((tr, td))
             except Exception as exc:
                 s80._log(f"[SKIP] {tr['subject_str']}/{tr['trial_str']}: {exc}")
@@ -209,8 +217,17 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("No valid trials loaded.")
 
         devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())] if torch.cuda.is_available() else ["cpu"]
-        sep_cfg = CausalNeuralSeparatorConfig(n_sources=2, sample_rate=16000, step_ms=160.0, chunk_ms=400.0)
-        sep_fns = {d: make_speechbrain_sepformer_fn(device=d) for d in devices}
+        sep_cfg = CausalNeuralSeparatorConfig(
+            n_sources=2, input_sr_hz=16000, model_sr_hz=8000, context_sec=1.6, step_sec=0.25
+        )
+        sep_fns = {
+            d: make_speechbrain_sepformer_fn(
+                model_id="speechbrain/sepformer-libri2mix",
+                savedir=str(args.out_dir / "sep_cache" / d.replace(":", "_")),
+                device=d,
+            )
+            for d in devices
+        }
 
         # 1. Pre-separate each trial ONCE in parallel across GPUs
         n_tr = len(picked)
