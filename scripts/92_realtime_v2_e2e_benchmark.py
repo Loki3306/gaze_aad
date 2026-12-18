@@ -229,45 +229,76 @@ def main(argv: list[str] | None = None) -> int:
             for d in devices
         }
 
-        # 1. Pre-separate each trial ONCE in parallel across GPUs
+        # 1. Pass 1: Run Baseline across GPUs while recording exact bit-accurate SepFormer steps
         n_tr = len(picked)
         recorded_steps: list[tuple[np.ndarray, ...] | None] = [None] * n_tr
-        sep_slots = [(d, None) for d in devices]
-
-        def _sep_job(i: int, dev_str: str, _: Any) -> None:
-            tr, td = picked[i]
-            t0 = time.perf_counter()
-            aud_16k = np.asarray(td["aud_16khz"], dtype=np.float64)[:2]
-            rms = np.sqrt(np.mean(aud_16k ** 2, axis=1, keepdims=True) + 1e-12)
-            mix_mono = np.mean(aud_16k / rms * 0.08, axis=0).astype(np.float64)
-            rec = s80._RecordSepFn(sep_fns[dev_str])
-            sep = CausalOverlapNeuralSeparator(rec, sep_cfg)
-            step_in = int(sep._step_in)
-            for s0 in range(0, len(mix_mono), step_in):
-                sep.push_chunk(mix_mono[s0 : s0 + step_in])
-            recorded_steps[i] = tuple(rec.steps)
-            s80._log(f"SepFormer {i+1}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s)")
-
-        s80._log(f"Pre-separating {n_tr} 2-speaker trials across {devices}...")
-        s80._run_jobs_lockfree(n_tr, sep_slots, _sep_job)
-
-        # 2. Replay Baseline vs v2 across GPUs
         base_rows: list[dict[str, Any] | None] = [None] * n_tr
         v2_rows: list[dict[str, Any] | None] = [None] * n_tr
-        replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices for _ in range(2)]
+        sep_slots = [(d, None) for d in devices]
 
-        def _replay_job(j: int, dev_str: str, stream_obj: Any) -> None:
-            i = j // 2
-            is_v2 = (j % 2) == 1
+        def _make_row(tr: dict[str, Any], res: dict[str, Any], aad_ms_log: list[float]) -> dict[str, Any]:
+            sep_p50 = float(res["separator_step_ms_p50"])
+            e2e_aud = float(res["separator_algorithmic_latency_ms"]) + sep_p50 + 20.0
+            return {
+                "trial": f"{tr['subject_str']}/{tr['trial_str']}",
+                "fold": int(tr["fold"]),
+                "hop_acc_vs_target": float(res["hop_acc_vs_target"]),
+                "first_boost_t_ms": res["first_boost_t_ms"],
+                "seg_1s_gain_db": float(res["seg_si_sdr_gain_active_db"]),
+                "si_sdr_gain_post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
+                "si_sdr_gain_global_20s_db": float(res["si_sdr_gain_global_20s_db"]),
+                "sep_step_p50_ms": sep_p50,
+                "aad_step_p50_ms": float(np.percentile(aad_ms_log, 50)) if aad_ms_log else 0.0,
+                "aad_step_p99_ms": float(np.percentile(aad_ms_log, 99)) if aad_ms_log else 0.0,
+                "e2e_audio_p50_ms": e2e_aud,
+            }
+
+        def _base_and_record_job(i: int, dev_str: str, _: Any) -> None:
             tr, td = picked[i]
             fold = int(tr["fold"])
-            if is_v2:
-                ref_m, sel_m = load_v2_fold_models(fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir)
-                arm_name = "v2_crossmodal"
-            else:
-                ref_m, sel_m = s68._load_fold_models(fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
-                arm_name = "baseline_h1b"
+            t0 = time.perf_counter()
+            if dev_str.startswith("cuda"):
+                torch.cuda.set_device(torch.device(dev_str))
+            ref_m, sel_m = s68._load_fold_models(fold=fold, h1b_ckpt_dir=args.h1b_dir, selector_ckpt_dir=args.selector_dir)
+            rec = s80._RecordSepFn(sep_fns[dev_str])
+            aad_ms_log: list[float] = []
+            res = s71.run_realtime_neural_aad_e2e(
+                ref_model=ref_m,
+                selector=sel_m,
+                separator=CausalOverlapNeuralSeparator(rec, sep_cfg),
+                trial_data=td,
+                out_dir=args.out_dir / "baseline_h1b" / f"{tr['subject_str']}_{tr['trial_str']}",
+                n_sources=2,
+                azimuths_deg=td["azimuths_deg"],
+                device=dev_str,
+                save_wav=False,
+                window_sec=10.0,
+                fast_lock_min_sec=1.5,
+                on_hop_callback=lambda ev: aad_ms_log.append(float(ev.get("aad_hop_ms", 0.0))),
+                data_label="BASELINE_H1B",
+            )
+            recorded_steps[i] = tuple(rec.steps)
+            row = _make_row(tr, res, aad_ms_log)
+            base_rows[i] = row
+            s80._log(
+                f"Baseline+Sep {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
+                f"hop_acc={row['hop_acc_vs_target']:.3f} boost={row['first_boost_t_ms']} post={row['si_sdr_gain_post_boost_db']:+.2f}dB"
+            )
 
+        s80._log(f"Pass 1/2: Running Baseline + recording Causal SepFormer across {devices}...")
+        s80._run_jobs_lockfree(n_tr, sep_slots, _base_and_record_job)
+        del sep_fns
+
+        # 2. Pass 2: Replay exact same separated streams through New v2 across multi-GPU streams
+        replay_slots = [(d, torch.cuda.Stream(device=torch.device(d)) if d.startswith("cuda") else None) for d in devices for _ in range(2)]
+
+        def _v2_replay_job(i: int, dev_str: str, stream_obj: Any) -> None:
+            tr, td = picked[i]
+            fold = int(tr["fold"])
+            t0 = time.perf_counter()
+            if dev_str.startswith("cuda"):
+                torch.cuda.set_device(torch.device(dev_str))
+            ref_m, sel_m = load_v2_fold_models(fold=fold, go_ckpt_dir=args.go_ckpt_dir, cm_ckpt_dir=args.cm_ckpt_dir)
             steps = recorded_steps[i]
             assert steps is not None
             aad_ms_log: list[float] = []
@@ -279,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                     selector=sel_m,
                     separator=CausalOverlapNeuralSeparator(s80._ReplaySepFn(steps), sep_cfg),
                     trial_data=td,
-                    out_dir=args.out_dir / arm_name / f"{tr['subject_str']}_{tr['trial_str']}",
+                    out_dir=args.out_dir / "v2_crossmodal" / f"{tr['subject_str']}_{tr['trial_str']}",
                     n_sources=2,
                     azimuths_deg=td["azimuths_deg"],
                     device=dev_str,
@@ -287,32 +318,19 @@ def main(argv: list[str] | None = None) -> int:
                     window_sec=10.0,
                     fast_lock_min_sec=1.5,
                     on_hop_callback=lambda ev: aad_ms_log.append(float(ev.get("aad_hop_ms", 0.0))),
-                    data_label=arm_name.upper(),
+                    data_label="V2_CROSSMODAL",
                 )
             if use_cuda and stream_obj is not None:
                 stream_obj.synchronize()
-            sep_p50 = float(res["separator_step_ms_p50"])
-            e2e_aud = float(res["separator_algorithmic_latency_ms"]) + sep_p50 + 20.0
-            row = {
-                "trial": f"{tr['subject_str']}/{tr['trial_str']}",
-                "fold": fold,
-                "hop_acc_vs_target": float(res["hop_acc_vs_target"]),
-                "first_boost_t_ms": res["first_boost_t_ms"],
-                "seg_1s_gain_db": float(res["seg_si_sdr_gain_active_db"]),
-                "si_sdr_gain_post_boost_db": float(res["si_sdr_gain_post_boost_db"]),
-                "si_sdr_gain_global_20s_db": float(res["si_sdr_gain_global_20s_db"]),
-                "sep_step_p50_ms": sep_p50,
-                "aad_step_p50_ms": float(np.percentile(aad_ms_log, 50)) if aad_ms_log else 0.0,
-                "aad_step_p99_ms": float(np.percentile(aad_ms_log, 99)) if aad_ms_log else 0.0,
-                "e2e_audio_p50_ms": e2e_aud,
-            }
-            if is_v2:
-                v2_rows[i] = row
-            else:
-                base_rows[i] = row
+            row = _make_row(tr, res, aad_ms_log)
+            v2_rows[i] = row
+            s80._log(
+                f"New v2       {i+1:2d}/{n_tr} {tr['subject_str']}/{tr['trial_str']} ({dev_str}, {time.perf_counter()-t0:.1f}s) | "
+                f"hop_acc={row['hop_acc_vs_target']:.3f} boost={row['first_boost_t_ms']} post={row['si_sdr_gain_post_boost_db']:+.2f}dB"
+            )
 
-        s80._log(f"Running {2 * n_tr} real-time E2E replays (Baseline vs v2)...")
-        s80._run_jobs_lockfree(2 * n_tr, replay_slots, _replay_job)
+        s80._log(f"Pass 2/2: Replaying New v2 across {len(replay_slots)} GPU stream slots...")
+        s80._run_jobs_lockfree(n_tr, replay_slots, _v2_replay_job)
 
         base_clean = [r for r in base_rows if r is not None]
         v2_clean = [r for r in v2_rows if r is not None]
