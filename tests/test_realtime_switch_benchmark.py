@@ -269,6 +269,77 @@ class TestAttentionSwitchSim(unittest.TestCase):
         self.assertGreater(metrics["pre_switch_si_sdr_gain_db"], 10.0)
         self.assertGreater(metrics["post_switch_si_sdr_gain_db"], 10.0)
 
+    def test_fast_horizon_switch_reset_triggers_on_confirmed_flip(self) -> None:
+        import torch
+        from src.deployment.audio_source_manager import SourceDetection
+        from src.deployment.raw_realtime_pipeline import RawDynamicAADPipeline
+        from src.deployment.stage3_6_streaming_runtime import DynamicAADRuntimeConfig, DynamicAADStreamingRuntime
+        from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
+        from src.models.ref_c_aad import RefCAADModel
+
+        class _GazeAlignSelector(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.rel_dim = 14
+                self.rel_tcn = None
+                self.imu_rel_tcn = None
+
+            def get_temperature(self) -> float:
+                return 1.0
+
+            def forward(self, *, rel_feats, cand_mask=None, **_kwargs):
+                logits = 4.0 * rel_feats[..., 0]
+                if cand_mask is not None:
+                    logits = logits.masked_fill(~cand_mask, -1e4)
+                probs = torch.softmax(logits, dim=-1)
+                z = torch.zeros_like(probs)
+                return {"logits": logits, "probs": probs, "alpha_gaze": z, "alpha_imu": z}
+
+        ref = RefCAADModel(n_eeg_ch=6, n_segments=1, audio_n_bands=8, direction="centred").eval()
+        sel = _GazeAlignSelector().eval()
+        rt = DynamicAADStreamingRuntime(sel, cfg=DynamicAADRuntimeConfig(k_max=2, hop_sec=0.5), device="cpu")
+        pipe = RawDynamicAADPipeline(
+            ref_model=ref,
+            runtime=rt,
+            window_samples_64hz=640,
+            fast_lock_min_sec=1.5,
+            n_audio_streams=2,
+            enable_switch_reset=True,
+            switch_margin_thresh=0.85,
+            switch_confirm_hops=2,
+        )
+        pipe.reset("switch_reset_test")
+
+        dets = [
+            SourceDetection(direction=np.array([-0.707, 0.0, 0.707]), confidence=0.9, stream_id="sep_0", source_id="sep_0"),
+            SourceDetection(direction=np.array([0.707, 0.0, 0.707]), confidence=0.9, stream_id="sep_1", source_id="sep_1"),
+        ]
+        rng = np.random.default_rng(123)
+        reset_times: list[float] = []
+        # 12s trial: [0, 6s) gaze left (sep_0), [6s, 12s) gaze right (sep_1)
+        for hop in range(24):
+            t0 = hop * 0.5
+            t1 = (hop + 1) * 0.5
+            pipe.push_eeg_chunk(rng.standard_normal((250, 6)).astype(np.float32) * 0.1)
+            pipe.push_audio_chunk(rng.standard_normal((2, 8000)).astype(np.float32) * 0.05)
+            g_t = np.linspace(t0 + 0.01, t1, 25)
+            g_dir = np.tile(np.array([-0.707, 0.0, 0.707] if t0 < 6.0 else [0.707, 0.0, 0.707], dtype=np.float32), (25, 1))
+            pipe.push_gaze_samples(g_t, g_dir, np.ones(25, dtype=bool))
+            i_t = np.linspace(t0 + 0.008, t1, 32)
+            pipe.push_imu_samples(
+                i_t,
+                np.tile(np.array([0.0, 9.81, 0.0], dtype=np.float32), (32, 1)),
+                np.zeros((32, 3), dtype=np.float32),
+                covered_until_rel_sec=t1,
+            )
+            res = pipe.step_if_ready(t_ms=t1 * 1000.0, detections=dets, has_doa=True)
+            if res.get("switch_reset"):
+                reset_times.append(t1)
+
+        self.assertGreaterEqual(len(reset_times), 1)
+        self.assertGreaterEqual(reset_times[0], 6.5)
+        self.assertLessEqual(reset_times[0], 8.5)
+
 
 class TestRealtimeSwitchBenchmarkScript(unittest.TestCase):
     def test_synthetic_smoke_e2e_cli(self) -> None:
