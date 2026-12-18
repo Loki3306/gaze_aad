@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.data.imu_sequence_builder import ACC_SCALE_MPS2, GYRO_SCALE_DPS
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
-from src.models.maestro_losses import anti_collapse, contrastive, null_hinges
+from src.models.maestro_losses import anti_collapse, contrastive
 from src.preprocessing.candidate_relative_geometry import (
     MAESTRO_SPEAKER_AZIMUTH_DEG,
     azimuth_deg_to_head_unit_vec,
@@ -61,6 +61,30 @@ HORIZONS_64HZ: tuple[int, ...] = (128, 320, 640)  # 2s, 5s, 10s
 HORIZON_PROBS: tuple[float, ...] = (0.25, 0.30, 0.45)
 
 
+def _fast_null_hinges(
+    head: Any,
+    brain_enc: torch.Tensor,
+    audio_pos: torch.Tensor,
+    subj_b: torch.Tensor,
+    trial_b: torch.Tensor,
+    gen: torch.Generator,
+    margin: float = 0.5,
+) -> torch.Tensor:
+    """Zero-sync GPU-vectorized trial-disjoint `null_hinges` (eliminates `torch.nonzero` syncs)."""
+    bsz = brain_enc.shape[0]
+    neg_valid = (subj_b[:, None] == subj_b[None, :]) & (trial_b[:, None] != trial_b[None, :])
+    has_neg = neg_valid.any(dim=1)
+    rand_w = torch.where(neg_valid, torch.rand((bsz, bsz), generator=gen, device=brain_enc.device), -1.0)
+    neg_idx = rand_w.argmax(dim=1)
+
+    s_real = head.score_from_corr(head.corr(brain_enc, audio_pos))
+    zero_term = F.softplus(margin - s_real).mean()  # corr(0, a) == 0 -> s_zero == 0
+    s_perm = head.score_from_corr(head.corr(brain_enc[neg_idx], audio_pos))
+    perm_vec = F.softplus(s_perm - s_real + margin)
+    perm_term = (perm_vec * has_neg.float()).sum() / has_neg.float().sum().clamp(min=1.0)
+    return zero_term + perm_term
+
+
 def _go_l3_loss(
     model: GammatoneOnsetAADNet,
     out: dict[str, Any],
@@ -68,6 +92,7 @@ def _go_l3_loss(
     y_canon: torch.Tensor,
     subj_b: torch.Tensor,
     trial_b: torch.Tensor,
+    gen: torch.Generator,
 ) -> torch.Tensor:
     device = yp_slot.device
     bsz = yp_slot.shape[0]
@@ -90,7 +115,7 @@ def _go_l3_loss(
             b_enc = out["branch_brain"][name].float()
             a_pos = out["branch_aud"][name][row_idx, yp_slot].float()
             l_clip = contrastive(br.head, b_enc, a_pos, subj_b, trial_id=trial_b)
-            l_null = null_hinges(br.head, b_enc, a_pos, margin=0.5, subject=subj_b, trial_id=trial_b)
+            l_null = _fast_null_hinges(br.head, b_enc, a_pos, subj_b, trial_b, gen, margin=0.5)
             l_vic = anti_collapse(b_enc)
             loss = loss + 1.0 * l_clip + 0.5 * l_null + 0.1 * l_vic
     return loss
@@ -170,7 +195,7 @@ def _train_go_fold(
                     bo.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
                     out = model.forward_detailed(eb.float(), ab_p.float(), spk_of_slot=slot_perm, include_train_heads=True)
-                    loss = _go_l3_loss(model, out, yp, yb, subj_dev[b], trial_dev[b])
+                    loss = _go_l3_loss(model, out, yp, yb, subj_dev[b], trial_dev[b], gen)
 
                 scaler.scale(loss).backward()
                 for n, bo in branch_opts.items():
@@ -437,7 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--epochs", type=int, default=36)
     p.add_argument("--patience", type=int, default=9)
     p.add_argument("--batch-size", type=int, default=32)
-    p.add_argument("--streams-per-gpu", type=int, default=2)
+    p.add_argument("--streams-per-gpu", type=int, default=3)
+    p.add_argument("--resume", action="store_true", help="Reuse existing Stage 1 checkpoints in --out-dir")
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args(argv)
 
@@ -510,14 +536,31 @@ def main(argv: list[str] | None = None) -> int:
             te_idx = np.asarray(f_obj["outer_test_gidx"], dtype=np.int64)
 
             eeg_d, aud_d, y_d, subj_d, trial_d = vram_banks[dev_str]
-            te_h, st, diag = _train_go_fold(
-                eeg_dev=eeg_d, aud_bkmt_dev=aud_d, y_dev=y_d, subj_dev=subj_d, trial_dev=trial_d,
-                subjects_np=subjects, tr_idx=tr_idx, va_idx=va_idx, te_idx=te_idx,
-                cuda_stream=stream_obj, epochs=epochs, patience=patience, batch_size=args.batch_size, seed=sv + f_idx,
-            )
+            ckpt_p = ckpt_dir / f"gammatone_onset_s{sv}_fold{int(f_obj['fold']):02d}.pt"
+            if args.resume and ckpt_p.is_file():
+                dev_t = torch.device(dev_str)
+                st_cpu = torch.load(str(ckpt_p), map_location="cpu", weights_only=True)
+                m_eval = GammatoneOnsetAADNet().to(dev_t)
+                m_eval.load_state_dict(st_cpu)
+                m_eval.eval()
+                te_t = torch.from_numpy(te_idx).to(device=dev_t, dtype=torch.long)
+                te_h = {}
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(dev_t.type == "cuda")):
+                    for t_h in HORIZONS_64HZ:
+                        te_h[t_h] = torch.cat(
+                            [m_eval(eeg_d[te_t[s0 : s0 + 128], :t_h].float(), aud_d[te_t[s0 : s0 + 128], :, :, :t_h].float()).float()
+                             for s0 in range(0, te_t.numel(), 128)], dim=0
+                        ).detach().cpu().numpy().astype(np.float32)
+                diag = {"best_ep": 0.0, "zero_max": 0.0}
+            else:
+                te_h, st, diag = _train_go_fold(
+                    eeg_dev=eeg_d, aud_bkmt_dev=aud_d, y_dev=y_d, subj_dev=subj_d, trial_dev=trial_d,
+                    subjects_np=subjects, tr_idx=tr_idx, va_idx=va_idx, te_idx=te_idx,
+                    cuda_stream=stream_obj, epochs=epochs, patience=patience, batch_size=args.batch_size, seed=sv + f_idx,
+                )
+                torch.save(st, ckpt_p)
             for h in HORIZONS_64HZ:
                 ea_by_h[h][si, te_idx] = te_h[h]
-            torch.save(st, ckpt_dir / f"gammatone_onset_s{sv}_fold{int(f_obj['fold']):02d}.pt")
             done_jobs.append(j_idx)
             m10 = s80.compute_4way_and_2way_metrics(te_h[640], y_all[te_idx], subjects[te_idx], trial_ids[te_idx])
             m2 = s80.compute_4way_and_2way_metrics(te_h[128], y_all[te_idx], subjects[te_idx], trial_ids[te_idx])
