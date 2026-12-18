@@ -124,9 +124,7 @@ class CausalWavLMChunkEncoder:
         x = torch.from_numpy(np.ascontiguousarray(chunks_bt)).to(device=self.device, dtype=torch.float32)
         # Per-chunk causal RMS normalization (matches WavLM feature extractor expectation)
         x = x / (x.pow(2).mean(dim=-1, keepdim=True).sqrt() + 1e-6)
-        use_fp16 = self.device.type == "cuda"
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_fp16):
-            out = self.model(x, output_hidden_states=True)
-            hs = torch.stack([out.hidden_states[i] for i in self.layers], dim=0).mean(dim=0)  # (B, T_f, 768)
-            z = torch.matmul(hs.float(), self.proj)  # (B, T_f, out_dim)
+        out = self.model(x, output_hidden_states=True)
+        hs = torch.stack([out.hidden_states[i] for i in self.layers], dim=0).mean(dim=0)  # (B, T_f, 768)
+        z = torch.matmul(hs.float(), self.proj)  # (B, T_f, out_dim)
         return z.detach().cpu().numpy().astype(np.float32)
