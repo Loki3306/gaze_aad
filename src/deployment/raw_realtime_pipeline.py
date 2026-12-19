@@ -26,6 +26,7 @@ from src.deployment.causal_dsp import (
 )
 from src.deployment.imu_streaming_preprocessor import RingBuffer2D, StatefulCausalIMUPreprocessor
 from src.deployment.stage3_6_streaming_runtime import DynamicAADStreamingRuntime
+from src.deployment.subject_calibration import CausalSubjectCalibrator
 from src.models.ref_c_aad import RefCAADModel
 
 _FAST_IDX = {c: i for i, c in enumerate(FAST_CHANNELS)}
@@ -144,6 +145,8 @@ class RawDynamicAADPipeline:
         enable_switch_reset: bool = False,
         switch_margin_thresh: float = 0.85,
         switch_confirm_hops: int = 2,
+        calibrate_subject: bool = False,
+        calibrator: CausalSubjectCalibrator | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.ref_model = ref_model.to(self.device).eval()
@@ -159,6 +162,12 @@ class RawDynamicAADPipeline:
         self.enable_switch_reset = bool(enable_switch_reset)
         self.switch_margin_thresh = float(switch_margin_thresh)
         self.switch_confirm_hops = max(1, int(switch_confirm_hops))
+        self.calibrate_subject = bool(calibrate_subject)
+        self.calibrator: CausalSubjectCalibrator | None = (
+            calibrator
+            if calibrator is not None
+            else (CausalSubjectCalibrator(n_channels=6) if self.calibrate_subject else None)
+        )
 
         self.eeg_prep = StatefulCausalEEGPreprocessor(eeg_channels)
         self.aud_prep = StatefulCausalGammatonePreprocessor(n_streams=self.n_audio_streams)
@@ -185,6 +194,8 @@ class RawDynamicAADPipeline:
     def reset(self, session_id: str = "raw_realtime_0") -> None:
         with self._sensor_lock:
             self.eeg_prep.reset()
+            if self.calibrator is not None:
+                self.calibrator.reset()
             self.aud_prep.reset()
             self.imu_prep.reset()
             self.gaze_tracker.reset()
@@ -220,6 +231,8 @@ class RawDynamicAADPipeline:
         with self._sensor_lock:
             out_64 = self.eeg_prep.process_chunk(raw_eeg_500hz_tc, emit_64hz=True)
             if len(out_64) > 0:
+                if self.calibrate_subject and self.calibrator is not None:
+                    out_64 = np.asarray(self.calibrator.whiten_eeg_chunk(out_64), dtype=np.float32)
                 self.eeg_ring.append(out_64)
             ms = (time.perf_counter() - t0) * 1000.0
             self._eeg_dsp_ms_accum += ms

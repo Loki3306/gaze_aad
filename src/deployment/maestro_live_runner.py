@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.data.imu_sequence_builder import ACC_SCALE_MPS2, FAST_CHANNELS, GYRO_SCALE_DPS, SLOW_CHANNELS
 from src.deployment.imu_streaming_preprocessor import TOBII_SENSOR_TO_BODY
 from src.deployment.attention_switch_sim import build_spliced_switch_trial
 from src.deployment.audio_renderer import MonoExtractionBoundary, RendererConfig, StreamMixerRenderer
@@ -47,13 +48,23 @@ from src.deployment.stage3_6_streaming_runtime import (
 )
 from src.deployment.v2_ensemble_loader import (
     auto_discover_v2_paths,
+    load_conformer_fold_models,
     load_switch_gru_fold_models,
     load_v2_fold_models,
+    load_v3_unified_fold_models,
 )
 from src.deployment.virtual_mic_array import VirtualArrayConfig, VirtualHeadsetArray
 from src.evaluation.melt_telemetry import MELTCollector
 from src.models.dynamic_candidate_aad import DynamicCandidateAADNet
 from src.models.ref_c_aad import RefCAADModel
+from src.models.v3_unified_multimodal import (
+    V3_HOP_FEATURE_DIM,
+    _compute_ea_sharpness,
+    build_v3_single_hop_features,
+)
+
+_FAST_IDX = {c: i for i, c in enumerate(FAST_CHANNELS)}
+_SLOW_IDX = {c: i for i, c in enumerate(SLOW_CHANNELS)}
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
@@ -89,6 +100,8 @@ class MaestroDiscoveredPaths:
     go_ckpt_dir: Path | None = None
     cm_ckpt_dir: Path | None = None
     gru_ckpt_dir: Path | None = None
+    conformer_ckpt_dir: Path | None = None
+    v3_unified_ckpt_dir: Path | None = None
 
 
 def auto_discover_maestro_paths(
@@ -101,10 +114,19 @@ def auto_discover_maestro_paths(
     go_ckpt_dir: Path | None = None,
     cm_ckpt_dir: Path | None = None,
     gru_ckpt_dir: Path | None = None,
+    conformer_ckpt_dir: Path | None = None,
+    v3_unified_ckpt_dir: Path | None = None,
     models_root: Path | None = None,
 ) -> MaestroDiscoveredPaths:
     """Auto-discover checkpoints, OOF npz, split manifest, and HF cache under `data_cache/models/`."""
-    explicit_v1 = (h1b_dir is not None or selector_dir is not None) and (go_ckpt_dir is None and cm_ckpt_dir is None)
+    explicit_v1 = (
+        (h1b_dir is not None or selector_dir is not None)
+        and (go_ckpt_dir is None and cm_ckpt_dir is None and conformer_ckpt_dir is None and v3_unified_ckpt_dir is None)
+    )
+    explicit_v2 = (
+        (go_ckpt_dir is not None or cm_ckpt_dir is not None or gru_ckpt_dir is not None)
+        and (conformer_ckpt_dir is None and v3_unified_ckpt_dir is None)
+    )
     m_root = models_root or (REPO_ROOT / "data_cache" / "models")
     d_root = REPO_ROOT / "data_cache"
 
@@ -171,12 +193,23 @@ def auto_discover_maestro_paths(
             hf_root = d_root / "hf_maestro_raw_cache"
 
     if not explicit_v1:
-        go_ckpt_dir, cm_ckpt_dir, gru_ckpt_dir = auto_discover_v2_paths(
-            models_root=m_root,
-            go_ckpt_dir=go_ckpt_dir,
-            cm_ckpt_dir=cm_ckpt_dir,
-            gru_ckpt_dir=gru_ckpt_dir,
-        )
+        if explicit_v2:
+            go_ckpt_dir, cm_ckpt_dir, gru_ckpt_dir = auto_discover_v2_paths(
+                models_root=m_root,
+                go_ckpt_dir=go_ckpt_dir,
+                cm_ckpt_dir=cm_ckpt_dir,
+                gru_ckpt_dir=gru_ckpt_dir,
+            )
+        else:
+            go_ckpt_dir, cm_ckpt_dir, gru_ckpt_dir, conformer_ckpt_dir, v3_unified_ckpt_dir = auto_discover_v2_paths(
+                models_root=m_root,
+                go_ckpt_dir=go_ckpt_dir,
+                cm_ckpt_dir=cm_ckpt_dir,
+                gru_ckpt_dir=gru_ckpt_dir,
+                conformer_ckpt_dir=conformer_ckpt_dir,
+                v3_unified_ckpt_dir=v3_unified_ckpt_dir,
+                include_v3=True,
+            )
 
     return MaestroDiscoveredPaths(
         h1b_dir=h1b_dir,
@@ -187,6 +220,8 @@ def auto_discover_maestro_paths(
         go_ckpt_dir=go_ckpt_dir,
         cm_ckpt_dir=cm_ckpt_dir,
         gru_ckpt_dir=gru_ckpt_dir,
+        conformer_ckpt_dir=conformer_ckpt_dir,
+        v3_unified_ckpt_dir=v3_unified_ckpt_dir,
     )
 
 
@@ -321,6 +356,200 @@ def load_raw_maestro_trial_from_hf(
     return aligned
 
 
+class _V3UnifiedSelectorAdapter(torch.nn.Module):
+    """Online per-hop adapter wrapping `V3RichLatentUnifiedNet` for `DynamicAADStreamingRuntime`."""
+
+    def __init__(
+        self,
+        *,
+        v3_unified: torch.nn.Module,
+        k_max: int = 4,
+        trail_samples: int = 128,
+    ) -> None:
+        super().__init__()
+        self.v3_unified = v3_unified
+        self.k_max = int(k_max)
+        self.trail_samples = int(trail_samples)
+        self.rel_tcn = None
+        self.imu_rel_tcn = None
+        self.rel_dim = 14
+        self.use_switch_head = True
+        self._h_prev: torch.Tensor | None = None
+        self._pending_hop_inputs: tuple[np.ndarray, ...] | None = None
+
+    def get_temperature(self) -> float:
+        return 1.0
+
+    def reset(self) -> None:
+        self._h_prev = None
+        self._pending_hop_inputs = None
+
+    def prepare_hop(
+        self,
+        *,
+        pipe: RawDynamicAADPipeline,
+        end_64: int,
+        detections: list[SourceDetection],
+        has_doa: bool,
+    ) -> None:
+        """Snapshot trailing causal gaze, IMU, and candidate DOA buffers for `build_v3_single_hop_features`."""
+        cur_trail = max(1, min(self.trail_samples, int(end_64)))
+        g_dir_np, g_val_np = pipe.gaze_tracker.read_window(end_64, cur_trail)
+        imu_out = pipe.imu_prep.read_window(end_64, cur_trail)
+        slow_w = np.nan_to_num(
+            np.asarray(imu_out["slow_v2"][:, : len(SLOW_CHANNELS)], dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        fast_w = np.nan_to_num(
+            np.asarray(imu_out["fast_v2"][:, : len(FAST_CHANNELS)], dtype=np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        has_imu_b = bool(imu_out["has_imu"])
+        ig_rad = np.nan_to_num(
+            np.deg2rad(
+                fast_w[:, [_FAST_IDX["gx_corr_s"], _FAST_IDX["gy_corr_s"], _FAST_IDX["gz_corr_s"]]]
+                * float(GYRO_SCALE_DPS)
+            ).astype(np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        ia_mps2 = np.nan_to_num(
+            (
+                fast_w[:, [_FAST_IDX["acc_dyn_x_s"], _FAST_IDX["acc_dyn_y_s"], _FAST_IDX["acc_dyn_z_s"]]]
+                * float(ACC_SCALE_MPS2)
+            ).astype(np.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        iv_np = ((slow_w[:, _SLOW_IDX["sample_valid"]] > 0.5) & has_imu_b).astype(np.float32)
+        ry_np = np.nan_to_num(slow_w[:, _SLOW_IDX["rel_yaw_rad"]].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        ry_np = ry_np - ry_np[0:1]
+
+        c_dirs = np.zeros((self.k_max, 3), dtype=np.float32)
+        c_dirs[:, 2] = 1.0
+        doa_conf = np.zeros((self.k_max,), dtype=np.float32)
+        k_act = min(len(detections), self.k_max)
+        for k in range(k_act):
+            d = np.asarray(detections[k].direction, dtype=np.float32)
+            nrm = float(np.linalg.norm(d))
+            if nrm > 1e-6:
+                c_dirs[k] = d / nrm
+            if has_doa:
+                doa_conf[k] = float(np.clip(getattr(detections[k], "confidence", 1.0), 0.0, 1.0))
+
+        self._pending_hop_inputs = (
+            np.asarray(g_dir_np, dtype=np.float32),
+            np.asarray(g_val_np, dtype=np.float32),
+            c_dirs,
+            doa_conf,
+            ig_rad,
+            ia_mps2,
+            iv_np,
+            ry_np,
+        )
+
+    @torch.no_grad()
+    def forward(self, **sel_kwargs: Any) -> dict[str, torch.Tensor]:
+        cand_mask = sel_kwargs.get("cand_mask")
+        ea_logits = sel_kwargs.get("ea_logits")
+        ea_logits_mh = sel_kwargs.get("ea_logits_mh")
+        rel_feats = sel_kwargs.get("rel_feats")
+
+        if cand_mask is not None:
+            bsz, k_max = cand_mask.shape
+            out_dev = cand_mask.device
+        elif ea_logits is not None:
+            bsz, k_max = ea_logits.shape
+            out_dev = ea_logits.device
+        else:
+            bsz, k_max = 1, self.k_max
+            out_dev = torch.device("cpu")
+
+        s_ea_2s = torch.zeros((bsz, k_max), dtype=torch.float32, device=out_dev)
+        s_ea_5s = torch.zeros((bsz, k_max), dtype=torch.float32, device=out_dev)
+        s_ea_10s = torch.zeros((bsz, k_max), dtype=torch.float32, device=out_dev)
+        if ea_logits_mh is not None and ea_logits_mh.shape[-1] >= 3:
+            k_use = min(k_max, ea_logits_mh.shape[1])
+            s_ea_2s[:, :k_use] = ea_logits_mh[:, :k_use, 0].to(device=out_dev, dtype=torch.float32)
+            s_ea_5s[:, :k_use] = ea_logits_mh[:, :k_use, 1].to(device=out_dev, dtype=torch.float32)
+            s_ea_10s[:, :k_use] = (
+                ea_logits[:, :k_use] if ea_logits is not None else ea_logits_mh[:, :k_use, 2]
+            ).to(device=out_dev, dtype=torch.float32)
+        elif ea_logits is not None:
+            k_use = min(k_max, ea_logits.shape[1])
+            ea_c = ea_logits[:, :k_use].to(device=out_dev, dtype=torch.float32)
+            s_ea_2s[:, :k_use] = ea_c
+            s_ea_5s[:, :k_use] = ea_c
+            s_ea_10s[:, :k_use] = ea_c
+
+        if self._pending_hop_inputs is not None:
+            g_dir_np, g_val_np, c_dirs_np, doa_np, ig_np, ia_np, iv_np, ry_np = self._pending_hop_inputs
+            c_dirs_use = c_dirs_np[:k_max]
+            doa_use = doa_np[:k_max]
+            g_dir_t = torch.from_numpy(g_dir_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, -1)
+            g_val_t = torch.from_numpy(g_val_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+            c_dir_t = torch.from_numpy(c_dirs_use).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, -1)
+            doa_t = torch.from_numpy(doa_use).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+            ig_t = torch.from_numpy(ig_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, -1)
+            ia_t = torch.from_numpy(ia_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1, -1)
+            iv_t = torch.from_numpy(iv_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+            ry_t = torch.from_numpy(ry_np).to(device=out_dev, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+            x_bkd = build_v3_single_hop_features(
+                s_ea_2s=s_ea_2s,
+                s_ea_5s=s_ea_5s,
+                s_ea_10s=s_ea_10s,
+                gaze_dir_head=g_dir_t,
+                gaze_valid=g_val_t,
+                cand_dir_head=c_dir_t,
+                doa_conf=doa_t,
+                imu_gyro_head=ig_t,
+                imu_acc_head=ia_t,
+                imu_valid=iv_t,
+                imu_rel_yaw=ry_t,
+                cand_mask=cand_mask,
+                fs=64.0,
+                hop_samples=32,
+                stride=4,
+                validate_linear_acc=False,
+            )
+        else:
+            x_bkd = torch.zeros((bsz, k_max, V3_HOP_FEATURE_DIM), dtype=torch.float32, device=out_dev)
+            ea_margin, ea_std = _compute_ea_sharpness(s_ea_10s, cand_mask=cand_mask)
+            x_bkd[:, :, 0] = s_ea_2s
+            x_bkd[:, :, 1] = s_ea_5s
+            x_bkd[:, :, 2] = s_ea_10s
+            x_bkd[:, :, 3] = ea_margin
+            x_bkd[:, :, 4] = ea_std
+            if rel_feats is not None:
+                k_use = min(k_max, rel_feats.shape[1])
+                r_use = min(14, rel_feats.shape[-1])
+                x_bkd[:, :k_use, 5 : 5 + r_use] = rel_feats[:, :k_use, :r_use].to(device=out_dev, dtype=torch.float32)
+
+        try:
+            v3_dev = next(self.v3_unified.parameters()).device
+        except StopIteration:
+            v3_dev = out_dev
+
+        mask_arg = cand_mask.to(device=v3_dev) if cand_mask is not None else None
+        out, h_next = self.v3_unified.step(x_bkd.to(device=v3_dev), self._h_prev, cand_mask=mask_arg)
+        self._h_prev = h_next
+        return {
+            "logits": out["logits"].to(device=out_dev),
+            "probs": out["probs"].to(device=out_dev),
+            "switch_prob": out["switch_prob"].to(device=out_dev),
+            "alpha_gaze": x_bkd[:, :, 16].to(device=out_dev),
+            "alpha_imu": x_bkd[:, :, 18].to(device=out_dev),
+            "s_gaze": x_bkd[:, :, 24].to(device=out_dev),
+            "s_imu": x_bkd[:, :, 25].to(device=out_dev),
+        }
+
+
 class MaestroLiveRunner:
     """1.0x real-time MAESTRO replay engine driving TelemetryFrame v1 & 16 kHz audio chunks."""
 
@@ -335,6 +564,9 @@ class MaestroLiveRunner:
         go_ckpt_dir: Path | None = None,
         cm_ckpt_dir: Path | None = None,
         gru_ckpt_dir: Path | None = None,
+        conformer_ckpt_dir: Path | None = None,
+        v3_unified_ckpt_dir: Path | None = None,
+        calibrate_subject: bool | None = None,
         trial_id: str | None = None,
         sep_mode: str = "oracle_streams",
         device: str = "cpu",
@@ -371,6 +603,8 @@ class MaestroLiveRunner:
             go_ckpt_dir=go_ckpt_dir,
             cm_ckpt_dir=cm_ckpt_dir,
             gru_ckpt_dir=gru_ckpt_dir,
+            conformer_ckpt_dir=conformer_ckpt_dir,
+            v3_unified_ckpt_dir=v3_unified_ckpt_dir,
         )
         self.h1b_dir = paths.h1b_dir
         self.selector_dir = paths.selector_dir
@@ -380,9 +614,13 @@ class MaestroLiveRunner:
         self.go_ckpt_dir = paths.go_ckpt_dir
         self.cm_ckpt_dir = paths.cm_ckpt_dir
         self.gru_ckpt_dir = paths.gru_ckpt_dir
+        self.conformer_ckpt_dir = paths.conformer_ckpt_dir
+        self.v3_unified_ckpt_dir = paths.v3_unified_ckpt_dir
 
+        has_v3 = self.conformer_ckpt_dir is not None and self.v3_unified_ckpt_dir is not None
         has_v2 = self.go_ckpt_dir is not None and self.cm_ckpt_dir is not None
-        self.use_bocpd = bool(use_bocpd) if use_bocpd is not None else bool(has_v2 and self.gru_ckpt_dir is None)
+        self.calibrate_subject = bool(calibrate_subject) if calibrate_subject is not None else bool(has_v3)
+        self.use_bocpd = bool(use_bocpd) if use_bocpd is not None else bool(has_v2 and not has_v3 and self.gru_ckpt_dir is None)
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -468,7 +706,7 @@ class MaestroLiveRunner:
         self._mod_enabled: dict[str, bool] = {"eeg": True, "gaze": True, "imu": True}
 
         # Load initial trial if assets are available
-        has_any_ckpt = has_v2 or (self.h1b_dir is not None and self.selector_dir is not None)
+        has_any_ckpt = has_v3 or has_v2 or (self.h1b_dir is not None and self.selector_dir is not None)
         if trial_id is not None or (has_any_ckpt and self.hf_root is not None):
             init_id = trial_id or (self._trial_catalog[0]["trial_id"] if self._trial_catalog else "S04/eval_016")
             self.select_trial(init_id)
@@ -574,7 +812,22 @@ class MaestroLiveRunner:
 
     def _get_fold_models(self, fold: int) -> tuple[Any, Any, Any | None, str]:
         if fold not in self._fold_cache:
-            if self.go_ckpt_dir is not None and self.cm_ckpt_dir is not None:
+            if self.conformer_ckpt_dir is not None and self.v3_unified_ckpt_dir is not None:
+                is_cpu = self.device == "cpu"
+                ref_m = load_conformer_fold_models(
+                    fold=fold,
+                    conformer_ckpt_dir=self.conformer_ckpt_dir,
+                    fast_cpu=is_cpu,
+                    device=self.device,
+                )
+                v3_m = load_v3_unified_fold_models(
+                    fold=fold,
+                    v3_unified_ckpt_dir=self.v3_unified_ckpt_dir,
+                    fast_cpu=is_cpu,
+                    device=self.device,
+                )
+                self._fold_cache[fold] = (ref_m, v3_m, v3_m, "v3_conformer_unified")
+            elif self.go_ckpt_dir is not None and self.cm_ckpt_dir is not None:
                 is_cpu = self.device == "cpu"
                 ref_m, sel_m = load_v2_fold_models(
                     fold=fold,
@@ -596,7 +849,7 @@ class MaestroLiveRunner:
             else:
                 if self.h1b_dir is None or self.selector_dir is None:
                     raise FileNotFoundError(
-                        "Missing V2 (go/cm) or V1 (h1b/selector) checkpoint directories."
+                        "Missing V3 (conformer/v3_unified), V2 (go/cm), or V1 (h1b/selector) checkpoint directories."
                     )
                 ref_m, sel_m = load_fold_models(
                     fold=fold,
@@ -686,7 +939,14 @@ class MaestroLiveRunner:
 
         eff_selector = selector
         gru_adapter: Any = None
-        if gru_model is not None:
+        if backend_name == "v3_conformer_unified" and gru_model is not None:
+            gru_adapter = _V3UnifiedSelectorAdapter(
+                v3_unified=gru_model,
+                k_max=int(cfg.k_max),
+            )
+            gru_adapter.reset()
+            eff_selector = gru_adapter
+        elif gru_model is not None:
             s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
             gru_adapter = s71._SwitchGRUSelectorAdapter(
                 selector=selector,
@@ -699,7 +959,8 @@ class MaestroLiveRunner:
         runtime = DynamicAADStreamingRuntime(eff_selector, cfg=cfg, melt=melt, device="cpu")
         if hasattr(self, "_sel_hook_handle") and self._sel_hook_handle is not None:
             self._sel_hook_handle.remove()
-        self._sel_hook_handle = selector.register_forward_hook(_sel_hook)
+        hook_target = eff_selector if backend_name == "v3_conformer_unified" else selector
+        self._sel_hook_handle = hook_target.register_forward_hook(_sel_hook)
 
         pipe = RawDynamicAADPipeline(
             ref_model=ref_model,
@@ -708,6 +969,7 @@ class MaestroLiveRunner:
             fast_lock_min_sec=1.5,
             device=self.device,
             n_audio_streams=4,
+            calibrate_subject=self.calibrate_subject,
         )
 
         raw_target = int(trial_data.get("target_idx", 0))

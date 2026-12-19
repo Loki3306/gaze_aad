@@ -16,11 +16,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.data.imu_sequence_builder import FAST_CHANNELS, SLOW_CHANNELS
+from src.models.causal_conformer_aad import CausalConformerAADNet
 from src.models.causal_switch_gru import CausalSwitchGRUHead
 from src.models.cross_modal_dynamic_aad import CrossModalDynamicAADNet
 from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
 from src.models.parallel_multifeature_aad import compute_causal_normalized_onsets
 from src.models.ref_c_aad import compute_crop_width
+from src.models.v3_unified_multimodal import V3RichLatentUnifiedNet
 
 _LOG = logging.getLogger(__name__)
 
@@ -879,5 +881,382 @@ def compile_fast_cpu_switch_gru(
             wrapper.disable_jit()
     except Exception as exc:
         _LOG.warning("SwitchGRU parity check errored (%s); falling back to eager.", exc)
+        wrapper.disable_jit()
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
+# 5. V3 CausalConformerAADNet & V3RichLatentUnifiedNet
+# ---------------------------------------------------------------------------
+
+
+class _ConformerCouplingEnsembleModule(nn.Module):
+    def __init__(self, models: Sequence[CausalConformerAADNet]) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+
+    def forward(self, eeg_btc: torch.Tensor, aud_gam_bkmt: torch.Tensor) -> torch.Tensor:
+        outs = [m(eeg_btc, aud_gam_bkmt) for m in self.models]
+        return torch.stack(outs, dim=0).mean(dim=0)
+
+
+class _ConformerMultiHorizonEnsembleModule(nn.Module):
+    def __init__(
+        self,
+        models: Sequence[CausalConformerAADNet],
+        horizons_64hz: tuple[int, ...] = (128, 320, 640),
+    ) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+        self.horizons_64hz = tuple(int(h) for h in horizons_64hz)
+
+    def forward(self, eeg_btc: torch.Tensor, aud_gam_bkmt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        aud_ons_bkmt = compute_causal_normalized_onsets(aud_gam_bkmt)
+        s_full_list: list[torch.Tensor] = []
+        s_mh_list: list[torch.Tensor] = []
+        for m in self.models:
+            eeg_feat = m.eeg_frontend(eeg_btc)
+            br_g = m.branches["gammatone"]
+            br_o = m.branches["onset_flux"]
+            sf_g, smh_g = br_g.score_candidates_multihorizon(
+                br_g.encode_eeg_branch(eeg_feat),
+                aud_gam_bkmt,
+                eeg_btc,
+                horizons_64hz=self.horizons_64hz,
+            )
+            sf_o, smh_o = br_o.score_candidates_multihorizon(
+                br_o.encode_eeg_branch(eeg_feat),
+                aud_ons_bkmt,
+                eeg_btc,
+                horizons_64hz=self.horizons_64hz,
+            )
+            s_full_list.append(m.gammatone_weight * sf_g + m.onset_weight * sf_o)
+            s_mh_list.append(m.gammatone_weight * smh_g + m.onset_weight * smh_o)
+        return torch.stack(s_full_list, dim=0).mean(dim=0), torch.stack(s_mh_list, dim=0).mean(dim=0)
+
+
+class FastCPUConformerWrapper(nn.Module):
+    """TorchScript-optimized CPU wrapper for `CausalConformerAADNet` ensembles."""
+
+    def __init__(
+        self,
+        models: Sequence[CausalConformerAADNet] | nn.Module,
+        *,
+        default_t: int = 640,
+        default_horizons: tuple[int, ...] = (128, 320, 640),
+        enable_jit: bool = True,
+    ) -> None:
+        super().__init__()
+        raw_models = _unwrap_models(models)
+        self.models = nn.ModuleList(raw_models)
+        self.default_t = int(default_t)
+        self.default_horizons = tuple(int(h) for h in default_horizons)
+        self.is_traced = False
+        self.parity_max_diff: float = 0.0
+
+        first = raw_models[0]
+        self._n_eeg_ch = int(getattr(first, "n_eeg_ch", 6))
+        self._n_bands = int(getattr(first, "audio_n_bands", 8))
+
+        self._jit_coupling_cache: dict[int, torch.jit.ScriptModule] = {}
+        self._jit_mh_cache: dict[tuple[int, tuple[int, ...]], torch.jit.ScriptModule] = {}
+        self._eager_coupling = _ConformerCouplingEnsembleModule(raw_models)
+        self._eager_mh = _ConformerMultiHorizonEnsembleModule(raw_models, self.default_horizons)
+
+        if enable_jit:
+            self._pretrace_defaults()
+
+    def _pretrace_defaults(self) -> None:
+        try:
+            eeg_ex = torch.zeros(1, self.default_t, self._n_eeg_ch, dtype=torch.float32)
+            aud_ex = torch.zeros(1, 2, self._n_bands, self.default_t, dtype=torch.float32)
+            coup_mod = _ConformerCouplingEnsembleModule(list(self.models))
+            mh_mod = _ConformerMultiHorizonEnsembleModule(list(self.models), self.default_horizons)
+            self._jit_coupling_cache[self.default_t] = _trace_and_optimize(coup_mod, (eeg_ex, aud_ex))
+            self._jit_mh_cache[(self.default_t, self.default_horizons)] = _trace_and_optimize(mh_mod, (eeg_ex, aud_ex))
+            self.is_traced = True
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            _LOG.warning("FastCPUConformerWrapper JIT trace failed, falling back to eager: %s", exc)
+            self._jit_coupling_cache.clear()
+            self._jit_mh_cache.clear()
+            self.is_traced = False
+
+    def disable_jit(self) -> None:
+        self._jit_coupling_cache.clear()
+        self._jit_mh_cache.clear()
+        self.is_traced = False
+
+    @torch.no_grad()
+    def forward(self, eeg_btc: torch.Tensor, aud_gam_bkmt: torch.Tensor) -> torch.Tensor:
+        t_len = int(eeg_btc.shape[1])
+        if self.is_traced and t_len in self._jit_coupling_cache:
+            return self._jit_coupling_cache[t_len](eeg_btc, aud_gam_bkmt)
+        return self._eager_coupling(eeg_btc, aud_gam_bkmt)
+
+    @torch.no_grad()
+    def forward_candidate_coupling(self, eeg_btc: torch.Tensor, audio_list: list[torch.Tensor]) -> torch.Tensor:
+        stacked_bktm = torch.stack(audio_list, dim=1)  # (B, K, T, M)
+        aud_gam_bkmt = stacked_bktm.permute(0, 1, 3, 2).contiguous()
+        return self.forward(eeg_btc, aud_gam_bkmt)
+
+    @torch.no_grad()
+    def forward_multihorizon_coupling(
+        self,
+        eeg_btc: torch.Tensor,
+        audio_list: list[torch.Tensor],
+        horizons_64hz: tuple[int, ...] = (128, 320, 640),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        t_len = int(eeg_btc.shape[1])
+        hz = tuple(int(h) for h in horizons_64hz)
+        key = (t_len, hz)
+        if self.is_traced and key in self._jit_mh_cache:
+            aud_gam_bkmt = torch.stack(audio_list, dim=1).permute(0, 1, 3, 2).contiguous()
+            return self._jit_mh_cache[key](eeg_btc, aud_gam_bkmt)
+
+        pairs = [m.forward_multihorizon_coupling(eeg_btc, audio_list, horizons_64hz=hz) for m in self.models]
+        s_full = torch.stack([p[0] for p in pairs], dim=0).mean(dim=0)
+        s_mh = torch.stack([p[1] for p in pairs], dim=0).mean(dim=0)
+        return s_full, s_mh
+
+
+class _V3UnifiedStepEnsembleModule(nn.Module):
+    def __init__(self, models: Sequence[V3RichLatentUnifiedNet], *, use_cand_mask: bool) -> None:
+        super().__init__()
+        self.models = nn.ModuleList(models)
+        self.use_cand_mask = bool(use_cand_mask)
+
+    def forward(
+        self,
+        x_bkd: torch.Tensor,
+        h_prev: torch.Tensor,
+        cand_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cm_arg = cand_mask if self.use_cand_mask else None
+        logits_list: list[torch.Tensor] = []
+        sw_logit_list: list[torch.Tensor] = []
+        sw_prob_list: list[torch.Tensor] = []
+        h_next_list: list[torch.Tensor] = []
+        for idx, m in enumerate(self.models):
+            out_i, h_next_i = m.step(x_bkd, h_prev[idx], cand_mask=cm_arg)
+            logits_list.append(out_i["logits"])
+            sw_logit_list.append(out_i["switch_logit"])
+            sw_prob_list.append(out_i["switch_prob"])
+            h_next_list.append(h_next_i)
+        logits = torch.stack(logits_list, dim=0).mean(dim=0)
+        probs = F.softmax(logits, dim=-1)
+        if self.use_cand_mask:
+            probs = probs * cand_mask.to(probs.dtype)
+        switch_logit = torch.stack(sw_logit_list, dim=0).mean(dim=0)
+        switch_prob = torch.stack(sw_prob_list, dim=0).mean(dim=0)
+        h_next = torch.stack(h_next_list, dim=0)
+        return logits, probs, switch_logit, switch_prob, h_next
+
+
+class FastCPUV3UnifiedWrapper(nn.Module):
+    """TorchScript-optimized CPU wrapper for `V3RichLatentUnifiedNet` ensembles."""
+
+    def __init__(
+        self,
+        models: Sequence[V3RichLatentUnifiedNet] | nn.Module,
+        *,
+        enable_jit: bool = True,
+    ) -> None:
+        super().__init__()
+        raw_models = _unwrap_models(models)
+        self.models = nn.ModuleList(raw_models)
+        self.is_traced = False
+        self.parity_max_diff: float = 0.0
+
+        first = raw_models[0]
+        self._in_dim = int(first.in_dim)
+        self._num_layers = int(first.num_layers)
+        self._hidden_size = int(first.hidden_size)
+        self._jit_step: dict[bool, torch.jit.ScriptModule] = {}
+
+        if enable_jit:
+            self._pretrace_defaults()
+
+    def _pretrace_defaults(self) -> None:
+        try:
+            x_ex = torch.zeros(1, 2, self._in_dim, dtype=torch.float32)
+            h_ex = torch.zeros(len(self.models), self._num_layers, 1, 2, self._hidden_size, dtype=torch.float32)
+            cm_ex = torch.ones(1, 2, dtype=torch.bool)
+            for use_cm in (False, True):
+                mod = _V3UnifiedStepEnsembleModule(list(self.models), use_cand_mask=use_cm)
+                self._jit_step[use_cm] = _trace_and_optimize(mod, (x_ex, h_ex, cm_ex))
+            self.is_traced = True
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            _LOG.warning("FastCPUV3UnifiedWrapper JIT trace failed, falling back to eager: %s", exc)
+            self._jit_step.clear()
+            self.is_traced = False
+
+    def disable_jit(self) -> None:
+        self._jit_step.clear()
+        self.is_traced = False
+
+    @torch.no_grad()
+    def step(
+        self,
+        x_bkd: torch.Tensor,
+        h_prev: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        bsz, n_cand, _ = x_bkd.shape
+        if h_prev is None:
+            h_in = torch.zeros(
+                len(self.models),
+                self._num_layers,
+                bsz,
+                n_cand,
+                self._hidden_size,
+                dtype=x_bkd.dtype,
+                device=x_bkd.device,
+            )
+        else:
+            h_in = h_prev
+
+        use_cm = cand_mask is not None
+        if self.is_traced and use_cm in self._jit_step:
+            cm_arg = cand_mask if cand_mask is not None else torch.ones((bsz, n_cand), dtype=torch.bool, device=x_bkd.device)
+            logits, probs, switch_logit, switch_prob, h_next = self._jit_step[use_cm](x_bkd, h_in, cm_arg)
+            return {
+                "logits": logits,
+                "probs": probs,
+                "switch_logit": switch_logit,
+                "switch_prob": switch_prob,
+            }, h_next
+
+        outs: list[dict[str, torch.Tensor]] = []
+        h_nexts: list[torch.Tensor] = []
+        for idx, m in enumerate(self.models):
+            h_i = h_prev[idx] if h_prev is not None else None
+            out_i, h_next_i = m.step(x_bkd, h_i, cand_mask=cand_mask)
+            outs.append(out_i)
+            h_nexts.append(h_next_i)
+        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
+        probs = F.softmax(logits, dim=-1)
+        if cand_mask is not None:
+            probs = probs * cand_mask.to(probs.device, probs.dtype)
+        switch_logit = torch.stack([o["switch_logit"] for o in outs], dim=0).mean(dim=0)
+        switch_prob = torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0)
+        return {
+            "logits": logits,
+            "probs": probs,
+            "switch_logit": switch_logit,
+            "switch_prob": switch_prob,
+        }, torch.stack(h_nexts, dim=0)
+
+    @torch.no_grad()
+    def forward_sequence(
+        self,
+        x_bktd: torch.Tensor,
+        cand_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        outs = [m.forward_sequence(x_bktd, cand_mask=cand_mask) for m in self.models]
+        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
+        probs = F.softmax(logits, dim=-1)
+        if cand_mask is not None:
+            cm = cand_mask.to(probs.device, probs.dtype)
+            if cm.ndim == 2:
+                cm = cm.unsqueeze(1)
+            probs = probs * cm
+        return {
+            "logits": logits,
+            "probs": probs,
+            "switch_logit": torch.stack([o["switch_logit"] for o in outs], dim=0).mean(dim=0),
+            "switch_prob": torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0),
+        }
+
+    @torch.no_grad()
+    def forward(
+        self,
+        x_bktd: torch.Tensor,
+        cand_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        return self.forward_sequence(x_bktd, cand_mask=cand_mask)
+
+
+def compile_fast_cpu_conformer(
+    models: Sequence[CausalConformerAADNet] | nn.Module,
+    *,
+    tol: float = 1e-3,
+    default_t: int = 640,
+    horizons_64hz: tuple[int, ...] = (128, 320, 640),
+) -> FastCPUConformerWrapper:
+    """Compile and parity-verify a `FastCPUConformerWrapper` (`max |d_logit| < tol`)."""
+    raw_models = _unwrap_models(models)
+    wrapper = FastCPUConformerWrapper(raw_models, default_t=default_t, default_horizons=horizons_64hz, enable_jit=True)
+    if not wrapper.is_traced:
+        return wrapper
+
+    try:
+        gen = torch.Generator().manual_seed(3)
+        max_diff = 0.0
+        for k_cand in (2, 4):
+            eeg = torch.randn(1, default_t, wrapper._n_eeg_ch, generator=gen)
+            aud_list = [torch.randn(1, default_t, wrapper._n_bands, generator=gen) for _ in range(k_cand)]
+            with torch.no_grad():
+                eager_pairs = [
+                    m.forward_multihorizon_coupling(eeg, aud_list, horizons_64hz=horizons_64hz) for m in raw_models
+                ]
+                eager_sf = torch.stack([p[0] for p in eager_pairs], dim=0).mean(dim=0)
+                eager_smh = torch.stack([p[1] for p in eager_pairs], dim=0).mean(dim=0)
+                fast_sf, fast_smh = wrapper.forward_multihorizon_coupling(eeg, aud_list, horizons_64hz=horizons_64hz)
+                d_sf = float((fast_sf - eager_sf).abs().max().item())
+                d_smh = float((fast_smh - eager_smh).abs().max().item())
+                max_diff = max(max_diff, d_sf, d_smh)
+        wrapper.parity_max_diff = max_diff
+        if max_diff >= tol or not torch.isfinite(torch.tensor(max_diff)):
+            _LOG.warning("Conformer parity check failed (max_diff=%.3e >= %.3e); falling back to eager.", max_diff, tol)
+            wrapper.disable_jit()
+    except Exception as exc:
+        _LOG.warning("Conformer parity check errored (%s); falling back to eager.", exc)
+        wrapper.disable_jit()
+    return wrapper
+
+
+def compile_fast_cpu_v3_unified(
+    models: Sequence[V3RichLatentUnifiedNet] | nn.Module,
+    *,
+    tol: float = 1e-3,
+) -> FastCPUV3UnifiedWrapper:
+    """Compile and parity-verify a `FastCPUV3UnifiedWrapper` (`max |d_logit| < tol`)."""
+    raw_models = _unwrap_models(models)
+    wrapper = FastCPUV3UnifiedWrapper(raw_models, enable_jit=True)
+    if not wrapper.is_traced:
+        return wrapper
+
+    try:
+        gen = torch.Generator().manual_seed(4)
+        max_diff = 0.0
+        for k_cand in (2, 4):
+            for use_cm in (False, True):
+                cm = torch.ones(1, k_cand, dtype=torch.bool) if use_cm else None
+                if cm is not None and k_cand == 4:
+                    cm[:, -1] = False
+                h_e: list[torch.Tensor | None] = [None] * len(raw_models)
+                h_f: torch.Tensor | None = None
+                for _ in range(2):
+                    x = torch.randn(1, k_cand, wrapper._in_dim, generator=gen)
+                    with torch.no_grad():
+                        eager_logits_list: list[torch.Tensor] = []
+                        eager_sw_list: list[torch.Tensor] = []
+                        for idx, m in enumerate(raw_models):
+                            o_i, h_next_i = m.step(x, h_e[idx], cand_mask=cm)
+                            h_e[idx] = h_next_i
+                            eager_logits_list.append(o_i["logits"])
+                            eager_sw_list.append(o_i["switch_prob"])
+                        eager_logits = torch.stack(eager_logits_list, dim=0).mean(dim=0)
+                        eager_sw = torch.stack(eager_sw_list, dim=0).mean(dim=0)
+                        fast_out, h_f = wrapper.step(x, h_f, cand_mask=cm)
+                        d_lg = float((fast_out["logits"] - eager_logits).abs().max().item())
+                        d_sw = float((fast_out["switch_prob"] - eager_sw).abs().max().item())
+                        max_diff = max(max_diff, d_lg, d_sw)
+        wrapper.parity_max_diff = max_diff
+        if max_diff >= tol or not torch.isfinite(torch.tensor(max_diff)):
+            _LOG.warning("V3Unified parity check failed (max_diff=%.3e >= %.3e); falling back to eager.", max_diff, tol)
+            wrapper.disable_jit()
+    except Exception as exc:
+        _LOG.warning("V3Unified parity check errored (%s); falling back to eager.", exc)
         wrapper.disable_jit()
     return wrapper
