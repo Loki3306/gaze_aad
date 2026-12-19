@@ -3080,6 +3080,7 @@ class DynamicAADStreamingRuntime:
         gaze_fresh_frac: float = 0.0,
         imu_valid_frac: float = 0.0,
         deadline_budget_ms: float | None = None,
+        stream_vad: Sequence[bool] | dict[Any, bool] | None = None,
     ) -> dict[str, Any]:
         """Run one slow inference/tracking/filtering/controller hop (decoupled from audio callback)."""
         with self._inference_lock:
@@ -3278,7 +3279,7 @@ class DynamicAADStreamingRuntime:
             )
             stage_ms["selector_infer_ms"] = (time.perf_counter() - t0) * 1000.0
 
-            # 4. Temporal attention filter (ema | hmm | bocpd)
+            # 4. Temporal attention filter (ema | hmm | bocpd) + optional VAD silence hold
             t0 = time.perf_counter()
             from src.deployment.bocpd_switch_filter import CausalBOCPDAttentionFilter
 
@@ -3291,7 +3292,45 @@ class DynamicAADStreamingRuntime:
                 if eff_onset_prior is None:
                     eff_onset_prior = probs_full
 
-            if isinstance(self.temporal_filter, CausalBOCPDAttentionFilter):
+            active_ids = [
+                cand_batch["source_ids"][i] if cand_batch["source_ids"][i] is not None else f"slot_{i}"
+                for i in active_slots
+            ]
+            stream_ids = [cand_batch["stream_ids"][i] for i in active_slots]
+
+            def _slot_vad(slot_idx: int, sid: Any, stid: Any) -> bool:
+                if stream_vad is None:
+                    return True
+                if isinstance(stream_vad, dict):
+                    if stid is not None and stid in stream_vad:
+                        return bool(stream_vad[stid])
+                    if sid in stream_vad:
+                        return bool(stream_vad[sid])
+                    return True
+                seq_v = list(stream_vad)
+                return bool(seq_v[slot_idx]) if slot_idx < len(seq_v) else True
+
+            active_vad = (
+                [_slot_vad(int(slot_i), sid, stid) for slot_i, sid, stid in zip(active_slots, active_ids, stream_ids)]
+                if stream_vad is not None and active_k > 0
+                else None
+            )
+            cur_cp_prob = float(getattr(self.temporal_filter, "changepoint_prob", 0.0))
+            switch_override = bool(sw_prob_val >= 0.55 or cur_cp_prob >= 0.40 or eff_onset >= 0.45)
+
+            hold_filter_silence = (
+                bool(self.controller.cfg.vad_freeze_enable)
+                and active_vad is not None
+                and not any(active_vad)
+                and getattr(self.temporal_filter, "_initialized", False)
+                and self.controller.active_source_id in active_ids
+                and self.controller._vad_frozen_sec < float(self.controller.cfg.vad_max_freeze_sec)
+                and not switch_override
+            )
+
+            if hold_filter_silence:
+                post_full = self.temporal_filter.posterior
+            elif isinstance(self.temporal_filter, CausalBOCPDAttentionFilter):
                 scores_mh = np.repeat(scores_full[:, None], 3, axis=1)
                 can_slice_mh = (rel_feats is None and gaze_dir_head is not None and gaze_valid is not None)
                 for h_idx, h_len in ((0, 128),):
@@ -3394,21 +3433,22 @@ class DynamicAADStreamingRuntime:
 
             # 5. AudioController (A_conf | B_heintz | C_hybrid) + atomic snapshot swap
             t0 = time.perf_counter()
+            post_cp_prob = float(getattr(self.temporal_filter, "changepoint_prob", 0.0))
+            switch_override_ctrl = bool(switch_override or post_cp_prob >= 0.40)
+            vad_frozen_flag = False
             if active_k > 0:
                 active_probs = post_full[active_slots]
-                active_ids = [
-                    cand_batch["source_ids"][i] if cand_batch["source_ids"][i] is not None else f"slot_{i}"
-                    for i in active_slots
-                ]
                 ctrl_state = self.controller.update_attention(
                     active_probs,
                     delta_t=self.cfg.hop_sec,
                     source_ids=active_ids,
                     has_doa=has_doa,
+                    stream_vad=active_vad,
+                    switch_override=switch_override_ctrl,
                 )
+                vad_frozen_flag = bool(ctrl_state.get("vad_frozen", False))
                 gains_lin = dict(zip(active_ids, [float(g) for g in ctrl_state.get("target_gains_lin", [1.0] * active_k)]))
                 # Map stream_ids too if renderer keys streams by stream_id or source_id
-                stream_ids = [cand_batch["stream_ids"][i] for i in active_slots]
                 for sid, stid in zip(active_ids, stream_ids):
                     if stid is not None and stid != sid:
                         gains_lin[str(stid)] = gains_lin[sid]
@@ -3518,7 +3558,9 @@ class DynamicAADStreamingRuntime:
                 "cand_mask": cand_mask_np,
                 "probs": probs_full,
                 "posterior": post_full,
-                "changepoint_prob": float(getattr(self.temporal_filter, "changepoint_prob", 0.0)),
+                "changepoint_prob": post_cp_prob,
+                "switch_prob": sw_prob_val,
+                "vad_frozen": vad_frozen_flag,
                 "alpha_gaze": alpha_g_full,
                 "alpha_imu": alpha_i_full,
                 "controller": ctrl_state,

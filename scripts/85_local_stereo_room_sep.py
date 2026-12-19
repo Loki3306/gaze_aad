@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import math
 import sys
 import threading
 import time
@@ -58,11 +59,13 @@ class StereoSpatialSeparator:
         self._ola_norm = float(np.sum(self._win ** 2) / c.hop)
         freqs = np.fft.rfftfreq(c.n_fft, d=1.0 / c.sr_hz)
         self._ipd_band = ((freqs >= c.ipd_low_hz) & (freqs <= c.ipd_high_hz)).astype(np.float64)
-        self.mode: str = "split"  # "raw" | "split" | "left" | "right"
+        self.mode: str = "split"  # "raw" | "split" | "left" | "right" | "guided"
+        self.ab_monitor: str = "enhanced"  # "enhanced" | "raw_mix" | "mute"
         self.gain: float = 1.2
         self.swap_mic_lr: bool = False
         self.auto_level: bool = True
         self.sharpness: float = c.sharpness
+        self._ctrl_lock = threading.Lock()
         self.reset()
 
     def reset(self) -> None:
@@ -74,9 +77,31 @@ class StereoSpatialSeparator:
         self._ch_rms_ema = np.array([1e-3, 1e-3], dtype=np.float64)
         self._agc_l_rms: float = c.agc_target_rms
         self._agc_r_rms: float = c.agc_target_rms
+        self._target_gains_lr = np.array([1.0, 1.0], dtype=np.float64)
+        self._cur_gains_lr = np.array([1.0, 1.0], dtype=np.float64)
+        self._ab_enh_blend: float = 1.0
+        self._ab_mute_blend: float = 1.0
+        self.last_raw_mix_hop = np.zeros(c.hop, dtype=np.float64)
+        self.last_enh_hop = np.zeros(c.hop, dtype=np.float64)
         self.last_proc_ms: float = 0.0
         self.last_left_level: float = 0.0
         self.last_right_level: float = 0.0
+
+    def set_target_gains(self, gain_left_lin: float, gain_right_lin: float) -> None:
+        """Thread-safely update desired linear `[L, R]` gains for `"guided"` mode."""
+        gl = float(np.clip(gain_left_lin, 0.02, 8.0)) if math.isfinite(float(gain_left_lin)) else 1.0
+        gr = float(np.clip(gain_right_lin, 0.02, 8.0)) if math.isfinite(float(gain_right_lin)) else 1.0
+        with self._ctrl_lock:
+            self._target_gains_lr[0] = gl
+            self._target_gains_lr[1] = gr
+
+    def set_ab_monitor(self, monitor: str) -> None:
+        """Set instant A/B monitor state (`"enhanced"` | `"raw_mix"` | `"mute"`)."""
+        m = "raw_mix" if monitor == "raw" else str(monitor)
+        if m not in ("enhanced", "raw_mix", "mute"):
+            raise ValueError(f"Unsupported ab_monitor {monitor!r}")
+        with self._ctrl_lock:
+            self.ab_monitor = m
 
     def process_hop(self, stereo_hop: np.ndarray) -> np.ndarray:
         """Process `(hop, 2)` float32/64 stereo input -> `(hop, 2)` separated output."""
@@ -155,16 +180,56 @@ class StereoSpatialSeparator:
 
         g = float(self.gain)
         mode = self.mode
+        with self._ctrl_lock:
+            tgt_gl, tgt_gr = float(self._target_gains_lr[0]), float(self._target_gains_lr[1])
+            ab_mon = self.ab_monitor
+
+        raw_mono = 0.5 * (ch0 + ch1) * g
         if mode == "raw":
-            y0 = 0.5 * (ch0 + ch1) * g
-            y1 = y0
+            enh_l, enh_r = raw_mono, raw_mono
         elif mode == "left":
-            y0 = y1 = outL * g
+            enh_l = enh_r = outL * g
         elif mode == "right":
-            y0 = y1 = outR * g
+            enh_l = enh_r = outR * g
+        elif mode == "guided":
+            tau = max(0.25 * float(c.sr_hz), 1.0)
+            alpha_g = 1.0 - math.exp(-1.0 / tau)
+            n_idx = np.arange(1, c.hop + 1, dtype=np.float64)
+            dec = (1.0 - alpha_g) ** n_idx
+            gl_traj = tgt_gl + (self._cur_gains_lr[0] - tgt_gl) * dec
+            gr_traj = tgt_gr + (self._cur_gains_lr[1] - tgt_gr) * dec
+            self._cur_gains_lr[0] = float(gl_traj[-1])
+            self._cur_gains_lr[1] = float(gr_traj[-1])
+            # Equal-loudness mix at neutral (1.0, 1.0), continuously steering as confidence rises
+            guided_mono = 0.5 * (gl_traj * outL + gr_traj * outR) * g
+            enh_l, enh_r = guided_mono, guided_mono
         else:  # "split"
-            y0 = outL * g
-            y1 = outR * g
+            enh_l = outL * g
+            enh_r = outR * g
+
+        enh_mono = 0.5 * (enh_l + enh_r)
+        self.last_raw_mix_hop = np.tanh(raw_mono)
+        self.last_enh_hop = np.tanh(enh_mono)
+
+        # Click-free 20 ms linear crossfade for instant A/B monitor toggle ("enhanced" <-> "raw_mix" <-> "mute")
+        tgt_enh_w = 1.0 if ab_mon == "enhanced" else 0.0
+        tgt_mute_w = 0.0 if ab_mon == "mute" else 1.0
+        fade_step = min(1.0, float(c.hop) / max(0.020 * float(c.sr_hz), 1.0))
+
+        def _lin_step(cur_v: float, tgt_v: float) -> float:
+            if tgt_v > cur_v:
+                return min(tgt_v, cur_v + fade_step)
+            return max(tgt_v, cur_v - fade_step)
+
+        next_enh_w = _lin_step(self._ab_enh_blend, tgt_enh_w)
+        next_mute_w = _lin_step(self._ab_mute_blend, tgt_mute_w)
+        w_enh = np.linspace(self._ab_enh_blend, next_enh_w, c.hop, dtype=np.float64)
+        w_mute = np.linspace(self._ab_mute_blend, next_mute_w, c.hop, dtype=np.float64)
+        self._ab_enh_blend = float(next_enh_w)
+        self._ab_mute_blend = float(next_mute_w)
+
+        y0 = (w_enh * enh_l + (1.0 - w_enh) * raw_mono) * w_mute
+        y1 = (w_enh * enh_r + (1.0 - w_enh) * raw_mono) * w_mute
 
         out = np.stack([np.tanh(y0), np.tanh(y1)], axis=1).astype(np.float32)
         self.last_proc_ms = (time.perf_counter() - t0) * 1000.0

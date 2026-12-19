@@ -1,4 +1,4 @@
-﻿"""Decoupled confidence-aware audio amplification controller.
+"""Decoupled confidence-aware audio amplification controller.
 
 Runs independently of the slower neural attention-estimation thread:
   1. Smooths candidate probabilities via time-aware EMA:
@@ -49,6 +49,10 @@ class AudioControllerConfig:
     temperature: float = 1.0
     # Fixed mix headroom divisor (independent of instantaneous K_t).
     mix_reference_k: float = 4.0
+    # Causal VAD silence-freeze (hold lock across brief speech pauses).
+    vad_freeze_enable: bool = False
+    vad_max_freeze_sec: float = 2.5
+    vad_hold_decay_after_sec: float = 1.0
     # Controllers B/C (Heintz-style engineering adaptation).
     heintz_horizon_sec: float = 4.0  # N_step = max(1, horizon / delta_t)
     gain_min_db: float = -6.0
@@ -109,12 +113,15 @@ class ConfidenceAwareAudioController:
             self._pending_count: int = 0
             self._elapsed_since_switch_req: float = 0.0
             self._switch_req_active: bool = False
+            self._vad_frozen_sec: float = 0.0
+            self.vad_frozen: bool = False
 
             # Telemetry counters
             self.n_updates: int = 0
             self.n_low_conf_neutral: int = 0
             self.n_no_doa: int = 0
             self.n_invalid_sensor: int = 0
+            self.n_vad_frozen_updates: int = 0
             self.source_switch_count: int = 0
             self.gain_transition_count: int = 0
             self.switching_latencies: list[float] = []
@@ -283,11 +290,16 @@ class ConfidenceAwareAudioController:
         source_ids: Sequence[Any] | None = None,
         has_doa: bool = True,
         sensor_valid: bool = True,
+        stream_vad: Sequence[bool] | dict[Any, bool] | None = None,
+        switch_override: bool = False,
     ) -> dict[str, Any]:
         """Update time-aware EMA state & target gains from latest calibrated model output.
 
         `source_ids` may change between calls (dynamic `K_t`): state for ids that
         disappeared is purged and `active_source_id` is cleared if it vanished.
+        When `cfg.vad_freeze_enable` and `stream_vad` show the active locked
+        speaker in a short pause (`< vad_max_freeze_sec`) without `switch_override`,
+        holds EMA and active lock steady across the silence gap.
         """
         p = self._to_probs(probs, logits)
 
@@ -301,6 +313,15 @@ class ConfidenceAwareAudioController:
         dt = max(float(delta_t), 1e-4)
         alpha = 1.0 - math.exp(-dt / max(float(self.cfg.tau_sec), 1e-4))
 
+        vad_flags: np.ndarray | None = None
+        if stream_vad is not None:
+            if isinstance(stream_vad, dict):
+                vad_flags = np.array([bool(stream_vad.get(sid, True)) for sid in sids], dtype=bool)
+            else:
+                seq = list(stream_vad)
+                if len(seq) == k:
+                    vad_flags = np.array([bool(v) for v in seq], dtype=bool)
+
         with self._lock:
             self.n_updates += 1
             if not has_doa:
@@ -310,10 +331,29 @@ class ConfidenceAwareAudioController:
 
             self._purge_stale_ids(sids)
             self.source_ids = list(sids)
+
+            hold_silence = False
+            if (
+                bool(self.cfg.vad_freeze_enable)
+                and vad_flags is not None
+                and self.active_source_id in sids
+                and not bool(switch_override)
+            ):
+                act_idx = sids.index(self.active_source_id)
+                if not bool(vad_flags[act_idx]) and self._vad_frozen_sec < float(self.cfg.vad_max_freeze_sec):
+                    hold_silence = True
+                    self._vad_frozen_sec += dt
+                    self.vad_frozen = True
+                    self.n_vad_frozen_updates += 1
+
+            if not hold_silence:
+                self._vad_frozen_sec = 0.0
+                self.vad_frozen = False
+
             new_ema: dict[Any, float] = {}
             for idx, sid in enumerate(sids):
                 prev = self.ema_by_id.get(sid, 1.0 / k)
-                new_ema[sid] = (1.0 - alpha) * prev + alpha * float(p[idx])
+                new_ema[sid] = prev if hold_silence else ((1.0 - alpha) * prev + alpha * float(p[idx]))
                 self.current_gains_by_id.setdefault(sid, 1.0)
                 self.target_gains_by_id.setdefault(sid, 1.0)
                 self.gain_db_by_id.setdefault(sid, 0.0)
@@ -326,7 +366,20 @@ class ConfidenceAwareAudioController:
             conf_level, margin, norm_cert = self._compute_confidence_level(ema_vec)
             prev_targets = np.array([self.target_gains_by_id[sid] for sid in sids], dtype=np.float64)
 
-            tgt_db, comp_db = self._apply_gain_policy(sids, p, ema_vec, conf_level, norm_cert, dt)
+            if hold_silence and self.active_source_id in sids:
+                # Hold active lock; gently taper extreme gain only after hold_decay_after_sec.
+                hold_conf = max(conf_level, 0.25)
+                if self._vad_frozen_sec > float(self.cfg.vad_hold_decay_after_sec):
+                    span = max(float(self.cfg.vad_max_freeze_sec) - float(self.cfg.vad_hold_decay_after_sec), 1e-3)
+                    rem = max(0.0, 1.0 - (self._vad_frozen_sec - float(self.cfg.vad_hold_decay_after_sec)) / span)
+                    hold_conf *= rem
+                tgt_db, comp_db = self._interpolate_gains_db(hold_conf)
+                tgt_lin = float(db_to_linear(tgt_db))
+                comp_lin = float(db_to_linear(comp_db))
+                for sid in sids:
+                    self.target_gains_by_id[sid] = tgt_lin if sid == self.active_source_id else comp_lin
+            else:
+                tgt_db, comp_db = self._apply_gain_policy(sids, p, ema_vec, conf_level, norm_cert, dt)
 
             new_targets = np.array([self.target_gains_by_id[sid] for sid in sids], dtype=np.float64)
             if np.max(np.abs(new_targets - prev_targets)) > 1e-4:
@@ -349,6 +402,8 @@ class ConfidenceAwareAudioController:
                 "target_gain_db": tgt_db,
                 "competitor_gain_db": comp_db,
                 "target_gains_lin": new_targets.copy(),
+                "vad_frozen": bool(self.vad_frozen),
+                "vad_frozen_sec": float(self._vad_frozen_sec),
             }
 
     def process_audio_frame(

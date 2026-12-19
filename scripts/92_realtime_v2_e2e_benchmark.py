@@ -44,170 +44,18 @@ from src.deployment.neural_separator import (
     CausalOverlapNeuralSeparator,
     make_speechbrain_sepformer_fn,
 )
-from src.models.causal_switch_gru import CausalSwitchGRUHead
-from src.models.cross_modal_dynamic_aad import CrossModalDynamicAADNet
-from src.models.gammatone_onset_aad import GammatoneOnsetAADNet
+from src.deployment.v2_ensemble_loader import (
+    CrossModalEnsemble as _CrossModalEnsemble,
+    GammatoneOnsetEnsemble as _GammatoneOnsetEnsemble,
+    SwitchGRUEnsemble as _SwitchGRUEnsemble,
+    load_switch_gru_fold_models,
+    load_v2_fold_models,
+)
 
 s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
 s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
 s78 = importlib.import_module("scripts.78_two_speaker_lr_benchmark")
 s80 = importlib.import_module("scripts.80_loso_eeg_truth_study")
-
-
-class _GammatoneOnsetEnsemble(nn.Module):
-    """3-seed ensemble wrapper exposing `forward_candidate_coupling` for `RawDynamicAADPipeline`."""
-
-    def __init__(self, models: list[GammatoneOnsetAADNet]) -> None:
-        super().__init__()
-        self.models = nn.ModuleList(models)
-
-    @torch.no_grad()
-    def forward_candidate_coupling(self, eeg_btc: torch.Tensor, audio: list[torch.Tensor]) -> torch.Tensor:
-        outs = [m.forward_candidate_coupling(eeg_btc, audio) for m in self.models]
-        return torch.stack(outs, dim=0).mean(dim=0)
-
-    @torch.no_grad()
-    def forward_multihorizon_coupling(
-        self,
-        eeg_btc: torch.Tensor,
-        audio: list[torch.Tensor],
-        horizons_64hz: tuple[int, ...] = (128, 320, 640),
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        pairs = [m.forward_multihorizon_coupling(eeg_btc, audio, horizons_64hz=horizons_64hz) for m in self.models]
-        s_full = torch.stack([p[0] for p in pairs], dim=0).mean(dim=0)
-        s_mh = torch.stack([p[1] for p in pairs], dim=0).mean(dim=0)
-        return s_full, s_mh
-
-
-class _CrossModalEnsemble(nn.Module):
-    """3-seed `CrossModalDynamicAADNet` ensemble drop-in for `DynamicAADStreamingRuntime`."""
-
-    def __init__(self, models: list[CrossModalDynamicAADNet]) -> None:
-        super().__init__()
-        self.models = nn.ModuleList(models)
-
-    @property
-    def rel_tcn(self) -> nn.Module | None:
-        return self.models[0].rel_tcn if len(self.models) > 0 else None
-
-    @property
-    def imu_rel_tcn(self) -> nn.Module | None:
-        return self.models[0].imu_rel_tcn if len(self.models) > 0 else None
-
-    @property
-    def rel_dim(self) -> int:
-        return self.models[0].rel_dim if len(self.models) > 0 else 14
-
-    @property
-    def use_switch_head(self) -> bool:
-        return bool(len(self.models) > 0 and getattr(self.models[0], "use_switch_head", False))
-
-    @torch.no_grad()
-    def forward(self, **kwargs: Any) -> dict[str, torch.Tensor]:
-        outs = [m(**kwargs) for m in self.models]
-        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
-        cand_mask = kwargs.get("cand_mask")
-        probs = F.softmax(logits, dim=-1)
-        if cand_mask is not None:
-            probs = probs * cand_mask.to(probs.device, probs.dtype)
-        res = {
-            "logits": logits,
-            "probs": probs,
-            "alpha_gaze": torch.stack([o["alpha_gaze"] for o in outs], dim=0).mean(dim=0),
-            "alpha_imu": torch.stack([o["alpha_imu"] for o in outs], dim=0).mean(dim=0),
-            "alpha_ea": torch.stack([o["alpha_ea"] for o in outs], dim=0).mean(dim=0),
-        }
-        if len(outs) > 0 and "switch_prob" in outs[0]:
-            res["switch_prob"] = torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0)
-        return res
-
-
-def load_v2_fold_models(
-    *,
-    fold: int,
-    go_ckpt_dir: Path,
-    cm_ckpt_dir: Path,
-    seeds: tuple[int, ...] = (42, 100, 2026),
-) -> tuple[nn.Module, nn.Module]:
-    go_models: list[GammatoneOnsetAADNet] = []
-    cm_models: list[CrossModalDynamicAADNet] = []
-    for sv in seeds:
-        p_go = go_ckpt_dir / f"gammatone_onset_s{sv}_fold{fold:02d}.pt"
-        if p_go.is_file():
-            m = GammatoneOnsetAADNet()
-            m.load_state_dict(torch.load(str(p_go), map_location="cpu", weights_only=True))
-            m.eval()
-            go_models.append(m)
-
-        p_cm = cm_ckpt_dir / f"crossmodal_mh_s{sv}_fold{fold}.pt"
-        if p_cm.is_file():
-            sd = torch.load(str(p_cm), map_location="cpu", weights_only=True)
-            rs_ch = int(sd["base.rel_tcn.stem.weight"].shape[1]) if "base.rel_tcn.stem.weight" in sd else 11
-            im_ch = int(sd["base.imu_rel_tcn.stem.weight"].shape[1]) if "base.imu_rel_tcn.stem.weight" in sd else 8
-            use_sw = "switch_det_mlp.0.weight" in sd
-            c = CrossModalDynamicAADNet(
-                rel_dim=14,
-                rel_seq_ch=rs_ch,
-                imu_rel_seq_ch=im_ch,
-                use_switch_head=use_sw,
-            )
-            c.load_state_dict(sd, strict=True)
-            c.eval()
-            cm_models.append(c)
-
-    if not go_models:
-        raise FileNotFoundError(f"No GammatoneOnset checkpoints found for fold {fold} in {go_ckpt_dir}")
-    if not cm_models:
-        raise FileNotFoundError(f"No CrossModalDynamicAADNet checkpoints found for fold {fold} in {cm_ckpt_dir}")
-    return _GammatoneOnsetEnsemble(go_models), _CrossModalEnsemble(cm_models)
-
-
-class _SwitchGRUEnsemble(nn.Module):
-    """3-seed `CausalSwitchGRUHead` ensemble exposing `step(...)`."""
-
-    def __init__(self, models: list[CausalSwitchGRUHead]) -> None:
-        super().__init__()
-        self.models = nn.ModuleList(models)
-
-    @torch.no_grad()
-    def step(
-        self,
-        x_bkd: torch.Tensor,
-        h_prev: torch.Tensor | None = None,
-        cand_mask: torch.Tensor | None = None,
-    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        outs: list[dict[str, torch.Tensor]] = []
-        h_nexts: list[torch.Tensor] = []
-        for idx, m in enumerate(self.models):
-            h_i = h_prev[idx] if h_prev is not None else None
-            out_i, h_next_i = m.step(x_bkd, h_i, cand_mask=cand_mask)
-            outs.append(out_i)
-            h_nexts.append(h_next_i)
-        logits = torch.stack([o["logits"] for o in outs], dim=0).mean(dim=0)
-        probs = F.softmax(logits, dim=-1)
-        if cand_mask is not None:
-            probs = probs * cand_mask.to(probs.device, probs.dtype)
-        switch_prob = torch.stack([o["switch_prob"] for o in outs], dim=0).mean(dim=0)
-        return {"logits": logits, "probs": probs, "switch_prob": switch_prob}, torch.stack(h_nexts, dim=0)
-
-
-def load_switch_gru_fold_models(
-    *,
-    fold: int,
-    gru_ckpt_dir: Path,
-    seeds: tuple[int, ...] = (42, 100, 2026),
-) -> nn.Module:
-    gru_models: list[CausalSwitchGRUHead] = []
-    for sv in seeds:
-        p_gru = gru_ckpt_dir / f"gru_sw_s{sv}_fold{fold}.pt"
-        if p_gru.is_file():
-            m = CausalSwitchGRUHead()
-            m.load_state_dict(torch.load(str(p_gru), map_location="cpu", weights_only=True))
-            m.eval()
-            gru_models.append(m)
-    if not gru_models:
-        raise FileNotFoundError(f"No CausalSwitchGRUHead checkpoints found for fold {fold} in {gru_ckpt_dir}")
-    return _SwitchGRUEnsemble(gru_models)
 
 
 def make_row(tr: dict[str, Any], res: dict[str, Any], aad_ms_log: list[float]) -> dict[str, Any]:

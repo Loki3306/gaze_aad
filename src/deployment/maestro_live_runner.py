@@ -35,13 +35,20 @@ import pandas as pd
 import torch
 
 from src.deployment.imu_streaming_preprocessor import TOBII_SENSOR_TO_BODY
+from src.deployment.attention_switch_sim import build_spliced_switch_trial
 from src.deployment.audio_renderer import MonoExtractionBoundary, RendererConfig, StreamMixerRenderer
 from src.deployment.audio_source_manager import SourceDetection
 from src.deployment.gcc_phat_doa import CausalGCCPhatDOA
 from src.deployment.raw_realtime_pipeline import RawDynamicAADPipeline
+from src.deployment.speech_vad import CausalStreamVAD, CausalStreamVADConfig
 from src.deployment.stage3_6_streaming_runtime import (
     DynamicAADRuntimeConfig,
     DynamicAADStreamingRuntime,
+)
+from src.deployment.v2_ensemble_loader import (
+    auto_discover_v2_paths,
+    load_switch_gru_fold_models,
+    load_v2_fold_models,
 )
 from src.deployment.virtual_mic_array import VirtualArrayConfig, VirtualHeadsetArray
 from src.evaluation.melt_telemetry import MELTCollector
@@ -50,6 +57,11 @@ from src.models.ref_c_aad import RefCAADModel
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EEG_CH_NAMES = ["FC5", "T7", "CP5", "FC6", "T8", "CP6"]
+
+
+def _safe_filename_token(val: str) -> str:
+    """Replace Windows/POSIX path-invalid characters (`\\/:*?\"<>|`) with `_`."""
+    return re.sub(r'[\\/:*?"<>|]+', "_", str(val)).strip("_") or "custom"
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -74,6 +86,9 @@ class MaestroDiscoveredPaths:
     oof_npz: Path | None = None
     split_manifest: Path | None = None
     hf_root: Path | None = None
+    go_ckpt_dir: Path | None = None
+    cm_ckpt_dir: Path | None = None
+    gru_ckpt_dir: Path | None = None
 
 
 def auto_discover_maestro_paths(
@@ -83,9 +98,13 @@ def auto_discover_maestro_paths(
     oof_npz: Path | None = None,
     split_manifest: Path | None = None,
     hf_root: Path | None = None,
+    go_ckpt_dir: Path | None = None,
+    cm_ckpt_dir: Path | None = None,
+    gru_ckpt_dir: Path | None = None,
     models_root: Path | None = None,
 ) -> MaestroDiscoveredPaths:
     """Auto-discover checkpoints, OOF npz, split manifest, and HF cache under `data_cache/models/`."""
+    explicit_v1 = (h1b_dir is not None or selector_dir is not None) and (go_ckpt_dir is None and cm_ckpt_dir is None)
     m_root = models_root or (REPO_ROOT / "data_cache" / "models")
     d_root = REPO_ROOT / "data_cache"
 
@@ -151,12 +170,23 @@ def auto_discover_maestro_paths(
         if hf_root is None:
             hf_root = d_root / "hf_maestro_raw_cache"
 
+    if not explicit_v1:
+        go_ckpt_dir, cm_ckpt_dir, gru_ckpt_dir = auto_discover_v2_paths(
+            models_root=m_root,
+            go_ckpt_dir=go_ckpt_dir,
+            cm_ckpt_dir=cm_ckpt_dir,
+            gru_ckpt_dir=gru_ckpt_dir,
+        )
+
     return MaestroDiscoveredPaths(
         h1b_dir=h1b_dir,
         selector_dir=selector_dir,
         oof_npz=oof_npz,
         split_manifest=split_manifest,
         hf_root=hf_root,
+        go_ckpt_dir=go_ckpt_dir,
+        cm_ckpt_dir=cm_ckpt_dir,
+        gru_ckpt_dir=gru_ckpt_dir,
     )
 
 
@@ -302,6 +332,9 @@ class MaestroLiveRunner:
         oof_npz: Path | None = None,
         split_manifest: Path | None = None,
         hf_root: Path | None = None,
+        go_ckpt_dir: Path | None = None,
+        cm_ckpt_dir: Path | None = None,
+        gru_ckpt_dir: Path | None = None,
         trial_id: str | None = None,
         sep_mode: str = "oracle_streams",
         device: str = "cpu",
@@ -309,6 +342,10 @@ class MaestroLiveRunner:
         frame_ms: float = 20.0,
         duration_sec: float = 30.0,
         loop: bool = True,
+        use_bocpd: bool | None = None,
+        enable_vad: bool = True,
+        target_gain_db: float = 4.0,
+        competitor_gain_db: float = -12.0,
         on_audio_chunk: Callable[[int, np.ndarray, np.ndarray], None] | None = None,
     ) -> None:
         if sep_mode not in ("oracle_streams", "sepformer"):
@@ -320,6 +357,9 @@ class MaestroLiveRunner:
         self.frame_ms = float(frame_ms)
         self.duration_sec = float(duration_sec)
         self.loop = bool(loop)
+        self.enable_vad = bool(enable_vad)
+        self.target_gain_db = float(target_gain_db)
+        self.competitor_gain_db = float(competitor_gain_db)
         self.on_audio_chunk = on_audio_chunk
 
         paths = auto_discover_maestro_paths(
@@ -328,22 +368,43 @@ class MaestroLiveRunner:
             oof_npz=oof_npz,
             split_manifest=split_manifest,
             hf_root=hf_root,
+            go_ckpt_dir=go_ckpt_dir,
+            cm_ckpt_dir=cm_ckpt_dir,
+            gru_ckpt_dir=gru_ckpt_dir,
         )
         self.h1b_dir = paths.h1b_dir
         self.selector_dir = paths.selector_dir
         self.oof_npz = paths.oof_npz
         self.split_manifest = paths.split_manifest
         self.hf_root = paths.hf_root
+        self.go_ckpt_dir = paths.go_ckpt_dir
+        self.cm_ckpt_dir = paths.cm_ckpt_dir
+        self.gru_ckpt_dir = paths.gru_ckpt_dir
+
+        has_v2 = self.go_ckpt_dir is not None and self.cm_ckpt_dir is not None
+        self.use_bocpd = bool(use_bocpd) if use_bocpd is not None else bool(has_v2 and self.gru_ckpt_dir is None)
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._playing = False
         self._thread: threading.Thread | None = None
+        self._infer_thread: threading.Thread | None = None
+        self._hop_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._hop_evt = threading.Event()
+        self._hop_pending: tuple[int, Any, Any, float, list[SourceDetection], dict[str, bool] | None] | None = None
+        self._trial_gen: int = 0
         self.audio_queue: queue.Queue[tuple[int, np.ndarray, np.ndarray]] = queue.Queue(maxsize=64)
 
         self._trial_catalog: list[dict[str, Any]] = self._build_trial_catalog()
-        self._fold_cache: dict[int, tuple[RefCAADModel, DynamicCandidateAADNet]] = {}
+        self._trial_lookup: dict[str, dict[str, Any]] = {
+            c["trial_id"]: c for c in self._trial_catalog
+        }
+        self._loading_trial: str | None = None
+        self._fold_cache: dict[int, tuple[Any, Any, Any | None, str]] = {}
         self._separator: Any = None
+        self._gru_adapter: Any = None
+        self._vad: CausalStreamVAD | None = None
 
         # Active trial & runtime state
         self._current_trial_meta: dict[str, Any] = {}
@@ -373,7 +434,10 @@ class MaestroLiveRunner:
 
         self._src_indices: list[int] = [0, 1]
         self._target_slot: int = 0
+        self._post_switch_target_slot: int | None = None
+        self._switch_t_sec: float | None = None
         self._azimuths_deg: list[float] = [-67.5, -22.5]
+        self._backend_name: str = "v1_h1b"
 
         self._latest_s_ea = [0.0, 0.0]
         self._latest_s_gaze = [0.0, 0.0]
@@ -386,6 +450,12 @@ class MaestroLiveRunner:
         self._latest_gains_db = [0.0, 0.0]
         self._latest_est_az = [-67.5, -22.5]
         self._latest_spk_rms = [0.0, 0.0]
+        self._latest_spk_vad = [False, False]
+        self._latest_vad_frozen = False
+        self._latest_cp_prob = 0.0
+        self._latest_switch_prob = 0.0
+        self._latest_switch_reset = False
+        self._latest_warmed_up = False
         self._latest_pupil_mm = 3.4
         self._last_valid_gaz_az = 0.0
         self._last_valid_gaz_el = 0.0
@@ -398,66 +468,142 @@ class MaestroLiveRunner:
         self._mod_enabled: dict[str, bool] = {"eeg": True, "gaze": True, "imu": True}
 
         # Load initial trial if assets are available
-        if trial_id is not None or (self.h1b_dir is not None and self.selector_dir is not None and self.hf_root is not None):
+        has_any_ckpt = has_v2 or (self.h1b_dir is not None and self.selector_dir is not None)
+        if trial_id is not None or (has_any_ckpt and self.hf_root is not None):
             init_id = trial_id or (self._trial_catalog[0]["trial_id"] if self._trial_catalog else "S04/eval_016")
             self.select_trial(init_id)
 
     def _build_trial_catalog(self) -> list[dict[str, Any]]:
-        """Build available `(trial_id, fold, subject_str, trial_str, target_idx)` list."""
-        catalog: list[dict[str, Any]] = []
+        """Index all available trials from OOF/manifest (cached first, plus on-demand HF)."""
+        cached_list: list[dict[str, Any]] = []
+        remote_list: list[dict[str, Any]] = []
+        seen_tids: set[str] = set()
+
         if self.oof_npz is not None and self.split_manifest is not None and self.oof_npz.exists() and self.split_manifest.exists():
-            s68 = importlib.import_module("scripts.68_batch_raw_realtime_eval")
-            picked = s68.select_stratified_outer_trials(
-                oof_npz=self.oof_npz,
-                split_manifest=self.split_manifest,
-                n_trials=20,
-                seed=42,
-            )
-            for tr in picked:
-                tid = f"{tr['subject_str']}/{tr['trial_str']}"
-                if self.hf_root is not None:
-                    eeg_pq = self.hf_root / "data" / "eeg" / f"subject={tr['subject_str']}" / f"trial={tr['trial_str']}.parquet"
-                    if not eeg_pq.exists():
+            with np.load(str(self.oof_npz), allow_pickle=True) as z:
+                subjects = np.asarray(z["subjects"]).astype(int)
+                trial_ids = np.asarray(z["trial_ids"]).astype(int)
+                y_all = np.asarray(z["y_all"]).astype(int)
+            manifest = json.loads(self.split_manifest.read_text(encoding="utf-8"))
+            for f_idx, f_obj in enumerate(manifest.get("folds", [])):
+                for g in np.asarray(f_obj.get("outer_test_gidx", []), dtype=np.int64):
+                    s_num = int(subjects[g])
+                    t_num = int(trial_ids[g])
+                    subj_str = f"S{s_num:02d}"
+                    trial_str = f"eval_{(t_num % 100) + 1:03d}"
+                    tid = f"{subj_str}/{trial_str}"
+                    if tid in seen_tids:
                         continue
-                catalog.append(
-                    {
+                    seen_tids.add(tid)
+                    is_cached = bool(
+                        self.hf_root is not None
+                        and (self.hf_root / "data" / "eeg" / f"subject={subj_str}" / f"trial={trial_str}.parquet").exists()
+                    )
+                    entry = {
                         "trial_id": tid,
-                        "fold": int(tr["fold"]),
-                        "subject_str": tr["subject_str"],
-                        "trial_str": tr["trial_str"],
-                        "target_idx": int(tr["target_idx"]),
+                        "fold": int(f_idx),
+                        "subject_str": subj_str,
+                        "trial_str": trial_str,
+                        "target_idx": int(y_all[g]),
+                        "cached": is_cached,
                     }
-                )
-        if not catalog and self.hf_root is not None and (self.hf_root / "data" / "eeg").exists():
+                    if is_cached:
+                        cached_list.append(entry)
+                    else:
+                        remote_list.append(entry)
+
+        if not cached_list and self.hf_root is not None and (self.hf_root / "data" / "eeg").exists():
             for subj_dir in sorted((self.hf_root / "data" / "eeg").glob("subject=S*")):
                 subj_str = subj_dir.name.split("=", 1)[1]
-                for pq in sorted(subj_dir.glob("trial=*.parquet"))[:5]:
+                for pq in sorted(subj_dir.glob("trial=*.parquet")):
                     trial_str = pq.stem.split("=", 1)[1]
-                    catalog.append(
+                    tid = f"{subj_str}/{trial_str}"
+                    if tid in seen_tids:
+                        continue
+                    seen_tids.add(tid)
+                    cached_list.append(
                         {
-                            "trial_id": f"{subj_str}/{trial_str}",
+                            "trial_id": tid,
                             "fold": 0,
                             "subject_str": subj_str,
                             "trial_str": trial_str,
                             "target_idx": 0,
+                            "cached": True,
                         }
                     )
+
+        cached_list.sort(key=lambda e: e["trial_id"])
+        remote_list.sort(key=lambda e: e["trial_id"])
+        catalog: list[dict[str, Any]] = list(cached_list)
+
+        # Curated dynamic-switch demo trials from cached entries (instant load)
+        if len(cached_list) >= 2:
+            for idx in range(min(3, len(cached_list) // 2)):
+                a = cached_list[2 * idx]
+                b = cached_list[2 * idx + 1]
+                catalog.append(
+                    {
+                        "trial_id": f"SWITCH::{a['trial_id']}__TO__{b['trial_id']}",
+                        "fold": int(a["fold"]),
+                        "subject_str": a["subject_str"],
+                        "trial_str": a["trial_str"],
+                        "target_idx": 0,
+                        "cached": True,
+                        "is_switch": True,
+                        "trial_a": a,
+                        "trial_b": b,
+                    }
+                )
+        catalog.extend(remote_list)
         return catalog
 
-    def available_trials(self) -> list[str]:
-        return [c["trial_id"] for c in self._trial_catalog]
+    def available_trials(self, *, limit: int | None = None) -> list[str]:
+        if limit is None:
+            return [c["trial_id"] for c in self._trial_catalog]
+        out: list[str] = []
+        cur_tid = self._current_trial_meta.get("trial_id")
+        if cur_tid:
+            out.append(str(cur_tid))
+        for c in self._trial_catalog:
+            tid = str(c["trial_id"])
+            if tid not in out:
+                out.append(tid)
+            if len(out) >= int(limit):
+                break
+        return out
 
-    def _get_fold_models(self, fold: int) -> tuple[RefCAADModel, DynamicCandidateAADNet]:
+    def _get_fold_models(self, fold: int) -> tuple[Any, Any, Any | None, str]:
         if fold not in self._fold_cache:
-            if self.h1b_dir is None or self.selector_dir is None:
-                raise FileNotFoundError(
-                    "Missing H1b or Selector checkpoint directory. Pass --h1b-dir and --selector-dir or place fold checkpoints in data_cache/models/."
+            if self.go_ckpt_dir is not None and self.cm_ckpt_dir is not None:
+                is_cpu = self.device == "cpu"
+                ref_m, sel_m = load_v2_fold_models(
+                    fold=fold,
+                    go_ckpt_dir=self.go_ckpt_dir,
+                    cm_ckpt_dir=self.cm_ckpt_dir,
+                    fast_cpu=is_cpu,
                 )
-            self._fold_cache[fold] = load_fold_models(
-                fold=fold,
-                h1b_ckpt_dir=self.h1b_dir,
-                selector_ckpt_dir=self.selector_dir,
-            )
+                gru_m = None
+                backend = "v2_crossmodal"
+                if self.gru_ckpt_dir is not None:
+                    gru_m = load_switch_gru_fold_models(
+                        fold=fold,
+                        gru_ckpt_dir=self.gru_ckpt_dir,
+                        fast_cpu=is_cpu,
+                    )
+                    has_unified = any(Path(self.gru_ckpt_dir).glob(f"gru_unified_s*_fold{fold}.pt"))
+                    backend = "v2_unified_gru" if has_unified else "v2_gru"
+                self._fold_cache[fold] = (ref_m, sel_m, gru_m, backend)
+            else:
+                if self.h1b_dir is None or self.selector_dir is None:
+                    raise FileNotFoundError(
+                        "Missing V2 (go/cm) or V1 (h1b/selector) checkpoint directories."
+                    )
+                ref_m, sel_m = load_fold_models(
+                    fold=fold,
+                    h1b_ckpt_dir=self.h1b_dir,
+                    selector_ckpt_dir=self.selector_dir,
+                )
+                self._fold_cache[fold] = (ref_m, sel_m, None, "v1_h1b")
         return self._fold_cache[fold]
 
     def _ensure_separator(self) -> Any:
@@ -477,14 +623,24 @@ class MaestroLiveRunner:
 
     def load_trial_data(self, trial_data: dict[str, Any], *, fold: int = 0, trial_id: str = "custom/trial_0") -> None:
         """Bind an already-loaded raw trial dict (used by `select_trial` and unit tests)."""
-        ref_model, selector = self._get_fold_models(fold)
-        self._setup_pipeline(ref_model=ref_model, selector=selector, trial_data=trial_data, trial_id=trial_id, fold=fold)
+        ref_model, selector, gru_model, backend_name = self._get_fold_models(fold)
+        self._setup_pipeline(
+            ref_model=ref_model,
+            selector=selector,
+            gru_model=gru_model,
+            backend_name=backend_name,
+            trial_data=trial_data,
+            trial_id=trial_id,
+            fold=fold,
+        )
 
     def _setup_pipeline(
         self,
         *,
-        ref_model: RefCAADModel,
-        selector: DynamicCandidateAADNet,
+        ref_model: Any,
+        selector: Any,
+        gru_model: Any | None = None,
+        backend_name: str = "v1_h1b",
         trial_data: dict[str, Any],
         trial_id: str,
         fold: int,
@@ -505,17 +661,21 @@ class MaestroLiveRunner:
             "high_margin": 0.22,
             "moderate_certainty": 0.04,
             "high_certainty": 0.12,
-            "moderate_target_gain_db": 2.5,
-            "moderate_competitor_gain_db": -14.0,
-            "high_target_gain_db": 3.0,
-            "high_competitor_gain_db": -24.0,
-            "competitor_floor_db": -24.0,
+            "moderate_target_gain_db": min(2.0, self.target_gain_db * 0.5),
+            "moderate_competitor_gain_db": max(-6.0, self.competitor_gain_db * 0.5),
+            "high_target_gain_db": float(self.target_gain_db),
+            "high_competitor_gain_db": float(self.competitor_gain_db),
+            "competitor_floor_db": float(self.competitor_gain_db),
+            "vad_freeze_enable": bool(self.enable_vad),
+            "vad_max_freeze_sec": 2.5,
+            "vad_hold_decay_after_sec": 1.0,
         }
-        melt = MELTCollector(run_id=f"maestro_live_{trial_id.replace('/', '_')}")
+        melt = MELTCollector(run_id=f"maestro_live_{_safe_filename_token(trial_id)}")
+        eff_filter = "bocpd" if (self.use_bocpd and gru_model is None) else "ema"
         cfg = DynamicAADRuntimeConfig(
             k_max=4,
             hop_sec=self.hop_sec,
-            filter_mode="ema",
+            filter_mode=eff_filter,
             controller_mode="A_conf",
             sample_rate_hz=16000,
             mix_reference_k=1.0,
@@ -523,7 +683,20 @@ class MaestroLiveRunner:
             ema_tau_sec=0.75,
             controller_cfg_overrides=ctrl_overrides,
         )
-        runtime = DynamicAADStreamingRuntime(selector, cfg=cfg, melt=melt, device="cpu")
+
+        eff_selector = selector
+        gru_adapter: Any = None
+        if gru_model is not None:
+            s71 = importlib.import_module("scripts.71_realtime_neural_aad_e2e")
+            gru_adapter = s71._SwitchGRUSelectorAdapter(
+                selector=selector,
+                switch_gru=gru_model,
+                k_max=int(cfg.k_max),
+            )
+            gru_adapter.reset()
+            eff_selector = gru_adapter
+
+        runtime = DynamicAADStreamingRuntime(eff_selector, cfg=cfg, melt=melt, device="cpu")
         if hasattr(self, "_sel_hook_handle") and self._sel_hook_handle is not None:
             self._sel_hook_handle.remove()
         self._sel_hook_handle = selector.register_forward_hook(_sel_hook)
@@ -538,22 +711,48 @@ class MaestroLiveRunner:
         )
 
         raw_target = int(trial_data.get("target_idx", 0))
-        src_indices, target_slot = _select_2spk_pair(raw_target)
-        aud_4 = np.asarray(trial_data["aud_16khz"], dtype=np.float64)
-        aud_2 = aud_4[src_indices].copy()
+        aud_all = np.asarray(trial_data["aud_16khz"], dtype=np.float64)
+        is_switch_trial = "switch_t_ms" in trial_data
+        if is_switch_trial:
+            src_indices = [0, 1]
+            target_slot = raw_target
+            post_switch_slot = int(trial_data.get("post_switch_target_idx", 1))
+            switch_t_sec = float(trial_data["switch_t_ms"]) / 1000.0
+            aud_2 = aud_all[:2].copy()
+            azs = list(trial_data.get("azimuths_deg", [-45.0, 45.0]))[:2]
+        elif aud_all.shape[0] == 2:
+            src_indices = [0, 1]
+            target_slot = raw_target % 2
+            post_switch_slot = None
+            switch_t_sec = None
+            aud_2 = aud_all[:2].copy()
+            azs = list(trial_data.get("azimuths_deg", [-45.0, 45.0]))[:2]
+        else:
+            src_indices, target_slot = _select_2spk_pair(raw_target)
+            post_switch_slot = None
+            switch_t_sec = None
+            aud_2 = aud_all[src_indices].copy()
+            azs = [_MAESTRO_AZ_DEG[i] for i in src_indices]
+
         rms = np.sqrt(np.mean(aud_2 ** 2, axis=1, keepdims=True) + 1e-12)
         aud_2 = aud_2 / rms * 0.08
-        azs = [_MAESTRO_AZ_DEG[i] for i in src_indices]
 
         prepared = dict(trial_data)
         prepared["aud_2ch"] = aud_2
+
+        vad = CausalStreamVAD(CausalStreamVADConfig(sample_rate_hz=16000)) if self.enable_vad else None
 
         with self._lock:
             self._current_trial_meta = {"trial_id": trial_id, "fold": int(fold), "target_slot": target_slot}
             self._trial_data = prepared
             self._src_indices = src_indices
             self._target_slot = target_slot
-            self._azimuths_deg = azs
+            self._post_switch_target_slot = post_switch_slot
+            self._switch_t_sec = switch_t_sec
+            self._azimuths_deg = [float(a) for a in azs]
+            self._backend_name = backend_name
+            self._gru_adapter = gru_adapter
+            self._vad = vad
             self._runtime = runtime
             self._pipe = pipe
             self._arr = VirtualHeadsetArray(2, VirtualArrayConfig(sample_rate_hz=16000))
@@ -571,13 +770,21 @@ class MaestroLiveRunner:
 
     def _reset_cursors_locked(self) -> None:
         assert self._trial_data is not None and self._pipe is not None and self._arr is not None and self._doa is not None
-        self._pipe.reset(session_id=f"live_{self._current_trial_meta.get('trial_id', '0')}")
+        self._trial_gen += 1
+        with self._hop_lock:
+            self._hop_pending = None
+        with self._infer_lock:
+            self._pipe.reset(session_id=f"live_{_safe_filename_token(self._current_trial_meta.get('trial_id', '0'))}")
+            if self._gru_adapter is not None:
+                self._gru_adapter.reset()
         self._arr.reset()
         self._doa.reset()
         if self._mixer is not None:
             self._mixer.reset()
         if self._boundary is not None:
             self._boundary.separator.reset()
+        if self._vad is not None:
+            self._vad.reset()
 
         aud_2 = self._trial_data["aud_2ch"]
         eeg_500 = self._trial_data["eeg_500hz"]
@@ -605,6 +812,12 @@ class MaestroLiveRunner:
         self._latest_gains_db = [0.0, 0.0]
         self._latest_est_az = list(self._azimuths_deg)
         self._latest_spk_rms = [0.0, 0.0]
+        self._latest_spk_vad = [False, False]
+        self._latest_vad_frozen = False
+        self._latest_cp_prob = 0.0
+        self._latest_switch_prob = 0.0
+        self._latest_switch_reset = False
+        self._latest_warmed_up = False
         self._latest_pupil_mm = 3.4
         self._last_valid_gaz_az = 0.0
         self._last_valid_gaz_el = 0.0
@@ -616,33 +829,86 @@ class MaestroLiveRunner:
             except queue.Empty:
                 break
 
-    def select_trial(self, trial_id: str) -> None:
-        """Load and reset to `trial_id` (e.g. `'S01/eval_001'`)."""
-        subj_str, trial_str = _parse_trial_id(trial_id)
-        fold = 0
-        target_idx = 0
-        for item in self._trial_catalog:
-            if item["subject_str"] == subj_str and item["trial_str"] == trial_str:
-                fold = int(item["fold"])
-                target_idx = int(item["target_idx"])
-                break
+    def select_trial(self, trial_id: str, *, t_switch_sec: float = 15.0) -> None:
+        """Load and reset to `trial_id` (e.g. `'S01/eval_001'` or `'SWITCH::A__TO__B'`)."""
         if self.hf_root is None:
             raise FileNotFoundError("Missing --hf-root (MAESTRO raw dataset directory)")
-        ref_model, selector = self._get_fold_models(fold)
-        trial_data = load_raw_maestro_trial_from_hf(
-            hf_root=self.hf_root,
-            subj_str=subj_str,
-            trial_str=trial_str,
-            target_idx=target_idx,
-            duration_sec=self.duration_sec,
-        )
-        self._setup_pipeline(
-            ref_model=ref_model,
-            selector=selector,
-            trial_data=trial_data,
-            trial_id=f"{subj_str}/{trial_str}",
-            fold=fold,
-        )
+
+        s_id = str(trial_id).strip()
+        self._loading_trial = s_id
+        try:
+            if s_id.startswith("SWITCH::") and "__TO__" in s_id:
+                t_sw = max(5.0, min(25.0, float(t_switch_sec)))
+                pair_spec = s_id[len("SWITCH::") :]
+                tid_a, tid_b = pair_spec.split("__TO__", 1)
+                subj_a, tr_a = _parse_trial_id(tid_a)
+                subj_b, tr_b = _parse_trial_id(tid_b)
+                info_a = self._trial_lookup.get(f"{subj_a}/{tr_a}", {})
+                info_b = self._trial_lookup.get(f"{subj_b}/{tr_b}", {})
+                fold_a, tgt_a = int(info_a.get("fold", 0)), int(info_a.get("target_idx", 0))
+                fold_b, tgt_b = int(info_b.get("fold", 0)), int(info_b.get("target_idx", 0))
+
+                def _prep_2ch_role(raw_td: dict[str, Any], raw_tgt: int, desired_role: int) -> tuple[dict[str, Any], float]:
+                    idx_pair, slot = _select_2spk_pair(raw_tgt)
+                    aud2 = np.asarray(raw_td["aud_16khz"], dtype=np.float32)[idx_pair]
+                    azs = [_MAESTRO_AZ_DEG[idx_pair[0]], _MAESTRO_AZ_DEG[idx_pair[1]]]
+                    if slot != desired_role:
+                        aud2 = aud2[[1, 0]]
+                        azs = [azs[1], azs[0]]
+                    out_td = dict(raw_td)
+                    out_td["aud_16khz"] = aud2
+                    out_td["target_idx"] = int(desired_role)
+                    out_td["azimuths_deg"] = azs
+                    return out_td, float(azs[desired_role])
+
+                raw_a = load_raw_maestro_trial_from_hf(
+                    hf_root=self.hf_root, subj_str=subj_a, trial_str=tr_a, target_idx=tgt_a, duration_sec=self.duration_sec
+                )
+                raw_b = load_raw_maestro_trial_from_hf(
+                    hf_root=self.hf_root, subj_str=subj_b, trial_str=tr_b, target_idx=tgt_b, duration_sec=self.duration_sec
+                )
+                td_a, az_pre = _prep_2ch_role(raw_a, tgt_a, 0)
+                td_b, az_post = _prep_2ch_role(raw_b, tgt_b, 1)
+                sw_td = build_spliced_switch_trial(td_a, td_b, t_switch_sec=t_sw, crossfade_ms=50.0)
+                if abs(az_pre - az_post) < 1e-3:
+                    az_post = -az_pre if abs(az_pre) > 1e-3 else 45.0
+                sw_td["azimuths_deg"] = [az_pre, az_post]
+                ref_model, selector, gru_model, backend_name = self._get_fold_models(fold_a)
+                self._setup_pipeline(
+                    ref_model=ref_model,
+                    selector=selector,
+                    gru_model=gru_model,
+                    backend_name=backend_name,
+                    trial_data=sw_td,
+                    trial_id=s_id,
+                    fold=fold_a,
+                )
+                return
+
+            subj_str, trial_str = _parse_trial_id(s_id)
+            canonical_tid = f"{subj_str}/{trial_str}"
+            info = self._trial_lookup.get(canonical_tid, {})
+            fold = int(info.get("fold", 0))
+            target_idx = int(info.get("target_idx", 0))
+            ref_model, selector, gru_model, backend_name = self._get_fold_models(fold)
+            trial_data = load_raw_maestro_trial_from_hf(
+                hf_root=self.hf_root,
+                subj_str=subj_str,
+                trial_str=trial_str,
+                target_idx=target_idx,
+                duration_sec=self.duration_sec,
+            )
+            self._setup_pipeline(
+                ref_model=ref_model,
+                selector=selector,
+                gru_model=gru_model,
+                backend_name=backend_name,
+                trial_data=trial_data,
+                trial_id=canonical_tid,
+                fold=fold,
+            )
+        finally:
+            self._loading_trial = None
 
     def set_mod_enabled(self, mod: str, enabled: bool) -> None:
         with self._lock:
@@ -654,8 +920,11 @@ class MaestroLiveRunner:
             if self._trial_data is None:
                 raise RuntimeError("No MAESTRO trial loaded; pass --hf-root / --h1b-dir / --selector-dir")
             self._playing = True
+        self._stop_evt.clear()
+        if self._infer_thread is None or not self._infer_thread.is_alive():
+            self._infer_thread = threading.Thread(target=self._infer_loop, name="maestro-live-infer", daemon=True)
+            self._infer_thread.start()
         if self._thread is None or not self._thread.is_alive():
-            self._stop_evt.clear()
             self._thread = threading.Thread(target=self._run_loop, name="maestro-live-runner", daemon=True)
             self._thread.start()
 
@@ -671,8 +940,11 @@ class MaestroLiveRunner:
     def stop(self) -> None:
         self._playing = False
         self._stop_evt.set()
+        self._hop_evt.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
+        if self._infer_thread is not None and self._infer_thread.is_alive():
+            self._infer_thread.join(timeout=1.0)
 
     def _run_loop(self) -> None:
         period_s = self.frame_ms / 1000.0
@@ -684,7 +956,7 @@ class MaestroLiveRunner:
                 time.sleep(0.02)
                 next_t = time.perf_counter()
                 continue
-            self.step_tick()
+            self.step_tick(async_infer=True)
             next_t += period_s
             rem = next_t - time.perf_counter()
             if rem > 0.0005:
@@ -692,8 +964,86 @@ class MaestroLiveRunner:
             elif rem < -0.2:
                 next_t = time.perf_counter()
 
-    def step_tick(self) -> None:
-        """Advance one 20 ms frame synchronously (also callable directly in tests)."""
+    def _infer_loop(self) -> None:
+        """Background neural inference thread so 20 ms audio ticks never stall."""
+        while not self._stop_evt.is_set():
+            self._hop_evt.wait(timeout=0.1)
+            if self._stop_evt.is_set():
+                break
+            self._hop_evt.clear()
+            with self._hop_lock:
+                item = self._hop_pending
+                self._hop_pending = None
+            if item is None:
+                continue
+            trial_gen, pipe, gru_adapter, t_ms, step_dets, vad_arg = item
+            self._execute_hop_inference(
+                trial_gen=trial_gen,
+                pipe=pipe,
+                gru_adapter=gru_adapter,
+                t_ms=t_ms,
+                step_dets=step_dets,
+                vad_arg=vad_arg,
+            )
+
+    def _execute_hop_inference(
+        self,
+        *,
+        trial_gen: int,
+        pipe: RawDynamicAADPipeline,
+        gru_adapter: Any | None,
+        t_ms: float,
+        step_dets: list[SourceDetection],
+        vad_arg: dict[str, bool] | None,
+    ) -> None:
+        """Run hop neural models without holding `self._lock` and atomically publish outputs."""
+        with self._infer_lock:
+            if trial_gen != self._trial_gen:
+                return
+            if gru_adapter is not None:
+                avail_64 = min(pipe.eeg_ring.total_written, *(r.total_written for r in pipe.aud_rings))
+                min_samples = (
+                    pipe.window_samples
+                    if pipe.fast_lock_min_samples is None
+                    else min(pipe.window_samples, pipe.fast_lock_min_samples)
+                )
+                if avail_64 >= min_samples:
+                    gru_adapter.prepare_hop(pipe=pipe, end_64=int(avail_64), detections=step_dets, has_doa=True)
+
+            res = pipe.step_if_ready(
+                t_ms=t_ms,
+                detections=step_dets,
+                has_doa=True,
+                deadline_budget_ms=self.hop_sec * 1000.0,
+                stream_vad=vad_arg,
+            )
+        if not res.get("warmed_up"):
+            return
+        with self._lock:
+            if trial_gen != self._trial_gen:
+                return
+            tg = res.get("target_gains_lin") or {}
+            self._cur_gains = {f"sep_{k}": float(tg.get(f"sep_{k}", 1.0)) for k in range(2)}
+            self._latest_s_ea = [float(x) for x in res["s_ea"][:2]]
+            self._latest_probs = [float(x) for x in res["probs"][:2]]
+            self._latest_alpha_gaze = [float(x) for x in res["alpha_gaze"][:2]]
+            self._latest_alpha_imu = [float(x) for x in res["alpha_imu"][:2]]
+            self._latest_margin = float(res["margin"])
+            self._latest_active_spk = int(np.argmax(np.asarray(self._latest_probs)))
+            self._latest_gains_db = [
+                round(20.0 * math.log10(max(self._cur_gains[f"sep_{k}"], 1e-6)), 2) for k in range(2)
+            ]
+            self._latest_cp_prob = float(res.get("changepoint_prob", 0.0))
+            self._latest_switch_prob = float(res.get("switch_prob", 0.0))
+            self._latest_switch_reset = bool(res.get("switch_reset", False))
+            self._latest_vad_frozen = bool(res.get("vad_frozen", False))
+            self._latest_warmed_up = True
+            self._latest_nn_ms = float(res.get("ref_caad_ms", 0.0)) + float(res.get("dynamic_selector_ms", 0.0))
+            self._latest_e2e_ms = float(res.get("total_hop_ms", 0.0)) + self._latest_sep_ms
+
+    def step_tick(self, *, async_infer: bool = False) -> None:
+        """Advance one 20 ms frame (`async_infer=True` in real-time thread so audio never stalls)."""
+        hop_job: tuple[int, Any, Any, float, list[SourceDetection], dict[str, bool] | None] | None = None
         with self._lock:
             if self._trial_data is None or self._pipe is None or self._arr is None or self._doa is None or self._mixer is None:
                 return
@@ -749,6 +1099,11 @@ class MaestroLiveRunner:
                 float(np.sqrt(np.mean(sep_arr[0] ** 2) + 1e-12)),
                 float(np.sqrt(np.mean(sep_arr[1] ** 2) + 1e-12)),
             ]
+            if self._vad is not None:
+                vad_res = self._vad.update_streams(streams, sample_rate_hz=16000)
+                self._latest_spk_vad = [bool(vad_res.get("sep_0", False)), bool(vad_res.get("sep_1", False))]
+            else:
+                self._latest_spk_vad = [True, True]
 
             self._audio_seq += 1
             aseq = self._audio_seq
@@ -849,26 +1204,34 @@ class MaestroLiveRunner:
                     for k, az in enumerate(est_azs)
                 ]
 
-                res = self._pipe.step_if_ready(
-                    t_ms=t_ms,
-                    detections=step_dets,
-                    has_doa=True,
-                    deadline_budget_ms=self.hop_sec * 1000.0,
+                vad_arg = (
+                    {"sep_0": self._latest_spk_vad[0], "sep_1": self._latest_spk_vad[1]}
+                    if self.enable_vad
+                    else None
                 )
-                if res.get("warmed_up"):
-                    tg = res.get("target_gains_lin") or {}
-                    self._cur_gains = {f"sep_{k}": float(tg.get(f"sep_{k}", 1.0)) for k in range(2)}
-                    self._latest_s_ea = [float(x) for x in res["s_ea"][:2]]
-                    self._latest_probs = [float(x) for x in res["probs"][:2]]
-                    self._latest_alpha_gaze = [float(x) for x in res["alpha_gaze"][:2]]
-                    self._latest_alpha_imu = [float(x) for x in res["alpha_imu"][:2]]
-                    self._latest_margin = float(res["margin"])
-                    self._latest_active_spk = int(np.argmax(np.asarray(self._latest_probs)))
-                    self._latest_gains_db = [
-                        round(20.0 * math.log10(max(self._cur_gains[f"sep_{k}"], 1e-6)), 2) for k in range(2)
-                    ]
-                    self._latest_nn_ms = float(res.get("ref_caad_ms", 0.0)) + float(res.get("dynamic_selector_ms", 0.0))
-                    self._latest_e2e_ms = float(res.get("total_hop_ms", 0.0)) + self._latest_sep_ms
+                hop_job = (
+                    self._trial_gen,
+                    self._pipe,
+                    self._gru_adapter,
+                    t_ms,
+                    step_dets,
+                    vad_arg,
+                )
+
+        if hop_job is not None:
+            if async_infer:
+                with self._hop_lock:
+                    self._hop_pending = hop_job
+                self._hop_evt.set()
+            else:
+                self._execute_hop_inference(
+                    trial_gen=hop_job[0],
+                    pipe=hop_job[1],
+                    gru_adapter=hop_job[2],
+                    t_ms=hop_job[3],
+                    step_dets=hop_job[4],
+                    vad_arg=hop_job[5],
+                )
 
     def get_telemetry_frame(self) -> dict[str, Any]:
         """Build a canonical `TelemetryFrame v1` dict from the live MAESTRO pipeline state."""
@@ -876,21 +1239,25 @@ class MaestroLiveRunner:
             self._seq += 1
             t_sec = round(self._tk * (self.frame_ms / 1000.0), 3)
 
-            # Real 64 Hz EEG samples (z-scored against trailing 10 s ring so uV/V signals display cleanly)
+            # Real 64 Hz EEG samples (z-scored against short 2.0 s ring so subject switches recover quickly)
             if self._pipe is not None and self._pipe.eeg_ring.total_written > 0:
                 tot = self._pipe.eeg_ring.total_written
-                n_new = max(1, min(8, tot - self._last_eeg_read))
-                eeg_w = self._pipe.eeg_ring.read_window_ending_at(tot, n_new).astype(np.float64)  # (n_new, 6)
-                ref_len = min(tot, 640)
-                if ref_len >= 16:
-                    ref_w = self._pipe.eeg_ring.read_window_ending_at(tot, ref_len).astype(np.float64)
-                    mu = np.mean(ref_w, axis=0, keepdims=True)
-                    sd = np.std(ref_w, axis=0, keepdims=True)
-                    eeg_w = np.clip((eeg_w - mu) / np.maximum(sd, 1e-9), -4.0, 4.0)
-                self._last_eeg_read = tot
-                eeg_samples = [[round(float(v), 4) for v in eeg_w[:, ch]] for ch in range(6)]
+                diff = tot - self._last_eeg_read
+                if diff > 0:
+                    n_new = min(8, diff)
+                    eeg_w = self._pipe.eeg_ring.read_window_ending_at(tot, n_new).astype(np.float64)
+                    ref_len = min(tot, 128)
+                    if ref_len >= 8:
+                        ref_w = self._pipe.eeg_ring.read_window_ending_at(tot, ref_len).astype(np.float64)
+                        mu = np.mean(ref_w, axis=0, keepdims=True)
+                        sd = np.std(ref_w, axis=0, keepdims=True)
+                        eeg_w = np.clip((eeg_w - mu) / np.maximum(sd, 1e-9), -4.0, 4.0)
+                    self._last_eeg_read = tot
+                    eeg_samples = [[round(float(v), 4) for v in eeg_w[:, ch]] for ch in range(6)]
+                else:
+                    eeg_samples = [[] for _ in range(6)]
             else:
-                eeg_samples = [[0.0] for _ in range(6)]
+                eeg_samples = [[] for _ in range(6)]
 
             # Real VQF6D head pose
             vqf = getattr(self._pipe.imu_prep, "vqf", None) if self._pipe is not None else None
@@ -932,12 +1299,29 @@ class MaestroLiveRunner:
                 else:
                     gammatone.append([0.0] * 8)
 
+            cur_target_slot = self._target_slot
+            if (
+                self._switch_t_sec is not None
+                and self._post_switch_target_slot is not None
+                and t_sec >= self._switch_t_sec
+            ):
+                cur_target_slot = self._post_switch_target_slot
+
+            if not self._latest_warmed_up:
+                switch_state = "WARMING"
+            elif self._latest_vad_frozen:
+                switch_state = "FROZEN_SILENCE"
+            elif self._latest_cp_prob >= 0.40 or self._latest_switch_prob >= 0.55 or self._latest_switch_reset:
+                switch_state = "SWITCHING"
+            else:
+                switch_state = "LOCKED"
+
             return {
                 "v": 1,
                 "seq": self._seq,
                 "t_sec": t_sec,
                 "mode": "replay",
-                "phase": "PLAYING" if self._playing else "PAUSED",
+                "phase": "LOADING" if self._loading_trial else ("PLAYING" if self._playing else "PAUSED"),
                 "head": {
                     "quat": quat,
                     "euler_deg": [round(yaw_deg, 2), round(pitch_deg, 2), round(roll_deg, 2)],
@@ -960,6 +1344,7 @@ class MaestroLiveRunner:
                 "audio": {
                     "est_az_deg": [round(a, 1) for a in self._latest_est_az],
                     "spk_rms": [round(r, 5) for r in self._latest_spk_rms],
+                    "spk_vad": list(self._latest_spk_vad),
                     "gammatone_8band": gammatone,
                     "sep_mode": self.sep_mode,
                     "audio_active": self._playing,
@@ -976,6 +1361,10 @@ class MaestroLiveRunner:
                     "active_spk": self._latest_active_spk,
                     "gains_db": [round(v, 2) for v in self._latest_gains_db],
                     "mod_enabled": dict(self._mod_enabled),
+                    "backend": self._backend_name,
+                    "switch_state": switch_state,
+                    "changepoint_prob": round(max(self._latest_cp_prob, self._latest_switch_prob), 4),
+                    "vad_frozen": bool(self._latest_vad_frozen),
                 },
                 "latency": {
                     "sep_ms": round(self._latest_sep_ms, 2),
@@ -986,11 +1375,13 @@ class MaestroLiveRunner:
                 "replay": {
                     "trial_id": self._current_trial_meta.get("trial_id"),
                     "fold": self._current_trial_meta.get("fold"),
-                    "target_slot": self._target_slot,
+                    "target_slot": cur_target_slot,
+                    "t_switch_sec": self._switch_t_sec,
+                    "loading_trial": self._loading_trial,
                     "playing": self._playing,
                     "t_trial_sec": t_sec,
                     "duration_sec": round(self._n_ticks * (self.frame_ms / 1000.0), 2),
-                    "available_trials": self.available_trials(),
+                    "available_trials": self.available_trials(limit=40),
                 },
             }
 
@@ -1048,6 +1439,7 @@ class MaestroLiveRunner:
             "trial_id": meta.get("trial_id"),
             "fold": meta.get("fold"),
             "target_slot": target_slot,
+            "t_switch_sec": self._switch_t_sec,
             "sep_mode": sep_mode,
             "duration_sec": round(n_ticks * (self.frame_ms / 1000.0), 2),
             "fps": round(fps, 3),
