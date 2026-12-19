@@ -72,7 +72,15 @@ class StepLayerNorm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(self.num_channels)) if bias else None
 
     def forward(self, x_btd: torch.Tensor) -> torch.Tensor:
-        return F.layer_norm(x_btd, (self.num_channels,), self.weight, self.bias, self.eps)
+        x_f = x_btd.float()
+        mean = x_f.mean(dim=-1, keepdim=True)
+        var = ((x_f - mean) ** 2).mean(dim=-1, keepdim=True)
+        # Clamp variance at 1e-2 (max gain <= 10x) so near-zero/padded steps never explode across 5 blocks
+        normed = (x_f - mean) * torch.rsqrt(var.clamp(min=1e-2) + self.eps)
+        out = normed * self.weight.float()
+        if self.bias is not None:
+            out = out + self.bias.float()
+        return out.to(x_btd.dtype)
 
 
 class StepLayerNorm1d(nn.Module):
@@ -207,10 +215,10 @@ class _CausalConformerBlock(nn.Module):
         self.ffn2 = _CausalMacaronFFN(d_model=d_model, expansion=ffn_expansion, dropout=dropout)
 
     def forward(self, x_btd: torch.Tensor) -> torch.Tensor:
-        x = x_btd + 0.5 * self.ffn1(x_btd)
-        x = x + self.attn(x)
-        x = x + self.conv(x)
-        return x + 0.5 * self.ffn2(x)
+        x = x_btd + 0.25 * self.ffn1(x_btd)
+        x = x + 0.5 * self.attn(x)
+        x = x + 0.5 * self.conv(x)
+        return x + 0.25 * self.ffn2(x)
 
 
 class _CausalDSTCNBlock(nn.Module):
@@ -463,16 +471,16 @@ class _ConformerCouplingBranch(nn.Module):
         b_att_bktd = b_att.view(bsz, n_cand, t_x, self.d_common)
         a_sub_bktd = a_sub.view(bsz, n_cand, t_x, self.d_common)
 
-        # Sample-wise L2-normalized interaction (exact 0.0 when b_enc == 0 or a_bktd == 0)
+        # Sample-wise L2-normalized interaction (exact 0.0 when b_enc == 0 or a_bktd == 0, NaN-safe backward)
         b_f = b_sub.float()
         a_f = a_sub_bktd.float()
         a_att_f = a_att_bktd.float()
         b_att_f = b_att_bktd.float()
 
-        u_b = b_f / (b_f.norm(dim=-1, keepdim=True) + 1e-6)
-        u_a = a_f / (a_f.norm(dim=-1, keepdim=True) + 1e-6)
-        u_a_att = a_att_f / (a_att_f.norm(dim=-1, keepdim=True) + 1e-6)
-        u_b_att = b_att_f / (b_att_f.norm(dim=-1, keepdim=True) + 1e-6)
+        u_b = b_f * torch.rsqrt(b_f.pow(2).sum(dim=-1, keepdim=True).clamp(min=1e-12))
+        u_a = a_f * torch.rsqrt(a_f.pow(2).sum(dim=-1, keepdim=True).clamp(min=1e-12))
+        u_a_att = a_att_f * torch.rsqrt(a_att_f.pow(2).sum(dim=-1, keepdim=True).clamp(min=1e-12))
+        u_b_att = b_att_f * torch.rsqrt(b_att_f.pow(2).sum(dim=-1, keepdim=True).clamp(min=1e-12))
 
         x_tok = (u_b.unsqueeze(1) * u_a_att + u_b_att * u_a).to(self.xattn_score.weight.dtype)
         x_score_t = self.xattn_score(x_tok).squeeze(-1)  # (B, K, T_x)
