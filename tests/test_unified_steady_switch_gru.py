@@ -72,7 +72,7 @@ def test_randomized_switch_trajectory_generation() -> None:
         assert bool((y_hops[i, h0:] == y_b[i]).all())
         if y_a[i] != y_b[i]:
             assert bool((sw_tgt[i, h0 : h0 + 5] == 1.0).all())
-            assert bool((ce_w[i, h0 : h0 + 5] == 3.0).all())
+            assert bool((ce_w[i, h0 : h0 + 5] == 5.0).all())
             assert float(sw_tgt[i, :h0].sum().item()) == 0.0
             assert float(sw_tgt[i, h0 + 5 :].sum().item()) == 0.0
         else:

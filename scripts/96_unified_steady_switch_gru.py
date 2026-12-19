@@ -136,7 +136,7 @@ def make_randomized_spliced_trajectories(
     sw_target = post_win.to(dtype)
     ce_weight = torch.where(
         post_win,
-        torch.full((bsz, t_hops), 3.0, device=device, dtype=dtype),
+        torch.full((bsz, t_hops), 5.0, device=device, dtype=dtype),
         torch.ones((bsz, t_hops), device=device, dtype=dtype),
     )
     return x_traj, y_hops, sw_target, ce_weight
@@ -362,7 +362,7 @@ def train_unified_gru_fold(
     patience: int = 10,
     batch_size: int = 64,
     lr: float = 1.5e-3,
-    lambda_kl: float = 1.0,
+    lambda_kl: float = 0.4,
     kl_temp: float = 1.5,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, dict[str, torch.Tensor]]:
@@ -463,7 +463,12 @@ def train_unified_gru_fold(
                     lg = out["logits"].float()
                     ce_raw = F.cross_entropy(lg.reshape(-1, 4), y_hops.reshape(-1), reduction="none").reshape(bsz, HOPS_PER_30S)
                     ce_loss = (ce_raw * ce_w).sum() / ce_w.sum().clamp(min=1.0)
-                    sw_loss = F.binary_cross_entropy_with_logits(out["switch_logit"].float(), sw_tgt)
+                    sw_pos_w = torch.tensor([10.0], device=device, dtype=torch.float32)
+                    sw_loss = F.binary_cross_entropy_with_logits(
+                        out["switch_logit"].float(),
+                        sw_tgt,
+                        pos_weight=sw_pos_w,
+                    )
 
                     steady_mask = ~sw_sample_mask
                     if z_v2_t is not None and bool(steady_mask.any()) and float(lambda_kl) > 0.0:
@@ -477,7 +482,7 @@ def train_unified_gru_fold(
                     else:
                         kl_loss = lg.new_zeros(())
 
-                    loss = ce_loss + 0.5 * sw_loss + kl_loss
+                    loss = ce_loss + 1.0 * sw_loss + kl_loss
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -496,16 +501,26 @@ def train_unified_gru_fold(
                 x_va_sw, y_va_sw, _, _ = make_randomized_spliced_trajectories(
                     x_va_t[va_partner], y_va_t[va_partner], x_va_t, y_va_t, h_sw_va, az_rad, td_va
                 )
-                va_sw_lg = model.forward_sequence(x_va_sw)["logits"].float()
+                va_sw_out = model.forward_sequence(x_va_sw)
+                va_sw_lg = va_sw_out["logits"].float()
+                va_sw_prob = va_sw_out["switch_prob"].float()
+                va_st_prob = va_out["switch_prob"].float()
                 va_sw_hits = []
+                va_post_det = []
                 for vi in range(x_va_t.shape[0]):
                     h0 = int(h_sw_va[vi].item())
                     va_sw_hits.append(
                         (va_sw_lg[vi, h0 : h0 + POST_SWITCH_HOPS].argmax(dim=-1) == y_va_sw[vi, h0 : h0 + POST_SWITCH_HOPS]).float()
                     )
+                    va_post_det.append(va_sw_prob[vi, h0 : h0 + POST_SWITCH_HOPS])
                 va_sw_acc = float(torch.cat(va_sw_hits, dim=0).mean().item())
+                post_det_t = torch.cat(va_post_det, dim=0)
+                tp_v = float((post_det_t >= 0.5).sum().item())
+                fp_v = float((va_st_prob >= 0.5).sum().item())
+                fn_v = float((post_det_t < 0.5).sum().item())
+                va_sw_f1 = (2.0 * tp_v) / max(1.0, 2.0 * tp_v + fp_v + fn_v)
 
-            sel = 0.70 * va_acc + 0.30 * va_sw_acc
+            sel = 0.45 * va_acc + 0.40 * va_sw_acc + 0.15 * va_sw_f1
             sch.step(sel)
             sc = (round(sel, 5), -va_ce)
             if sc > best_score:
@@ -552,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--epochs", type=int, default=40)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--lr", type=float, default=1.5e-3)
-    p.add_argument("--lambda-kl", type=float, default=1.0)
+    p.add_argument("--lambda-kl", type=float, default=0.4)
     p.add_argument("--kl-temp", type=float, default=1.5)
     p.add_argument("--smoke", action="store_true")
     args = p.parse_args(argv)
